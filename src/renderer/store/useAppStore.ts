@@ -750,31 +750,73 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!trimmed) return
     const cfg = get().config
     const active = getActiveProfile(cfg)
-    const newId = `profile-${Date.now().toString(36)}`
-    const clone: LayoutProfile = {
-      ...structuredClone(active),
-      id: newId,
-      name: trimmed,
-      builtin: false
+    const existingIdx = cfg.layout.profiles.findIndex(
+      (p) => p.name.trim().toLowerCase() === trimmed.toLowerCase()
+    )
+    const existing = existingIdx >= 0 ? cfg.layout.profiles[existingIdx] : null
+
+    if (existing?.builtin) {
+      get().showNotice(
+        'Встроенный пресет нельзя перезаписать',
+        `Выберите другое имя вместо «${trimmed}».`,
+        'warning'
+      )
+      return
     }
+
+    const targetId = existing ? existing.id : `profile-${Date.now().toString(36)}`
+    const snapshot: LayoutProfile = {
+      ...structuredClone(active),
+      id: targetId,
+      name: trimmed,
+      builtin: false,
+      themeSnapshot: structuredClone(cfg.theme),
+      uiScale: cfg.uiScale ?? 1
+    }
+
+    const nextProfiles =
+      existingIdx >= 0
+        ? cfg.layout.profiles.map((p, i) => (i === existingIdx ? snapshot : p))
+        : [...cfg.layout.profiles, snapshot]
+
     if (get().layoutEditMode) {
       set({ layoutEditDirty: false, layoutEditSnapshot: null })
     }
     await get().patchConfig({
       layout: {
         ...cfg.layout,
-        activeProfileId: newId,
-        profiles: [...cfg.layout.profiles, clone]
+        activeProfileId: targetId,
+        profiles: nextProfiles
       }
     })
+    get().showNotice(
+      existing ? `Конфиг «${trimmed}» обновлён` : `Конфиг «${trimmed}» сохранён`,
+      'Сохранены раскладка, обои, цвета, анимации, эффекты и масштаб.',
+      'info'
+    )
   },
 
   switchLayoutProfile: async (id) => {
     const cfg = get().config
-    if (!cfg.layout.profiles.some((p) => p.id === id)) return
-    await get().patchConfig({
+    const target = cfg.layout.profiles.find((p) => p.id === id)
+    if (!target) return
+    const patch: DeepPartial<AppConfig> = {
       layout: { ...cfg.layout, activeProfileId: id }
-    })
+    }
+    if (target.themeSnapshot) {
+      patch.theme = structuredClone(target.themeSnapshot)
+    }
+    if (typeof target.uiScale === 'number' && Number.isFinite(target.uiScale)) {
+      patch.uiScale = target.uiScale
+    }
+    await get().patchConfig(patch)
+    get().showNotice(
+      `Конфиг «${target.name}» применён`,
+      target.themeSnapshot
+        ? 'Применены раскладка, обои, цвета и эффекты профиля.'
+        : 'Применена раскладка профиля.',
+      'info'
+    )
   },
 
   deleteLayoutProfile: async (id) => {
@@ -882,7 +924,30 @@ export const useAppStore = create<AppState>((set, get) => ({
           return nextP
         }
         const maxZ = tab.widgets.reduce((m, w) => Math.max(m, w.zIndex), 1)
-        const maxBottom = tab.widgets.reduce((m, w) => Math.max(m, w.ny + w.nh), 0)
+        const allServers = get().servers
+        const groupedServerIds = new Set(cfg.serverGroups.flatMap((g) => g.serverIds))
+        const maxBottom = tab.widgets.reduce((m, w) => {
+          let effectiveNh = w.nh
+          if (w.type === 'servers-list') {
+            if (cfg.ungroupedServersCollapsed) {
+              effectiveNh = round5(40 / REF_VIEWPORT_H)
+            } else {
+              const count = allServers.filter((s) => !groupedServerIds.has(s.id)).length
+              const estPx = count === 0 ? 78 : 40 + 12 + count * 40
+              effectiveNh = round5(estPx / REF_VIEWPORT_H)
+            }
+          } else if (w.type === 'server-group') {
+            const grp = cfg.serverGroups.find((g) => g.id === w.props?.groupId)
+            if (grp?.collapsed) {
+              effectiveNh = round5(40 / REF_VIEWPORT_H)
+            } else {
+              const count = grp?.serverIds.length ?? 0
+              const estPx = 40 + 12 + Math.max(1, count) * 40
+              effectiveNh = round5(estPx / REF_VIEWPORT_H)
+            }
+          }
+          return Math.max(m, w.ny + effectiveNh)
+        }, 0)
         const ny = round5(maxBottom > 0 ? maxBottom + 12 / REF_VIEWPORT_H : 186 / REF_VIEWPORT_H)
         tab.widgets.push({
           id: `w-grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,

@@ -35,8 +35,10 @@ export class WinHelperBridge {
     const pacArg = spec.mode === 'pac' ? psQuote(spec.pacUrl) : '$null'
 
     const ps = `
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @"
+$ErrorActionPreference = 'SilentlyContinue'
+$ok = $false
+try {
+  Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 
@@ -136,20 +138,51 @@ public static class WdskWinInet {
     }
 }
 "@
-$ok = [WdskWinInet]::Apply(${flags}, ${serverArg}, ${bypassArg}, ${pacArg})
+  $ok = [WdskWinInet]::Apply(${flags}, ${serverArg}, ${bypassArg}, ${pacArg})
+} catch {
+  $ok = $false
+}
+
 $inet = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
-if (${flags} -eq 1) {
-  Remove-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue
-  Remove-ItemProperty -Path $inet -Name AutoConfigURL -ErrorAction SilentlyContinue
-} elseif (${flags} -eq 5) {
-  Remove-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue
-} elseif (${flags} -eq 3) {
-  Remove-ItemProperty -Path $inet -Name AutoConfigURL -ErrorAction SilentlyContinue
+if (-not $ok) {
+  # Fallback when csc.exe / Add-Type is blocked or delayed by AV: update Registry + DefaultConnectionSettings directly
+  if (${flags} -eq 5) {
+    Set-ItemProperty -Path $inet -Name ProxyEnable -Value 0 -Type DWord
+    Set-ItemProperty -Path $inet -Name AutoConfigURL -Value ${pacArg} -Type String
+    Remove-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue
+  } elseif (${flags} -eq 3) {
+    Set-ItemProperty -Path $inet -Name ProxyEnable -Value 1 -Type DWord
+    Set-ItemProperty -Path $inet -Name ProxyServer -Value ${serverArg} -Type String
+    Set-ItemProperty -Path $inet -Name ProxyOverride -Value ${bypassArg} -Type String
+    Remove-ItemProperty -Path $inet -Name AutoConfigURL -ErrorAction SilentlyContinue
+  } else {
+    Set-ItemProperty -Path $inet -Name ProxyEnable -Value 0 -Type DWord
+    Remove-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $inet -Name AutoConfigURL -ErrorAction SilentlyContinue
+  }
+  $connPath = "$inet\\Connections"
+  $raw = (Get-ItemProperty -Path $connPath -Name DefaultConnectionSettings -ErrorAction SilentlyContinue).DefaultConnectionSettings
+  if ($raw -and $raw.Length -ge 12) {
+    [byte[]]$buf = $raw
+    $buf[4] = [byte](($buf[4] + 1) % 256)
+    $buf[8] = [byte]${flags}
+    Set-ItemProperty -Path $connPath -Name DefaultConnectionSettings -Value $buf -Type Binary
+  }
+  $ok = $true
+} else {
+  if (${flags} -eq 1) {
+    Remove-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $inet -Name AutoConfigURL -ErrorAction SilentlyContinue
+  } elseif (${flags} -eq 5) {
+    Remove-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue
+  } elseif (${flags} -eq 3) {
+    Remove-ItemProperty -Path $inet -Name AutoConfigURL -ErrorAction SilentlyContinue
+  }
 }
 if ($ok) { 'OK' } else { 'FAIL' }
 `
     try {
-      const out = await this.runPowerShell(ps, 8000)
+      const out = await this.runPowerShell(ps, 15000)
       return out === 'OK'
     } catch {
       return false

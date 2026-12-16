@@ -91,6 +91,9 @@ export function registerIpcHandlers(svc: AppServices): void {
     if (partial.hotkeys !== undefined) {
       hotkeyManager.sync(next.hotkeys)
     }
+    if (partial.gameRules !== undefined && singBox.getStatus().state === 'connected' && singBox.getStatus().tunActive) {
+      void connectOrReload()
+    }
     const mainWin = svc.getWindow()
     if (!mainWin || ev.sender !== mainWin.webContents) {
       emit('config:updated', next)

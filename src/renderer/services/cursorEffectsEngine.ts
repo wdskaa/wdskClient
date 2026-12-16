@@ -207,6 +207,8 @@ export class CursorEffectsEngine {
 
   // Accent color cache (refreshed <= 4x/sec to follow Live Ambilight with zero thrashing)
   private accentRgb: [number, number, number] = [124, 92, 255]
+  private dprCap = DPR_CAP
+  private slowFrameStreak = 0
   private lastAccentReadAt = 0
   private tmpRgb: [number, number, number] = [124, 92, 255]
 
@@ -316,7 +318,7 @@ export class CursorEffectsEngine {
     const rect = this.canvas.getBoundingClientRect()
     const w = Math.max(1, Math.round(rect.width || window.innerWidth))
     const h = Math.max(1, Math.round(rect.height || window.innerHeight))
-    const dpr = Math.min(window.devicePixelRatio || 1, DPR_CAP)
+    const dpr = Math.min(window.devicePixelRatio || 1, this.dprCap)
 
     if (w !== this.width || h !== this.height || dpr !== this.dpr || this.canvas.width === 0) {
       this.width = w
@@ -605,7 +607,9 @@ export class CursorEffectsEngine {
   private refreshAccentRgb(now: number): void {
     if (now - this.lastAccentReadAt < 250) return
     this.lastAccentReadAt = now
-    const raw = getComputedStyle(document.documentElement).getPropertyValue('--acc-rgb').trim()
+    const raw =
+      document.documentElement.style.getPropertyValue('--acc-rgb').trim() ||
+      getComputedStyle(document.documentElement).getPropertyValue('--acc-rgb').trim()
     if (!raw) return
     const parts = raw.split(',')
     if (parts.length === 3) {
@@ -658,7 +662,19 @@ export class CursorEffectsEngine {
     this.rafId = null
     if (this.destroyed || this.suspended || !this.ctx) return
 
-    const dtMs = clamp(now - this.lastFrameAt, 1, 32)
+    const rawDelta = now - this.lastFrameAt
+    // Auto-adapt DPR to 1.0 on low-end GPUs (e.g. GT 440) if frames consistently take >38ms
+    if (this.dprCap > 1 && rawDelta > 38 && rawDelta < 250) {
+      this.slowFrameStreak += 1
+      if (this.slowFrameStreak >= 12) {
+        this.dprCap = 1
+        this.slowFrameStreak = 0
+        this.syncCanvasSize()
+      }
+    } else if (rawDelta <= 24) {
+      this.slowFrameStreak = 0
+    }
+    const dtMs = clamp(rawDelta, 1, 32)
     this.lastFrameAt = now
     const dt = dtMs / 1000
     const timeSec = now * 0.001

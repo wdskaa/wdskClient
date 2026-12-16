@@ -1,9 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Plus, RotateCcw } from 'lucide-react'
 import type { EditableTabId, WidgetInstance } from '../../../shared/types/layout'
 import { getActiveProfile, useAppStore } from '../../store/useAppStore'
 import { WIDGET_REGISTRY } from '../../layout/widgetRegistry'
+import {
+  getReflowContentScale,
+  isAutoHeightWidget,
+  isCollapsedServerBoard,
+  resolveEffectiveRects
+} from '../../layout/autoLayoutSolver'
 import {
   computeSnappedDrag,
   computeSnappedResize,
@@ -92,9 +98,19 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
   const [session, setSession] = useState<ActiveSession | null>(null)
   const [guides, setGuides] = useState<GuideLine[]>([])
   const [quickCatalogOpen, setQuickCatalogOpen] = useState(false)
+  const [measuredHeights, setMeasuredHeights] = useState<Record<string, number>>({})
+
+  const handleMeasureHeight = useCallback((widgetId: string, unscaledH: number) => {
+    setMeasuredHeights((prev) => {
+      const cur = prev[widgetId]
+      if (cur !== undefined && Math.abs(cur - unscaledH) < 1) return prev
+      return { ...prev, [widgetId]: unscaledH }
+    })
+  }, [])
 
   useEffect(() => {
     setQuickCatalogOpen(false)
+    setMeasuredHeights({})
   }, [tabId])
 
   const floatingAddButton = !layoutEditMode
@@ -165,10 +181,31 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
   }, [layoutEditMode])
 
   // Keep middle-mouse drag smooth even when transitioning from flow -> freeform
+  const resolvedRects = useMemo(
+    () =>
+      resolveEffectiveRects({
+        widgets,
+        viewport,
+        uiScale,
+        measuredUnscaledHeights: measuredHeights,
+        collapsedConfig: config,
+        activeSession: session
+          ? { widgetId: session.widgetId, kind: session.kind, currentRect: session.currentRect }
+          : null,
+        getMinSize: (type) => {
+          const m = WIDGET_REGISTRY[type]
+          return { minW: m?.minW ?? 72, minH: m?.minH ?? 32 }
+        }
+      }),
+    [widgets, viewport, uiScale, measuredHeights, config, session]
+  )
+
   const sessionRef = useRef<ActiveSession | null>(null)
   sessionRef.current = session
   const widgetsRef = useRef(widgets)
   widgetsRef.current = widgets
+  const resolvedRectsRef = useRef(resolvedRects)
+  resolvedRectsRef.current = resolvedRects
   const viewportRef = useRef(viewport)
   viewportRef.current = viewport
 
@@ -181,9 +218,12 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
       const dx = ev.clientX - s.startPointerX
       const dy = ev.clientY - s.startPointerY
       const curWidgets = widgetsRef.current
+      const curResolved = resolvedRectsRef.current
       const others = curWidgets
         .filter((w) => w.id !== s.widgetId)
         .map((w) => {
+          const existing = curResolved.get(w.id)
+          if (existing) return existing
           const meta = WIDGET_REGISTRY[w.type]
           return projectWidgetRect(w, vp, uiScale, meta?.minW ?? 72, meta?.minH ?? 32)
         })
@@ -256,7 +296,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
         nx: round5(pxRect.x / vpW),
         ny: round5(pxRect.y / vpH),
         nw: round5(pxRect.w / (vpW * sizeMult)),
-        nh: round5(pxRect.h / (vpH * sizeMult))
+        nh: isCollapsedServerBoard(w, config) ? w.nh : round5(pxRect.h / (vpH * sizeMult))
       }
     })
 
@@ -485,9 +525,11 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
     )
   }
 
-  // --- FREEFORM / EDIT MODE (Normalized 2D Viewport Projection) ---
+  // --- FREEFORM / EDIT MODE (Normalized 2D Viewport Projection + Auto-Height & Push-Down) ---
   const getVisualRect = (w: WidgetInstance): Rect => {
     if (session && session.widgetId === w.id) return session.currentRect
+    const resolved = resolvedRects.get(w.id)
+    if (resolved) return resolved
     const meta = WIDGET_REGISTRY[w.type]
     return projectWidgetRect(w, viewport, uiScale, meta?.minW ?? 72, meta?.minH ?? 32)
   }
@@ -563,13 +605,19 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
     } else if (session.kind === 'resize' && session.handle) {
       const target = widgets.find((w) => w.id === session.widgetId)
       const meta = target ? WIDGET_REGISTRY[target.type] : null
+      const effectiveMinH =
+        target && isCollapsedServerBoard(target, config)
+          ? session.startRect.h
+          : target && isAutoHeightWidget(target.type)
+            ? 44
+            : (meta?.minH ?? 32)
       const nextRect = computeSnappedResize(
         session.startRect,
         session.handle,
         dx,
         dy,
         meta?.minW ?? 72,
-        meta?.minH ?? 32,
+        effectiveMinH,
         viewport.w,
         snapEnabled,
         gridSize
@@ -581,7 +629,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
 
   const handlePointerUp = (): void => {
     if (!session || session.middleButton) return
-    const { widgetId, kind, currentRect, startRect } = session
+    const { widgetId, kind, handle, currentRect, startRect } = session
     setSession(null)
     setGuides([])
 
@@ -592,13 +640,35 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
       currentRect.h !== startRect.h
     if (!moved) return
 
+    const isHorizontalOnlyResize = kind === 'resize' && (handle === 'w' || handle === 'e')
     const maxZ = widgets.reduce((m, w) => Math.max(m, w.zIndex), 1)
     const next = widgets
-      .map((w) =>
-        w.id === widgetId
-          ? { ...commitRectToNormalized(w, currentRect, viewport, kind), zIndex: maxZ + 1 }
-          : w
-      )
+      .map((w) => {
+        if (w.id !== widgetId) return w
+        const committed = commitRectToNormalized(w, currentRect, viewport, kind)
+        let nextNh = committed.nh
+        let nextHasCustomHeight = w.hasCustomHeight
+
+        if (kind === 'resize' && isAutoHeightWidget(w.type)) {
+          if (isCollapsedServerBoard(w, config) || isHorizontalOnlyResize) {
+            nextNh = w.nh
+          } else {
+            const rawH = measuredHeights[w.id]
+            const naturalH =
+              rawH && rawH > 0 ? Math.ceil(rawH * getReflowContentScale(w, uiScale)) : 0
+            // Если пользователь сжал авто-виджет ниже реального контента — фиксируем лимит со скроллом;
+            // если растянул обратно до/больше контента — снова авто-подгонка без пустого хвоста.
+            nextHasCustomHeight = naturalH > 0 && currentRect.h < naturalH - 4
+          }
+        }
+
+        return {
+          ...committed,
+          nh: nextNh,
+          ...(nextHasCustomHeight !== undefined ? { hasCustomHeight: nextHasCustomHeight } : {}),
+          zIndex: maxZ + 1
+        }
+      })
       .sort((a, b) => a.zIndex - b.zIndex)
       .map((w, idx) => ({ ...w, zIndex: idx + 1 }))
     void updateTabWidgets(tabId, next, 'freeform')
@@ -654,23 +724,40 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
           )
         )}
 
-      {widgets.map((w) => (
-        <WidgetFrame
-          key={w.id}
-          tabId={tabId}
-          widget={w}
-          rect={getVisualRect(w)}
-          uiScale={uiScale}
-          editMode={layoutEditMode}
-          selected={selectedWidgetId === w.id}
-          dragging={session?.widgetId === w.id && session.activated}
-          onSelect={() => setSelectedWidgetId(w.id)}
-          onStartDrag={(e) => startDrag(w, e)}
-          onStartMiddleDrag={(e) => startMiddleDrag(w, e)}
-          onStartResize={(handle, e) => startResize(w, handle, e)}
-          onDelete={() => void deleteWidget(tabId, w.id)}
-        />
-      ))}
+      {widgets.map((w) => {
+        const rect = getVisualRect(w)
+        const autoH = isAutoHeightWidget(w.type)
+        const collapsed = isCollapsedServerBoard(w, config)
+        const rawMeasured = measuredHeights[w.id]
+        const isCapped = Boolean(
+          autoH &&
+            w.hasCustomHeight &&
+            !collapsed &&
+            rawMeasured &&
+            rawMeasured * getReflowContentScale(w, uiScale) > rect.h + 2
+        )
+        return (
+          <WidgetFrame
+            key={w.id}
+            tabId={tabId}
+            widget={w}
+            rect={rect}
+            uiScale={uiScale}
+            editMode={layoutEditMode}
+            selected={selectedWidgetId === w.id}
+            dragging={session?.widgetId === w.id && session.activated}
+            lockVerticalResize={collapsed}
+            autoHeight={autoH}
+            isCappedHeight={isCapped}
+            onMeasureHeight={handleMeasureHeight}
+            onSelect={() => setSelectedWidgetId(w.id)}
+            onStartDrag={(e) => startDrag(w, e)}
+            onStartMiddleDrag={(e) => startMiddleDrag(w, e)}
+            onStartResize={(handle, e) => startResize(w, handle, e)}
+            onDelete={() => void deleteWidget(tabId, w.id)}
+          />
+        )
+      })}
 
       {widgets.length === 0 && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-xs text-slate-400">

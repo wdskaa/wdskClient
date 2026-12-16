@@ -21,9 +21,10 @@ const REQUIRED_BINARIES = [
  * (e.g. when moving config to another PC or after deleting a wallpaper file).
  * Returns the number of cleaned paths.
  */
-export function sanitizeBrokenMediaPaths(config: AppConfig): number {
+function sanitizeSingleThemeMedia(theme: AppConfig['theme'] | undefined): number {
+  if (!theme) return 0
   let cleaned = 0
-  const wp = config.theme?.wallpaper
+  const wp = theme.wallpaper
   if (wp) {
     if (wp.localPath && !fs.existsSync(wp.localPath)) {
       wp.localPath = null
@@ -49,7 +50,7 @@ export function sanitizeBrokenMediaPaths(config: AppConfig): number {
     }
   }
 
-  const cb = config.theme?.connectButton
+  const cb = theme.connectButton
   if (cb) {
     if (cb.customImagePath && !fs.existsSync(cb.customImagePath)) {
       cb.customImagePath = null
@@ -75,6 +76,18 @@ export function sanitizeBrokenMediaPaths(config: AppConfig): number {
     }
   }
 
+  return cleaned
+}
+
+export function sanitizeBrokenMediaPaths(config: AppConfig): number {
+  let cleaned = sanitizeSingleThemeMedia(config.theme)
+  if (Array.isArray(config.layout?.profiles)) {
+    for (const prof of config.layout.profiles) {
+      if (prof.themeSnapshot) {
+        cleaned += sanitizeSingleThemeMedia(prof.themeSnapshot)
+      }
+    }
+  }
   return cleaned
 }
 

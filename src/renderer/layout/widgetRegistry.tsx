@@ -28,6 +28,7 @@ import {
   RulesAddFormWidget,
   RulesDomainsListWidget,
   RulesAppsListWidget,
+  RulesGameServerWidget,
   SpeedControlsWidget,
   SpeedResultsWidget,
   SpeedHistoryWidget,
@@ -1051,7 +1052,7 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetMeta> = {
   },
   'rules-apps-list': {
     type: 'rules-apps-list',
-    label: 'Приложения и игры (VPN / Zapret)',
+    label: 'Приложения (основной VPN / Zapret)',
     category: 'atomic',
     scaleMode: 'reflow',
     defaultW: 864,
@@ -1059,6 +1060,17 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetMeta> = {
     minW: 280,
     minH: 140,
     render: (w) => <RulesAppsListWidget widget={w} />
+  },
+  'rules-game-server': {
+    type: 'rules-game-server',
+    label: 'Игровой сервер и список игр',
+    category: 'atomic',
+    scaleMode: 'reflow',
+    defaultW: 864,
+    defaultH: 280,
+    minW: 280,
+    minH: 160,
+    render: (w) => <RulesGameServerWidget widget={w} />
   },
 
   // Atomic Speedtest
@@ -1215,6 +1227,7 @@ export const CATALOG_WIDGET_TYPES: WidgetType[] = [
   'rules-add-form',
   'rules-domains-list',
   'rules-apps-list',
+  'rules-game-server',
   'speed-controls',
   'speed-results',
   'speed-history',

@@ -21,3 +21,10 @@ export interface AppTunRule {
   preferredServerId: string | null
   autoActivateTun: boolean
 }
+
+export interface GameAppRule {
+  id: string
+  processName: string
+  displayName: string
+  enabled: boolean
+}

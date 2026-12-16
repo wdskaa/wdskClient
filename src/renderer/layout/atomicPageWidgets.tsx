@@ -16,11 +16,14 @@ import {
   Power,
   Search,
   Activity,
-  Siren
+  Siren,
+  Gamepad2,
+  ArrowRight,
+  X
 } from 'lucide-react'
 import type { WidgetInstance } from '../../shared/types/layout'
 import type { ServerGroup, ServerNode } from '../../shared/types/server'
-import type { AppRoutingAction, DomainAction } from '../../shared/types/routing'
+import type { AppRoutingAction, DomainAction, GameAppRule } from '../../shared/types/routing'
 import type { GuardMode } from '../../shared/types/config'
 import { useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
@@ -297,7 +300,7 @@ export const ServersListWidget: React.FC<{ widget: WidgetInstance }> = ({ widget
 
   return (
     <>
-      <div className="h-full overflow-y-auto pr-0.5 wdsk-scroll-mask">
+      <div className="h-full flex flex-col min-h-0">
         <ServerGroupSection
           group={null}
           title={widget.customTitle || (groups.length > 0 ? 'Без группы' : 'Все серверы')}
@@ -360,7 +363,7 @@ export const ServerGroupBoardWidget: React.FC<{ widget: WidgetInstance }> = ({ w
 
   return (
     <>
-      <div className="h-full overflow-y-auto pr-0.5 wdsk-scroll-mask">
+      <div className="h-full flex flex-col min-h-0">
         <ServerGroupSection
           group={group}
           title={widget.customTitle || group.name}
@@ -525,7 +528,12 @@ export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ w
       <div className="text-xs font-semibold text-white wdsk-readable shrink-0">
         {widget.customTitle || `Правила доменов (${config.domainRules.length})`}
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 flex-1 min-h-0 overflow-y-auto pr-1 wdsk-scroll-mask">
+      {config.domainRules.length === 0 ? (
+        <div className="text-xs text-slate-400 py-2 text-center">
+          Список доменов пуст — добавьте сайт выше.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 flex-1 min-h-0 overflow-y-auto pr-1">
         {config.domainRules.map((r) => (
           <div
             key={r.id}
@@ -569,7 +577,8 @@ export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ w
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
     </GlassCard>
   )
 }
@@ -594,7 +603,7 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
     const cleanExe = appExe.trim()
     if (!cleanExe) return
     if (config.appTunRules.some((a) => a.processName.trim().toLowerCase() === cleanExe.toLowerCase())) {
-      showNotice('Приложение уже добавлено', `Процесс «${cleanExe}» уже есть в списке игр и приложений.`, 'warning')
+      showNotice('Приложение уже добавлено', `Процесс «${cleanExe}» уже есть в списке приложений.`, 'warning')
       return
     }
     const next = await window.wdsk.routing.upsertAppRule({
@@ -612,8 +621,14 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
 
   return (
     <GlassCard className="h-full p-3.5 flex flex-col gap-2.5">
-      <div className="text-xs font-semibold text-white wdsk-readable shrink-0">
-        {widget.customTitle || 'Приложения и Игры (через VPN или Напрямую / Zapret)'}
+      <div className="wdsk-readable shrink-0">
+        <div className="text-xs font-semibold text-white">
+          {widget.customTitle || 'Приложения (через основной VPN или Напрямую / Zapret)'}
+        </div>
+        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+          Приложения из этого списка работают через ваш основной выбранный сервер VPN (либо напрямую через Zapret) и не
+          запускают игровой сервер.
+        </div>
       </div>
       <div className="flex flex-wrap gap-2 shrink-0">
         <input
@@ -623,7 +638,7 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
           onKeyDown={(e) => {
             if (e.key === 'Enter') void handleAddApp()
           }}
-          placeholder="RocketLeague.exe или Discord.exe"
+          placeholder="Discord.exe или Telegram.exe"
           className="flex-1 min-w-[140px] bg-black/45 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none"
         />
         <input
@@ -657,6 +672,11 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
         </button>
       </div>
       <div className="space-y-1.5 flex-1 min-h-0 overflow-y-auto pr-1">
+        {config.appTunRules.length === 0 && (
+          <div className="text-xs text-slate-400 py-2 text-center">
+            Список приложений пуст — добавьте .exe выше.
+          </div>
+        )}
         {config.appTunRules.map((app) => {
           const action: AppRoutingAction = app.action ?? 'vpn'
           const isVpn = action === 'vpn'
@@ -713,6 +733,276 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
             </div>
           )
         })}
+      </div>
+    </GlassCard>
+  )
+}
+
+export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }) => {
+  const config = useAppStore((s) => s.config)
+  const servers = useAppStore((s) => s.servers)
+  const activeGameBanner = useAppStore((s) => s.activeGameBanner)
+  const patchConfig = useAppStore((s) => s.patchConfig)
+  const selectServer = useAppStore((s) => s.selectServer)
+  const setActiveTab = useAppStore((s) => s.setActiveTab)
+  const showNotice = useAppStore((s) => s.showNotice)
+
+  const [gameExe, setGameExe] = useState('')
+  const [gameDisplay, setGameDisplay] = useState('')
+
+  const gameRules = config.gameRules ?? []
+  const gameServer = config.defaultGameServerId
+    ? servers.find((s) => s.id === config.defaultGameServerId) ?? null
+    : null
+  const custom = gameServer ? config.serverCustomizations?.[gameServer.id] : undefined
+  const gameServerName = custom?.customName || gameServer?.name || null
+  const autoSwitchEnabled = Boolean(config.autoSwitchGameServer)
+
+  const handlePickGameExe = async (): Promise<void> => {
+    const p = await window.wdsk.config.pickMediaFile('exe')
+    if (!p) return
+    const base = p.split(/[\\/]/).pop() ?? p
+    setGameExe(base)
+    if (!gameDisplay) setGameDisplay(base.replace(/\.exe$/i, ''))
+  }
+
+  const handleAddGame = async (): Promise<void> => {
+    const cleanExe = gameExe.trim()
+    if (!cleanExe) return
+    if (gameRules.some((g) => g.processName.trim().toLowerCase() === cleanExe.toLowerCase())) {
+      showNotice('Игра уже добавлена', `Процесс «${cleanExe}» уже есть в списке игр.`, 'warning')
+      return
+    }
+    const nextGame: GameAppRule = {
+      id: `game-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      processName: cleanExe,
+      displayName: gameDisplay.trim() || cleanExe.replace(/\.exe$/i, ''),
+      enabled: true
+    }
+    await patchConfig({ gameRules: [nextGame, ...gameRules] })
+    setGameExe('')
+    setGameDisplay('')
+  }
+
+  const handleToggleGame = async (id: string, enabled: boolean): Promise<void> => {
+    await patchConfig({
+      gameRules: gameRules.map((g) => (g.id === id ? { ...g, enabled } : g))
+    })
+  }
+
+  const handleDeleteGame = async (id: string): Promise<void> => {
+    await patchConfig({
+      gameRules: gameRules.filter((g) => g.id !== id)
+    })
+  }
+
+  return (
+    <GlassCard className="h-full p-3.5 flex flex-col gap-3 border-purple-400/20">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="w-7 h-7 rounded-lg bg-purple-500/20 border border-purple-400/45 flex items-center justify-center shrink-0">
+            <Gamepad2 className="w-4 h-4 text-purple-300" />
+          </span>
+          <div className="min-w-0 wdsk-readable">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-white truncate">
+                {widget.customTitle || 'Игровой сервер'}
+              </span>
+              {activeGameBanner && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-purple-500/25 border border-purple-400/50 text-purple-200 shrink-0">
+                  В ИГРЕ: {activeGameBanner}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+              Нажмите на джойстик рядом с нужным сервером во вкладке «Серверы» — он будет использоваться только для
+              игр из списка ниже. Верхний список «Приложения» работает через ваш основной VPN.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Selected Game Server display */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-black/30 border border-white/10">
+        {gameServer ? (
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <CountryFlagSvg code={gameServer.countryCode} className="w-6 h-4 shrink-0" />
+            <div className="min-w-0 flex-1 wdsk-readable">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-white truncate">{gameServerName}</span>
+                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-400/35 text-purple-200 shrink-0">
+                  {gameServer.protocol === 'xray-json' ? 'JSON' : gameServer.protocol}
+                </span>
+                {gameServer.lastLatencyMs != null && (
+                  <span
+                    className={`text-[11px] font-mono font-semibold shrink-0 ${
+                      gameServer.lastLatencyMs < 140 ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {gameServer.lastLatencyMs}ms
+                  </span>
+                )}
+              </div>
+              {!gameServer.udpGameSafe && (
+                <div className="text-[10px] text-amber-300/90 mt-0.5">
+                  Внимание: QUIC / Hysteria2 может резать крупные UDP-пакеты — для игр лучше VLESS.
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 text-xs text-slate-400 min-w-0 flex-1">
+            <Gamepad2 className="w-4 h-4 text-slate-500 shrink-0" />
+            <span>Игровой сервер не выбран — нажмите на джойстик у нужного сервера.</span>
+          </div>
+        )}
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {servers.length > 0 && (
+            <select
+              value={gameServer?.id ?? ''}
+              onChange={(e) => {
+                const id = e.target.value
+                if (id) void selectServer(id, 'game')
+                else void patchConfig({ defaultGameServerId: null })
+              }}
+              aria-label="Быстрый выбор игрового сервера"
+              className="bg-black/65 border border-white/12 rounded-lg px-2 py-1.5 text-[11px] text-slate-200 max-w-[160px] cursor-pointer focus:outline-none"
+            >
+              <option value="">Не выбран</option>
+              {servers.map((srv) => (
+                <option key={srv.id} value={srv.id}>
+                  {config.serverCustomizations?.[srv.id]?.customName || srv.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={() => setActiveTab('servers')}
+            className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white/8 hover:bg-white/15 border border-white/12 text-white cursor-pointer flex items-center gap-1 transition"
+          >
+            <span>Серверы</span>
+            <ArrowRight className="w-3 h-3" />
+          </button>
+          {gameServer && (
+            <button
+              type="button"
+              onClick={() => void patchConfig({ defaultGameServerId: null })}
+              title="Сбросить выбор игрового сервера"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer transition"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Auto-switch toggle */}
+      <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/8">
+        <div className="min-w-0 wdsk-readable">
+          <div className="text-xs font-medium text-white">
+            Включать игровой сервер автоматически при запуске игры
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+            При запуске любой игры из списка ниже клиент сам подключится к игровому серверу, а после выхода вернёт ваш
+            прежний сервер и исходное состояние VPN (вкл/выкл).
+          </div>
+        </div>
+        <div className="shrink-0">
+          <TogglePill
+            checked={autoSwitchEnabled}
+            onChange={(v) => void patchConfig({ autoSwitchGameServer: v })}
+          />
+        </div>
+      </div>
+
+      {/* Dedicated Games List Card (separate from regular Apps above) */}
+      <div className="p-3 rounded-xl bg-black/25 border border-purple-400/20 space-y-2.5">
+        <div className="flex items-center justify-between gap-2 wdsk-readable">
+          <div>
+            <div className="text-xs font-semibold text-white">Игры для игрового сервера ({gameRules.length})</div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              Все игры ниже работают через выделенный игровой сервер и запускают автопереключение.
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={gameExe}
+            onChange={(e) => setGameExe(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void handleAddGame()
+            }}
+            placeholder="RocketLeague.exe или Valorant.exe"
+            className="flex-1 min-w-[150px] bg-black/45 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none"
+          />
+          <input
+            type="text"
+            value={gameDisplay}
+            onChange={(e) => setGameDisplay(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void handleAddGame()
+            }}
+            placeholder="Название игры"
+            className="w-32 bg-black/45 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void handlePickGameExe()}
+            className="px-2.5 py-1.5 rounded-lg text-xs bg-white/8 hover:bg-white/14 border border-white/12 text-white cursor-pointer flex items-center gap-1"
+          >
+            <FolderOpen className="w-3.5 h-3.5" /> .exe
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleAddGame()}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-purple-500/80 hover:bg-purple-500 border border-purple-400/60 cursor-pointer flex items-center gap-1 transition"
+          >
+            <Plus className="w-3.5 h-3.5" /> Добавить
+          </button>
+        </div>
+
+        <div className="space-y-1.5">
+          {gameRules.length === 0 ? (
+            <div className="text-xs text-slate-400 py-2 text-center">
+              Список игр пуст — добавьте .exe нужной игры выше.
+            </div>
+          ) : (
+            gameRules.map((game) => (
+              <div
+                key={game.id}
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/35 border border-purple-400/15"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">{game.displayName}</div>
+                  <div className="text-[11px] font-mono text-slate-400 truncate">
+                    {game.processName} · через игровой сервер
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md border font-mono bg-purple-500/20 text-purple-200 border-purple-400/45">
+                    GAME VPN
+                  </span>
+                  <TogglePill
+                    checked={game.enabled}
+                    onChange={(v) => void handleToggleGame(game.id, v)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteGame(game.id)}
+                    title="Удалить игру"
+                    className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </GlassCard>
   )

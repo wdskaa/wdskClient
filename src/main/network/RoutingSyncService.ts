@@ -30,7 +30,48 @@ const COMPANION_DOMAINS: Record<string, string[]> = {
     'deepmind.google'
   ],
   'chatgpt.com': ['oaistatic.com', 'oaiusercontent.com', 'openai.com', 'auth0.openai.com'],
+  'openai.com': ['chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'auth0.openai.com'],
   'claude.ai': ['anthropic.com', 'claude.com'],
+  'grok.com': ['x.ai', 'x.com'],
+  'perplexity.ai': ['pplx.ai'],
+  'character.ai': ['characterai.io'],
+  'cursor.com': ['cursor.sh', 'cursor-cdn.com'],
+  'deviantart.com': ['wixmp.com', 'deviantart.net', 'wixstatic.com', 'sta.sh', 'wix.com'],
+  'instagram.com': ['cdninstagram.com', 'fbcdn.net'],
+  'facebook.com': ['fbcdn.net', 'fbsbx.com', 'messenger.com', 'fb.com'],
+  'x.com': ['twitter.com', 'twimg.com', 't.co'],
+  'twitter.com': ['x.com', 'twimg.com', 't.co'],
+  'pixiv.net': ['pximg.net', 'fanbox.cc', 'booth.pm'],
+  'reddit.com': ['redd.it', 'redditstatic.com', 'redditmedia.com', 'redditinc.com'],
+  'pinterest.com': ['pinimg.com'],
+  'patreon.com': ['patreonusercontent.com'],
+  'discord.com': ['discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media', 'discordcdn.com'],
+  'spotify.com': ['scdn.co', 'spotifycdn.com'],
+  'twitch.tv': ['ttvnw.net', 'jtvnw.net', 'ext-twitch.tv'],
+  'youtube.com': ['googlevideo.com', 'ytimg.com', 'ggpht.com', 'youtu.be', 'youtubei.googleapis.com'],
+  'github.com': ['githubusercontent.com', 'githubassets.com', 'github.io', 'githubapp.com'],
+  'fandom.com': ['nocookie.net'],
+  'imgur.com': ['imgur.io'],
+  'vimeo.com': ['vimeocdn.com'],
+  'dailymotion.com': ['dmcdn.net'],
+  'mangadex.org': ['mangadex.network'],
+  'notion.so': ['notion.site', 'notion-static.com'],
+  'figma.com': ['figma.net'],
+  'canva.com': ['canva-static.com'],
+  'linkedin.com': ['licdn.com'],
+  'quora.com': ['quoracdn.net'],
+  'imdb.com': ['media-imdb.com'],
+  'bilibili.com': ['hdslb.com', 'bilivideo.com'],
+  'kemono.su': ['kemono.party', 'kemono.cr'],
+  'kemono.party': ['kemono.su', 'kemono.cr'],
+  'kemono.cr': ['kemono.su', 'kemono.party'],
+  'danbooru.donmai.us': ['donmai.us'],
+  'rule34.xxx': ['rule34.paheal.net'],
+  'pornhub.com': ['phncdn.com', 'pornhub.org'],
+  'xvideos.com': ['xvideos-cdn.com'],
+  'netflix.com': ['nflxext.com', 'nflximg.net', 'nflximg.com', 'nflxso.net', 'nflxvideo.net'],
+  'steampowered.com': ['steamcommunity.com', 'steamstatic.com', 'steamcontent.com', 'steamusercontent.com'],
+  'epicgames.com': ['unrealengine.com', 'epicgames.dev'],
   'tiktok.com': [
     'tiktokv.com',
     'tiktokcdn.com',
@@ -70,11 +111,24 @@ function cleanPattern(raw: string): string {
 
 export function expandWithCompanionDomains(domains: string[]): string[] {
   const out = new Set<string>()
-  for (const d of domains) {
+  for (const raw of domains) {
+    const d = cleanPattern(raw)
+    if (!d) continue
     out.add(d)
-    const extra = COMPANION_DOMAINS[d]
-    if (extra) {
-      for (const e of extra) out.add(e)
+    const normalized = d.replace(/^www\./, '')
+    const directExtra = COMPANION_DOMAINS[d] ?? COMPANION_DOMAINS[normalized]
+    if (directExtra) {
+      for (const e of directExtra) out.add(e)
+    }
+    // Also match root eTLD+1 when user enters a subdomain (e.g. sub.deviantart.com -> deviantart.com companions)
+    const parts = normalized.split('.')
+    if (parts.length > 2) {
+      const root = parts.slice(-2).join('.')
+      const rootExtra = COMPANION_DOMAINS[root]
+      if (rootExtra) {
+        out.add(root)
+        for (const e of rootExtra) out.add(e)
+      }
     }
   }
   return Array.from(out)
@@ -82,7 +136,7 @@ export function expandWithCompanionDomains(domains: string[]): string[] {
 
 export function buildZenPacContent(config: AppConfig, mixedPort: number): string {
   const directExactSet = new Set<string>()
-  const directSuffixSet = new Set<string>(DEFAULT_DIRECT_SUFFIXES)
+  const explicitDirectSuffixSet = new Set<string>()
   const directKeywordSet = new Set<string>()
 
   const vpnExactSet = new Set<string>()
@@ -97,7 +151,7 @@ export function buildZenPacContent(config: AppConfig, mixedPort: number): string
     if (rule.action === 'direct' || rule.action === 'direct_zapret') {
       if (rule.matchType === 'domain') directExactSet.add(pat)
       else if (rule.matchType === 'domain_keyword') directKeywordSet.add(pat)
-      else directSuffixSet.add(pat)
+      else explicitDirectSuffixSet.add(pat)
     } else if (rule.action === 'vpn') {
       if (rule.matchType === 'domain') vpnExactSet.add(pat)
       else if (rule.matchType === 'domain_keyword') vpnKeywordSet.add(pat)
@@ -106,6 +160,15 @@ export function buildZenPacContent(config: AppConfig, mixedPort: number): string
   }
 
   const vpnSuffixes = expandWithCompanionDomains(vpnSuffixRaw)
+  const vpnSuffixSet = new Set(vpnSuffixes)
+
+  // Keep DEFAULT_DIRECT_SUFFIXES (e.g. YouTube/Zapret bypass) unless the user explicitly added them to VPN!
+  const directSuffixSet = new Set<string>(explicitDirectSuffixSet)
+  for (const def of DEFAULT_DIRECT_SUFFIXES) {
+    if (!vpnSuffixSet.has(def) && !vpnExactSet.has(def)) {
+      directSuffixSet.add(def)
+    }
+  }
   const directExactArr = JSON.stringify(Array.from(directExactSet))
   const directSuffixArr = JSON.stringify(Array.from(directSuffixSet), null, 2)
   const directKeywordArr = JSON.stringify(Array.from(directKeywordSet))

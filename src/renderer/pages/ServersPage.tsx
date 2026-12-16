@@ -70,7 +70,7 @@ export const ServersPage: React.FC = () => {
         <div>
           <h2 className="text-base font-bold text-white">Серверы и подписки</h2>
           <p className="text-xs text-slate-400">
-            Перетаскивайте серверы в группы · геймпад назначает отдельный VLESS-сервер для Rocket League
+            Перетаскивайте серверы в группы · джойстик назначает выделенный игровой сервер для игр через VPN
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -205,7 +205,7 @@ export const App: React.FC = () => {
       <CursorEffectsLayer />
 
       {/* Frameless Custom Titlebar */}
-      <header className="relative z-20 drag-region flex items-center justify-between gap-3 px-4 py-2.5 border-b border-white/10 bg-black/35 backdrop-blur-md shrink-0">
+      <header className="wdsk-shell-chrome relative z-20 drag-region flex items-center justify-between gap-3 px-4 py-2.5 border-b border-white/10 bg-black/35 backdrop-blur-md shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src={appIconUrl}
@@ -257,7 +257,7 @@ export const App: React.FC = () => {
         {/* Customizable Sidebar */}
         <aside
           style={{ width: effectiveSidebarWidth }}
-          className="relative shrink-0 p-2.5 border-r border-white/10 bg-black/25 backdrop-blur-md flex flex-col justify-between transition-[width] duration-75"
+          className="wdsk-shell-chrome relative shrink-0 p-2.5 border-r border-white/10 bg-black/25 backdrop-blur-md flex flex-col justify-between transition-[width] duration-75"
         >
           <nav ref={navRef} className="relative space-y-1">
             {/* Sliding Active Pill Indicator */}

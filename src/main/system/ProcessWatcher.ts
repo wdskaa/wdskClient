@@ -1,14 +1,21 @@
 import type { AppConfig } from '../../shared/types/config'
 import { WinHelperBridge } from '../system/WinHelperBridge'
 
+export interface ProcessStateEvent {
+  kind: 'game' | 'app'
+  processName: string
+  active: boolean
+}
+
 export class ProcessWatcher {
   private timer: NodeJS.Timeout | null = null
   private activeGameProcess: string | null = null
+  private activeAppProcess: string | null = null
 
   constructor(
     private readonly winHelper: WinHelperBridge,
     private readonly getConfig: () => AppConfig,
-    private readonly onGameStateChange: (processName: string, active: boolean) => void
+    private readonly onStateChange: (ev: ProcessStateEvent) => void
   ) {}
 
   start(): void {
@@ -24,6 +31,7 @@ export class ProcessWatcher {
       this.timer = null
     }
     this.activeGameProcess = null
+    this.activeAppProcess = null
   }
 
   getActiveGameProcess(): string | null {
@@ -32,29 +40,52 @@ export class ProcessWatcher {
 
   private async poll(): Promise<void> {
     const cfg = this.getConfig()
-    if (cfg.network.routingMode === 'tun') return
-    const autoRules = cfg.appTunRules.filter(
-      (r) => r.enabled && (r.action ?? 'vpn') === 'vpn' && r.autoActivateTun
-    )
-    if (autoRules.length === 0) {
+    const isFullTun = cfg.network.routingMode === 'tun'
+
+    // 1. Выделенные игры (список в блоке «Игровой сервер») — отслеживаются независимо от обычных приложений
+    const gameRules = (cfg.gameRules ?? []).filter((r) => r.enabled)
+
+    // 2. Обычные VPN-приложения (список «Приложения») — авто-TUN только когда не включён полный TUN
+    const appRules = isFullTun
+      ? []
+      : cfg.appTunRules.filter((r) => r.enabled && (r.action ?? 'vpn') === 'vpn' && r.autoActivateTun)
+
+    if (gameRules.length === 0 && appRules.length === 0) {
       if (this.activeGameProcess) {
         const prev = this.activeGameProcess
         this.activeGameProcess = null
-        this.onGameStateChange(prev, false)
+        this.onStateChange({ kind: 'game', processName: prev, active: false })
+      }
+      if (this.activeAppProcess) {
+        const prev = this.activeAppProcess
+        this.activeAppProcess = null
+        this.onStateChange({ kind: 'app', processName: prev, active: false })
       }
       return
     }
 
     const running = await this.winHelper.listRunningProcessNames()
-    const found = autoRules.find((r) => running.has(r.processName.toLowerCase()))
 
-    if (found && this.activeGameProcess !== found.processName) {
-      this.activeGameProcess = found.processName
-      this.onGameStateChange(found.processName, true)
-    } else if (!found && this.activeGameProcess) {
+    // Check games first
+    const foundGame = gameRules.find((r) => running.has(r.processName.toLowerCase()))
+    if (foundGame && this.activeGameProcess !== foundGame.processName) {
+      this.activeGameProcess = foundGame.processName
+      this.onStateChange({ kind: 'game', processName: foundGame.processName, active: true })
+    } else if (!foundGame && this.activeGameProcess) {
       const prev = this.activeGameProcess
       this.activeGameProcess = null
-      this.onGameStateChange(prev, false)
+      this.onStateChange({ kind: 'game', processName: prev, active: false })
+    }
+
+    // Check regular apps independently
+    const foundApp = appRules.find((r) => running.has(r.processName.toLowerCase()))
+    if (foundApp && this.activeAppProcess !== foundApp.processName) {
+      this.activeAppProcess = foundApp.processName
+      this.onStateChange({ kind: 'app', processName: foundApp.processName, active: true })
+    } else if (!foundApp && this.activeAppProcess) {
+      const prev = this.activeAppProcess
+      this.activeAppProcess = null
+      this.onStateChange({ kind: 'app', processName: prev, active: false })
     }
   }
 }

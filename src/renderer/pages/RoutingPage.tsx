@@ -5,6 +5,7 @@ import { useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
 import { TogglePill } from '../components/common/TogglePill'
 import { LiveConnectionsModal } from '../components/routing/LiveConnectionsModal'
+import { RulesGameServerWidget } from '../layout/atomicPageWidgets'
 
 export const RoutingPage: React.FC = () => {
   const config = useAppStore((s) => s.config)
@@ -203,15 +204,23 @@ export const RoutingPage: React.FC = () => {
         </div>
       </GlassCard>
 
-      {/* Per-App Game / App Routing Rules */}
+      {/* Per-App Routing Rules (uses main VPN server, NOT game server) */}
       <GlassCard className="p-3.5 space-y-3">
-        <div className="text-xs font-semibold text-white">Приложения и Игры (через VPN или Напрямую / Zapret)</div>
+        <div>
+          <div className="text-xs font-semibold text-white">
+            Приложения (через основной VPN или Напрямую / Zapret)
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            Приложения из этого списка работают через ваш основной выбранный сервер VPN (либо напрямую через Zapret) и
+            не запускают игровой сервер.
+          </div>
+        </div>
         <div className="flex flex-wrap gap-2">
           <input
             type="text"
             value={appExe}
             onChange={(e) => setAppExe(e.target.value)}
-            placeholder="RocketLeague.exe или Discord.exe"
+            placeholder="Discord.exe или Telegram.exe"
             className="flex-1 min-w-[160px] bg-black/45 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none"
           />
           <input
@@ -303,6 +312,19 @@ export const RoutingPage: React.FC = () => {
           })}
         </div>
       </GlassCard>
+
+      <RulesGameServerWidget
+        widget={{
+          id: 'w-rules-game-monolith',
+          type: 'rules-game-server',
+          nx: 0,
+          ny: 0,
+          nw: 1,
+          nh: 0.3,
+          zIndex: 1,
+          hasCustomSize: false
+        }}
+      />
 
       {liveConnOpen && <LiveConnectionsModal onClose={() => setLiveConnOpen(false)} />}
     </div>

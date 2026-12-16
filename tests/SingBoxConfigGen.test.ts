@@ -150,4 +150,46 @@ describe('SingBoxConfigGen', () => {
       }
     }
   })
+
+  it('routes regular VPN apps via proxy-main and dedicated games via proxy-game separately', () => {
+    const cfg = generateSingBoxConfig({
+      config: {
+        ...DEFAULT_CONFIG,
+        mode: 'core',
+        appTunRules: [
+          {
+            id: 'app-tg',
+            processName: 'Telegram.exe',
+            displayName: 'Telegram',
+            action: 'vpn',
+            enabled: true,
+            preferredServerId: null,
+            autoActivateTun: true
+          }
+        ],
+        gameRules: [
+          {
+            id: 'game-rl',
+            processName: 'RocketLeague.exe',
+            displayName: 'Rocket League',
+            enabled: true
+          }
+        ]
+      },
+      mainServer: MAIN_HY2,
+      gameServer: GAME_VLESS,
+      tunActive: true,
+      clashSecret: 'split-secret'
+    })
+
+    const route = cfg.route as { rules: Array<Record<string, unknown>> }
+    const gameRule = route.rules.find(
+      (r) => r.outbound === 'proxy-game' && Array.isArray(r.process_name) && r.process_name.includes('RocketLeague.exe')
+    )
+    const appRule = route.rules.find(
+      (r) => r.outbound === 'proxy-main' && Array.isArray(r.process_name) && r.process_name.includes('Telegram.exe')
+    )
+    expect(gameRule).toBeTruthy()
+    expect(appRule).toBeTruthy()
+  })
 })

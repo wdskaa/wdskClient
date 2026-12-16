@@ -160,7 +160,51 @@ describe('RoutingSyncService', () => {
     expect(fn('https://example.org/', 'example.org')).toBe('DIRECT')
   })
 
-  it('strips custom-media widgets (local file paths) on theme export', () => {
+  it('auto-expands DeviantArt CDN domains (wixmp.com, deviantart.net, sta.sh, wixstatic.com) and respects explicit YouTube VPN override', () => {
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      domainRules: [
+        {
+          id: 'r-da',
+          pattern: 'deviantart.com',
+          matchType: 'domain_suffix' as const,
+          action: 'vpn' as const,
+          enabled: true,
+          syncToZapret: false
+        },
+        {
+          id: 'r-yt-vpn',
+          pattern: 'youtube.com',
+          matchType: 'domain_suffix' as const,
+          action: 'vpn' as const,
+          enabled: true,
+          syncToZapret: false
+        }
+      ]
+    }
+    const pacCode = buildZenPacContent(cfg, 12080)
+    const isPlainHostName = (h: string) => !h.includes('.')
+    const dnsDomainIs = (h: string, d: string) => h.endsWith(d)
+    const fn = new Function('isPlainHostName', 'dnsDomainIs', `${pacCode}; return FindProxyForURL;`)(
+      isPlainHostName,
+      dnsDomainIs
+    ) as (url: string, host: string) => string
+
+    expect(fn('https://www.deviantart.com/', 'www.deviantart.com')).toContain('PROXY 127.0.0.1:12080')
+    expect(
+      fn(
+        'https://images-wixmp-ed30a86b8c4ca887773594c2.wixmp.com/f/abc.jpg',
+        'images-wixmp-ed30a86b8c4ca887773594c2.wixmp.com'
+      )
+    ).toContain('PROXY 127.0.0.1:12080')
+    expect(fn('https://st.deviantart.net/img.png', 'st.deviantart.net')).toContain('PROXY 127.0.0.1:12080')
+    expect(fn('https://sta.sh/0123', 'sta.sh')).toContain('PROXY 127.0.0.1:12080')
+    expect(fn('https://static.wixstatic.com/a.js', 'static.wixstatic.com')).toContain('PROXY 127.0.0.1:12080')
+    expect(fn('https://www.youtube.com/', 'www.youtube.com')).toContain('PROXY 127.0.0.1:12080')
+    expect(fn('https://rr1.googlevideo.com/', 'rr1.googlevideo.com')).toContain('PROXY 127.0.0.1:12080')
+  })
+
+  it('strips custom-media widgets and profile themeSnapshot local file paths on theme export', () => {
     const cfg = structuredClone(DEFAULT_CONFIG)
     cfg.layout.profiles[0].tabs.dashboard.widgets.push({
       id: 'w-media-1',
@@ -173,7 +217,13 @@ describe('RoutingSyncService', () => {
       hasCustomSize: true,
       props: { mediaPath: 'C:\\Users\\Secret\\pic.png', mediaType: 'image', objectFit: 'cover' }
     })
+    const snapTheme = structuredClone(DEFAULT_CONFIG.theme)
+    snapTheme.wallpaper.localPath = 'C:\\Users\\Secret\\anime.mp4'
+    snapTheme.wallpaper.type = 'video'
+    cfg.layout.profiles[0].themeSnapshot = snapTheme
     const exported = sanitizeThemeForExport(cfg)
+    expect(exported.layout.profiles[0].themeSnapshot?.wallpaper.localPath).toBeNull()
+    expect(exported.layout.profiles[0].themeSnapshot?.wallpaper.type).toBe('none')
     const allWidgets = exported.layout.profiles[0].tabs.dashboard.widgets
     expect(allWidgets.some((w) => w.type === 'custom-media')).toBe(false)
     expect(JSON.stringify(exported)).not.toContain('Secret')

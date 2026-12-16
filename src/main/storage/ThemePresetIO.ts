@@ -45,23 +45,29 @@ function sanitizeCursorEffects(
 export function sanitizeThemeForExport(config: AppConfig): WdskThemePreset {
   const theme = structuredClone(config.theme)
 
-  // Strip local filesystem paths & personal media history
-  theme.wallpaper.localPath = null
-  theme.wallpaper.type = 'none'
-  theme.wallpaper.connectedLocalPath = null
-  theme.wallpaper.connectedType = 'none'
-  theme.wallpaper.history = []
-  theme.wallpaper.connectedHistory = []
+  const stripThemePaths = (t: AppConfig['theme']): void => {
+    t.wallpaper.localPath = null
+    t.wallpaper.type = 'none'
+    t.wallpaper.connectedLocalPath = null
+    t.wallpaper.connectedType = 'none'
+    t.wallpaper.history = []
+    t.wallpaper.connectedHistory = []
 
-  theme.connectButton.customSvgPath = null
-  theme.connectButton.customImagePath = null
-  theme.connectButton.connectedImagePath = null
-  theme.connectButton.history = []
-  theme.connectButton.connectedHistory = []
+    t.connectButton.customSvgPath = null
+    t.connectButton.customImagePath = null
+    t.connectButton.connectedImagePath = null
+    t.connectButton.history = []
+    t.connectButton.connectedHistory = []
+  }
 
-  // Strip server-specific pinned server-pill widgets & serverIds so personal server IDs are never leaked
+  stripThemePaths(theme)
+
+  // Strip server-specific pinned server-pill widgets & local paths so nothing personal leaks
   const layout = structuredClone(config.layout)
   for (const profile of layout.profiles) {
+    if (profile.themeSnapshot) {
+      stripThemePaths(profile.themeSnapshot)
+    }
     for (const tabKey of Object.keys(profile.tabs) as Array<keyof typeof profile.tabs>) {
       const tab = profile.tabs[tabKey]
       if (!tab || !Array.isArray(tab.widgets)) continue

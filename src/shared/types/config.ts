@@ -1,5 +1,5 @@
 import type { SubscriptionMeta, ServerGroup } from './server'
-import type { DomainRule, AppTunRule } from './routing'
+import type { DomainRule, AppTunRule, GameAppRule } from './routing'
 import type { LayoutStateConfig, ServerCustomization } from './layout'
 
 export type CoreMode = 'core' | 'happ-bridge'
@@ -149,6 +149,7 @@ export interface AppConfig {
   mode: CoreMode
   activeMainServerId: string | null
   defaultGameServerId: string | null
+  autoSwitchGameServer?: boolean
   autoStartMinimized: boolean
   autoConnectOnLaunch: boolean
   minimizeToTrayOnClose: boolean
@@ -165,4 +166,5 @@ export interface AppConfig {
   subscriptions: SubscriptionMeta[]
   domainRules: DomainRule[]
   appTunRules: AppTunRule[]
+  gameRules: GameAppRule[]
 }

@@ -42,6 +42,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   mode: 'core',
   activeMainServerId: null,
   defaultGameServerId: null,
+  autoSwitchGameServer: false,
   autoStartMinimized: false,
   autoConnectOnLaunch: false,
   minimizeToTrayOnClose: true,
@@ -122,5 +123,6 @@ export const DEFAULT_CONFIG: AppConfig = {
   },
   subscriptions: [],
   domainRules: [],
-  appTunRules: []
+  appTunRules: [],
+  gameRules: []
 }

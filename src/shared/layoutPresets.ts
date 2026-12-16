@@ -10,7 +10,7 @@ import type {
   WidgetType
 } from './types/layout'
 
-export const CURRENT_LAYOUT_VERSION = 5 as const
+export const CURRENT_LAYOUT_VERSION = 6 as const
 
 /** Базовые размеры окна, под которые рассчитаны дефолтные пресеты */
 export const REF_VIEWPORT_W = 880
@@ -83,7 +83,7 @@ export function createDefaultTabWidgets(tabId: EditableTabId): TabLayoutState['w
         pxWidget('w-srv-header', 'page-header', 0, 0, 440, 56, 1, {
           props: {
             defaultTitle: 'Серверы и подписки',
-            defaultSubtitle: 'Перетаскивайте серверы в группы · геймпад назначает VLESS для Rocket League'
+            defaultSubtitle: 'Перетаскивайте серверы в группы · джойстик назначает выделенный игровой сервер'
           }
         }),
         pxWidget('w-srv-actions', 'servers-actions', 456, 6, 408, 44, 2),
@@ -101,7 +101,8 @@ export function createDefaultTabWidgets(tabId: EditableTabId): TabLayoutState['w
         }),
         pxWidget('w-rules-add', 'rules-add-form', 0, 68, 864, 112, 2),
         pxWidget('w-rules-domains', 'rules-domains-list', 0, 192, 864, 256, 3),
-        pxWidget('w-rules-apps', 'rules-apps-list', 0, 460, 864, 220, 4)
+        pxWidget('w-rules-apps', 'rules-apps-list', 0, 460, 864, 220, 4),
+        pxWidget('w-rules-game', 'rules-game-server', 0, 692, 864, 168, 5)
       ]
     case 'speed':
       return [
@@ -336,6 +337,23 @@ export function migrateLayoutConfig(raw: Partial<LayoutStateConfig> | undefined 
               'Раздельный трафик: управляйте тем, какие сайты и приложения идут через VPN, а какие напрямую или через Zapret'
           }
         }
+      }
+      // 3. v6: Add dedicated Game Server board right below Apps list on Routing tab if missing
+      const hasGameBoard = rulesTab.widgets.some((w) => w.type === 'rules-game-server')
+      const appsBoard = rulesTab.widgets.find((w) => w.type === 'rules-apps-list')
+      if (!hasGameBoard && appsBoard) {
+        const maxZ = rulesTab.widgets.reduce((m, w) => Math.max(m, w.zIndex), 1)
+        const nextNy = round5(appsBoard.ny + appsBoard.nh + 12 / REF_VIEWPORT_H)
+        rulesTab.widgets.push({
+          id: `w-rules-game-${prof.id}`,
+          type: 'rules-game-server',
+          nx: appsBoard.nx,
+          ny: nextNy,
+          nw: appsBoard.nw,
+          nh: round5(168 / REF_VIEWPORT_H),
+          zIndex: maxZ + 1,
+          hasCustomSize: false
+        })
       }
     }
   }

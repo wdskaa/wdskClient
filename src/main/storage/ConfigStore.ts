@@ -49,6 +49,9 @@ export class ConfigStore {
   private servers: ServerNode[]
   private history: SpeedtestResult[]
   private sanitizedMediaCount = 0
+  private configSaveTimer: NodeJS.Timeout | null = null
+  private configDirty = false
+  private writeQueue: Promise<void> = Promise.resolve()
 
   constructor(customBaseDir?: string) {
     this.baseDir = customBaseDir ?? path.join(app.getPath('appData'), 'wdskClient')
@@ -145,6 +148,49 @@ export class ConfigStore {
     return merged
   }
 
+  private scheduleConfigSave(): void {
+    this.configDirty = true
+    if (this.configSaveTimer) {
+      clearTimeout(this.configSaveTimer)
+    }
+    this.configSaveTimer = setTimeout(() => {
+      this.configSaveTimer = null
+      const snapshot = structuredClone(this.config)
+      this.configDirty = false
+      const dir = path.dirname(this.configPath)
+      const tmpPath = `${this.configPath}.${process.pid}.${Date.now()}.tmp`
+      const payload = JSON.stringify(snapshot, null, 2)
+      this.writeQueue = this.writeQueue
+        .then(async () => {
+          await fs.promises.mkdir(dir, { recursive: true })
+          await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf8' })
+          await fs.promises.rename(tmpPath, this.configPath)
+        })
+        .catch(() => {
+          try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+          } catch {
+            // ignore
+          }
+        })
+    }, 80)
+  }
+
+  flushSync(): void {
+    if (this.configSaveTimer) {
+      clearTimeout(this.configSaveTimer)
+      this.configSaveTimer = null
+    }
+    if (this.configDirty) {
+      this.configDirty = false
+      try {
+        atomicWriteJson(this.configPath, this.config)
+      } catch {
+        // ignore shutdown flush failure
+      }
+    }
+  }
+
   getConfig(): AppConfig {
     return structuredClone(this.config)
   }
@@ -156,13 +202,13 @@ export class ConfigStore {
         partial.serverCustomizations as AppConfig['serverCustomizations']
       )
     }
-    atomicWriteJson(this.configPath, this.config)
+    this.scheduleConfigSave()
     return this.getConfig()
   }
 
   replaceConfig(next: AppConfig): AppConfig {
     this.config = deepMerge(structuredClone(DEFAULT_CONFIG), next)
-    atomicWriteJson(this.configPath, this.config)
+    this.scheduleConfigSave()
     return this.getConfig()
   }
 

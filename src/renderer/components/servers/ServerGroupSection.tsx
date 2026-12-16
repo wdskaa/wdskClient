@@ -123,17 +123,20 @@ export const DraggableServerCard: React.FC<ServerRowProps> = ({
             onSelectGame()
           }}
           title={
-            server.udpGameSafe
-              ? 'Назначить сервером для игр (Rocket League TUN)'
-              : 'Внимание: Hysteria2 может резать UDP > 800B в Rocket League'
-          }
-          className={`p-1 rounded-md border transition cursor-pointer ${
             isGame
-              ? 'bg-purple-500/25 border-purple-400/50 text-purple-200 opacity-100'
-              : 'border-transparent text-slate-500 hover:text-white hover:bg-white/10 opacity-35 group-hover/row:opacity-100'
+              ? 'Активный игровой сервер (нажмите на другой сервер, чтобы сменить)'
+              : server.udpGameSafe
+                ? 'Назначить игровым сервером (для игр через VPN)'
+                : 'Назначить игровым сервером (внимание: QUIC/Hysteria2 может резать крупные UDP-пакеты в играх)'
+          }
+          className={`rounded-lg border transition cursor-pointer flex items-center gap-1 ${
+            isGame
+              ? 'px-2 py-1 bg-purple-500/30 border-purple-400/75 text-purple-100 shadow-[0_0_12px_rgba(168,85,247,0.55)] opacity-100'
+              : 'px-1.5 py-1 border-white/15 bg-white/[0.06] text-slate-200 hover:text-purple-200 hover:bg-purple-500/20 hover:border-purple-400/55 opacity-90 hover:opacity-100'
           }`}
         >
-          <Gamepad2 className="w-3 h-3" />
+          <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
+          {isGame && <span className="text-[10px] font-mono font-bold tracking-wide uppercase">GAME</span>}
         </button>
         <div className="w-10 text-right font-mono text-[11px] font-semibold">
           {server.lastLatencyMs === undefined ? (
@@ -211,12 +214,16 @@ export const ServerGroupSection: React.FC<SectionProps> = ({
         }
       }}
       onDrop={handleDrop}
-      className={`wdsk-card rounded-xl overflow-hidden transition-all ${
+      className={`wdsk-card rounded-xl overflow-hidden transition-all max-h-full flex flex-col ${
         dragOver ? 'ring-1 ring-[var(--acc)] border-[var(--acc)] bg-[rgba(var(--acc-rgb),0.08)]' : ''
       }`}
     >
       {/* Minimalist compact group header with smooth − / + toggle on the right */}
-      <div className="h-9 px-3 flex items-center justify-between gap-2 bg-white/[0.025] border-b border-white/[0.06]">
+      <div
+        className={`shrink-0 h-9 px-3 flex items-center justify-between gap-2 bg-white/[0.025] ${
+          isCollapsed ? '' : 'border-b border-white/[0.06]'
+        }`}
+      >
         <button
           type="button"
           onClick={onToggleCollapse}
@@ -263,12 +270,12 @@ export const ServerGroupSection: React.FC<SectionProps> = ({
 
       {/* Smooth CSS Grid collapse/expand animation */}
       <div
-        className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+        className={`grid min-h-0 transition-[grid-template-rows,opacity] duration-250 ease-out ${
           isCollapsed ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100'
         }`}
       >
-        <div className="overflow-hidden min-h-0">
-          <div className="p-1.5 space-y-1">
+        <div className="overflow-hidden min-h-0 flex flex-col">
+          <div className="p-1.5 space-y-1 overflow-y-auto min-h-0">
             {servers.length === 0 ? (
               <div className="rounded-lg border border-dashed border-white/10 py-3 text-center text-[11px] text-slate-500">
                 Перетащите сюда сервер или нажмите ⚙

@@ -1,3 +1,5 @@
+import type { ThemeConfig } from './config'
+
 export type EditableTabId = 'dashboard' | 'servers' | 'rules' | 'speed' | 'extras'
 
 export type WidgetType =
@@ -34,10 +36,11 @@ export type WidgetType =
   | 'traffic-canvas-only'
   | 'connect-orb-only'
   | 'connect-status-text'
-  // Атомарные блоки «Сайты и Игры»
+  // Атомарные блоки «Маршрутизация»
   | 'rules-add-form'
   | 'rules-domains-list'
   | 'rules-apps-list'
+  | 'rules-game-server'
   // Атомарные блоки «Тест скорости»
   | 'speed-controls'
   | 'speed-results'
@@ -97,6 +100,8 @@ export interface WidgetInstance {
   zIndex: number
   /** true after manual resize -> element IGNORES global uiScale */
   hasCustomSize: boolean
+  /** true after manual vertical resize (n/s/corner) on an auto-height widget -> caps max height */
+  hasCustomHeight?: boolean
   customTitle?: string
   customSubtitle?: string
   style?: WidgetStyleOverrides
@@ -143,10 +148,14 @@ export interface LayoutProfile {
   builtin?: boolean
   sidebar: SidebarLayoutConfig
   tabs: Record<EditableTabId, TabLayoutState>
+  /** Полный снимок оформления (обои, цвета, эффекты, анимации, курсор, форма кнопки) */
+  themeSnapshot?: ThemeConfig
+  /** Сохранённый масштаб интерфейса */
+  uiScale?: number
 }
 
 export interface LayoutStateConfig {
-  layoutVersion: 5
+  layoutVersion: 6
   activeProfileId: string
   snapToGrid: boolean
   gridSize: number

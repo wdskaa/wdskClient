@@ -142,18 +142,26 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   const routingMode = config.network.routingMode ?? 'hybrid'
   const fullTunMode = tunActive && routingMode === 'tun'
 
-  const tunProcessNames = config.appTunRules
+  const expandGameProcess = (name: string): string[] => {
+    if (name.toLowerCase() === 'rocketleague.exe') {
+      return [
+        'RocketLeague.exe',
+        'EOSOverlayRenderer-Win64-Shipping.exe',
+        'EpicOnlineServicesUserHelper.exe'
+      ]
+    }
+    return [name]
+  }
+
+  // Выделенные игры (список в блоке «Игровой сервер») -> идут через игровой сервер (proxy-game)
+  const gameProcessNames = (config.gameRules ?? [])
+    .filter((r) => r.enabled)
+    .flatMap((r) => expandGameProcess(r.processName))
+
+  // Обычные приложения (список «Приложения») -> идут через основной выбранный VPN-сервер (proxy-main)
+  const appVpnProcessNames = config.appTunRules
     .filter((r) => r.enabled && (r.action ?? 'vpn') === 'vpn')
-    .flatMap((r) => {
-      if (r.processName.toLowerCase() === 'rocketleague.exe') {
-        return [
-          'RocketLeague.exe',
-          'EOSOverlayRenderer-Win64-Shipping.exe',
-          'EpicOnlineServicesUserHelper.exe'
-        ]
-      }
-      return [r.processName]
-    })
+    .flatMap((r) => expandGameProcess(r.processName))
 
   const directProcessNames = config.appTunRules
     .filter((r) => r.enabled && r.action === 'direct_zapret')
@@ -190,11 +198,18 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   if (directSuffixes.length > 0) rules.push({ domain_suffix: directSuffixes, outbound: 'direct' })
   if (directExact.length > 0) rules.push({ domain: directExact, outbound: 'direct' })
   if (directKeywords.length > 0) rules.push({ domain_keyword: directKeywords, outbound: 'direct' })
-  if (tunActive && tunProcessNames.length > 0) {
+  if (tunActive && gameProcessNames.length > 0) {
     rules.push({
       inbound: ['tun-in'],
-      process_name: Array.from(new Set(tunProcessNames)),
+      process_name: Array.from(new Set(gameProcessNames)),
       outbound: gameOutboundTag
+    })
+  }
+  if (tunActive && appVpnProcessNames.length > 0) {
+    rules.push({
+      inbound: ['tun-in'],
+      process_name: Array.from(new Set(appVpnProcessNames)),
+      outbound: 'proxy-main'
     })
   }
   if (vpnSuffixes.length > 0) {
@@ -227,9 +242,10 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   if (vpnSuffixes.length > 0) dnsRules.push({ domain_suffix: vpnSuffixes, server: 'dns-remote' })
   if (vpnExact.length > 0) dnsRules.push({ domain: vpnExact, server: 'dns-remote' })
   if (vpnKeywords.length > 0) dnsRules.push({ domain_keyword: vpnKeywords, server: 'dns-remote' })
-  if (tunActive && tunProcessNames.length > 0) {
+  const allTunRemoteDnsProcesses = Array.from(new Set([...gameProcessNames, ...appVpnProcessNames]))
+  if (tunActive && allTunRemoteDnsProcesses.length > 0) {
     dnsRules.push({
-      process_name: Array.from(new Set(tunProcessNames)),
+      process_name: allTunRemoteDnsProcesses,
       server: 'dns-remote'
     })
   }

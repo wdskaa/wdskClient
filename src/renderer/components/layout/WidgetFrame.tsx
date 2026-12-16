@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useLayoutEffect, useRef } from 'react'
 import { X } from 'lucide-react'
 import type { EditableTabId, WidgetInstance } from '../../../shared/types/layout'
 import { useAppStore } from '../../store/useAppStore'
@@ -21,6 +21,10 @@ interface Props {
   onStartResize: (handle: ResizeHandle, e: React.PointerEvent) => void
   onDelete: () => void
   dragging?: boolean
+  lockVerticalResize?: boolean
+  autoHeight?: boolean
+  isCappedHeight?: boolean
+  onMeasureHeight?: (widgetId: string, unscaledHeight: number) => void
 }
 
 const HANDLES: Array<{ id: ResizeHandle; cls: string }> = [
@@ -46,10 +50,29 @@ export const WidgetFrame: React.FC<Props> = ({
   onStartMiddleDrag,
   onStartResize,
   onDelete,
-  dragging = false
+  dragging = false,
+  lockVerticalResize = false,
+  autoHeight = false,
+  isCappedHeight = false,
+  onMeasureHeight
 }) => {
   const meta = WIDGET_REGISTRY[widget.type]
   const openInspector = useAppStore((s) => s.openInspector)
+  const measureRef = useRef<HTMLDivElement | null>(null)
+
+  useLayoutEffect(() => {
+    if (!autoHeight || !onMeasureHeight) return
+    const el = measureRef.current
+    if (!el) return
+    const report = (): void => {
+      const h = el.offsetHeight
+      if (h > 0) onMeasureHeight(widget.id, h)
+    }
+    report()
+    const ro = new ResizeObserver(report)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [autoHeight, onMeasureHeight, widget.id])
 
   if (!meta) return null
 
@@ -123,8 +146,15 @@ export const WidgetFrame: React.FC<Props> = ({
                 }
               : { width: '100%', height: '100%' }
           }
+          className={isCappedHeight ? 'overflow-y-auto overflow-x-hidden' : undefined}
         >
-          {meta.render(widget, tabId)}
+          {autoHeight ? (
+            <div ref={measureRef} className="w-full block">
+              {meta.render(widget, tabId)}
+            </div>
+          ) : (
+            meta.render(widget, tabId)
+          )}
         </div>
       </StyledWidgetShell>
 
@@ -173,9 +203,9 @@ export const WidgetFrame: React.FC<Props> = ({
         </button>
       )}
 
-      {/* 8 Resize Handles */}
+      {/* 8 Resize Handles (horizontal only when server board is collapsed) */}
       {editMode &&
-        HANDLES.map((h) => (
+        HANDLES.filter((h) => !lockVerticalResize || h.id === 'w' || h.id === 'e').map((h) => (
           <div
             key={h.id}
             onPointerDown={(e) => {

@@ -16,6 +16,7 @@ import { PanicResetService } from './network/PanicResetService'
 import { SubscriptionScheduler } from './core/SubscriptionScheduler'
 import { WinHelperBridge } from './system/WinHelperBridge'
 import { ProcessWatcher } from './system/ProcessWatcher'
+import { GameAutoSwitchController } from './system/GameAutoSwitchController'
 import { AiLauncherService } from './system/AiLauncherService'
 import { ZapretDoctorService } from './system/ZapretDoctorService'
 import { HotkeyManager } from './system/HotkeyManager'
@@ -388,18 +389,36 @@ void app.whenReady().then(async () => {
 
   const hotkeyManager = new HotkeyManager(handleHotkeyAction)
 
+  const gameAutoSwitch = new GameAutoSwitchController({
+    getConfig: () => store.getConfig(),
+    getServers: () => store.getServers(),
+    getStatus: () => singBox.getStatus(),
+    setActiveMainServer: (serverId) => {
+      const nextCfg = store.patchConfig({ activeMainServerId: serverId, mode: 'core' })
+      emit('config:updated', nextCfg)
+      return nextCfg
+    },
+    connectOrReload: (forceTun) => connectOrReload(forceTun),
+    disconnect: async () => {
+      watchdog.bumpEpoch()
+      telemetry.stop()
+      await singBox.stop()
+      await networkGuard.enforceOnce()
+    },
+    emitGameDetected: (ev) => emit('process:gameDetected', ev),
+    emitNotice: (notice) => emit('app:notice', notice)
+  })
+
+  let gameSwitchChain: Promise<void> = Promise.resolve()
   const processWatcher = new ProcessWatcher(
     winHelper,
     () => store.getConfig(),
-    (processName, active) => {
-      const cfg = store.getConfig()
-      const st = singBox.getStatus()
-      const desiredTun = active || cfg.network.routingMode === 'tun' || cfg.network.tunEnabled
-      const tunSwitched = st.state === 'connected' && st.tunActive !== desiredTun
-      emit('process:gameDetected', { processName, active, tunSwitched })
-      if (tunSwitched) {
-        void connectOrReload(desiredTun)
-      }
+    (ev) => {
+      gameSwitchChain = gameSwitchChain
+        .then(() => gameAutoSwitch.handleProcessStateChange(ev))
+        .catch(() => {
+          // ignore transient switch error
+        })
     }
   )
 
@@ -545,6 +564,7 @@ void app.whenReady().then(async () => {
     if (quitCleanupStarted) return
     quitCleanupStarted = true
     isQuitting = true
+    store.flushSync()
     trayWindowManager?.destroy()
     hotkeyManager.dispose()
     watchdog.stop()

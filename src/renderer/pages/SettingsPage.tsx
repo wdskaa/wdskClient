@@ -19,7 +19,9 @@ import {
   Waves,
   Share2,
   Heart,
-  Star
+  Star,
+  Save,
+  Zap
 } from 'lucide-react'
 import { ANIMATION_PRESETS, DEFAULT_ANIMATION_CONFIG } from '../../shared/animationPresets'
 import { DEFAULT_CONFIG, DEFAULT_CURSOR_EFFECTS, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
@@ -121,18 +123,75 @@ export const SettingsPage: React.FC = () => {
   const config = useAppStore((s) => s.config)
   const patchConfig = useAppStore((s) => s.patchConfig)
   const enterLayoutEditMode = useAppStore((s) => s.enterLayoutEditMode)
+  const saveLayoutAsProfile = useAppStore((s) => s.saveLayoutAsProfile)
   const switchLayoutProfile = useAppStore((s) => s.switchLayoutProfile)
   const deleteLayoutProfile = useAppStore((s) => s.deleteLayoutProfile)
   const showNotice = useAppStore((s) => s.showNotice)
   const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen)
   const [advancedNetOpen, setAdvancedNetOpen] = useState(false)
   const [hotkeysModalOpen, setHotkeysModalOpen] = useState(false)
+  const [profileNameDraft, setProfileNameDraft] = useState('')
 
   const { theme } = config
   const anim = theme.animations ?? DEFAULT_ANIMATION_CONFIG
   const cursorFx = theme.cursorEffects ?? DEFAULT_CURSOR_EFFECTS
   const hotkeys = config.hotkeys ?? DEFAULT_HOTKEYS_CONFIG
   const uiScale = config.uiScale ?? 1
+
+  const isLowPowerMode =
+    !theme.surface.glassBlur &&
+    !theme.surface.lightEffects &&
+    !anim.ambientOrbs &&
+    !cursorFx.enabled
+
+  const toggleLowPowerMode = async (enabled: boolean): Promise<void> => {
+    if (enabled) {
+      await patchConfig({
+        theme: {
+          wallpaper: { blurPx: 0 },
+          surface: {
+            glassBlur: false,
+            lightEffects: false,
+            animations: false
+          },
+          animations: {
+            ...ANIMATION_PRESETS.minimal,
+            enabled: false,
+            preset: 'minimal',
+            ambientOrbs: false,
+            microInteractions: false,
+            tabTransition: 'none'
+          },
+          cursorEffects: {
+            enabled: false
+          }
+        }
+      })
+      showNotice(
+        'Лёгкий режим включён',
+        'Отключены размытие стекла, свечение, фоновые орбы и эффекты курсора для максимального FPS.',
+        'info'
+      )
+    } else {
+      await patchConfig({
+        theme: {
+          surface: {
+            glassBlur: true,
+            lightEffects: true,
+            animations: true
+          },
+          animations: {
+            ...DEFAULT_ANIMATION_CONFIG,
+            enabled: true
+          },
+          cursorEffects: {
+            enabled: true
+          }
+        }
+      })
+      showNotice('Полные эффекты восстановлены', 'Стекло, свечение и плавные анимации снова активны.', 'info')
+    }
+  }
 
   const patchCursorEffects = async (patch: Partial<CursorEffectsConfig>): Promise<void> => {
     await patchConfig({
@@ -394,9 +453,47 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
 
-        {/* Saved Layout Profiles Board */}
-        <div className="space-y-1.5">
-          <div className="text-xs text-slate-400">Сохранённые конфиги раскладок</div>
+        {/* Saved Layout & Style Profiles Board */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs text-slate-300 font-medium">
+                Сохранённые конфиги (раскладка + обои, цвета, эффекты)
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Сохраняйте готовые стили («Аниме», «Машины») и переключайтесь в 1 клик; совпадающее имя перезапишет
+                профиль
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={profileNameDraft}
+                onChange={(e) => setProfileNameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && profileNameDraft.trim()) {
+                    void saveLayoutAsProfile(profileNameDraft.trim())
+                    setProfileNameDraft('')
+                  }
+                }}
+                placeholder="Имя (напр. Аниме)"
+                className="w-40 bg-black/45 border border-white/12 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-white/30"
+              />
+              <button
+                type="button"
+                disabled={!profileNameDraft.trim()}
+                onClick={() => {
+                  if (!profileNameDraft.trim()) return
+                  void saveLayoutAsProfile(profileNameDraft.trim())
+                  setProfileNameDraft('')
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center gap-1.5 disabled:opacity-40 transition"
+              >
+                <Save className="w-3.5 h-3.5 accent-text" /> Сохранить
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {config.layout.profiles.map((prof) => {
               const active = prof.id === config.layout.activeProfileId
@@ -416,7 +513,15 @@ export const SettingsPage: React.FC = () => {
                   >
                     <div className="text-xs font-semibold text-white truncate">{prof.name}</div>
                     <div className="text-[10px] font-mono text-slate-400">
-                      {active ? '● Активен' : prof.builtin ? 'Встроенный' : 'Пользовательский'}
+                      {active
+                        ? prof.themeSnapshot
+                          ? '● Активен · Стиль + Раскладка'
+                          : '● Активен'
+                        : prof.builtin
+                          ? 'Встроенный'
+                          : prof.themeSnapshot
+                            ? 'Стиль + Раскладка'
+                            : 'Раскладка'}
                     </div>
                   </button>
                   {!prof.builtin && (
@@ -1307,7 +1412,22 @@ export const SettingsPage: React.FC = () => {
         </GlassCard>
 
         <GlassCard className="p-4 space-y-3">
-          <div className="text-xs font-semibold text-white">⚡ Эффекты и Система</div>
+          <div className="text-xs font-semibold text-white">⚡ Эффекты и Производительность</div>
+
+          <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-emerald-500/8 border border-emerald-400/25 text-xs">
+            <div className="min-w-0">
+              <div className="font-semibold text-white flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Лёгкий режим (для слабых ПК)</span>
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                Отключает размытие стекла, свечение, фоновые орбы и эффекты курсора — максимум FPS на слабых GPU
+              </div>
+            </div>
+            <div className="shrink-0">
+              <TogglePill checked={isLowPowerMode} onChange={(v) => void toggleLowPowerMode(v)} />
+            </div>
+          </div>
 
           <div className="flex items-center justify-between text-xs text-slate-200">
             <span>Лайт-эффекты (Neon Glow)</span>

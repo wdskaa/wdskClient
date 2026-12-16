@@ -1,0 +1,175 @@
+import type { AppConfig } from '../../shared/types/config'
+import type { ServerNode } from '../../shared/types/server'
+import type { CoreStatus } from '../../shared/types/telemetry'
+import type { PushEventMap } from '../../shared/types/ipc'
+import type { ProcessStateEvent } from './ProcessWatcher'
+
+export interface GameSwitchSnapshot {
+  prevMainServerId: string | null
+  wasConnected: boolean
+  gameServerId: string
+  processName: string
+}
+
+export interface GameAutoSwitchDeps {
+  getConfig: () => AppConfig
+  getServers: () => ServerNode[]
+  getStatus: () => CoreStatus
+  setActiveMainServer: (serverId: string | null) => AppConfig
+  connectOrReload: (forceTun?: boolean) => Promise<CoreStatus>
+  disconnect: () => Promise<void>
+  emitGameDetected: (ev: { processName: string; active: boolean; tunSwitched: boolean }) => void
+  emitNotice: (notice: PushEventMap['app:notice']) => void
+}
+
+/**
+ * Управляет двумя независимыми потоками:
+ * - kind === 'game' (игры из списка в блоке «Игровой сервер»):
+ *   при включённом тумблере переключает активный сервер на игровой (включая VPN, если был выкл)
+ *   и после закрытия игры точно возвращает прежний сервер и прежнее состояние вкл/выкл VPN.
+ * - kind === 'app' (обычные приложения из верхнего списка «Приложения»):
+ *   НИКОГДА не трогает игровой сервер и не включает VPN сам по себе — только поднимает/снимает
+ *   Per-App TUN на текущем основном сервере, если VPN уже включён.
+ */
+export class GameAutoSwitchController {
+  private snapshot: GameSwitchSnapshot | null = null
+  private activeGameProcess: string | null = null
+  private activeAppProcess: string | null = null
+
+  constructor(private readonly deps: GameAutoSwitchDeps) {}
+
+  getSnapshot(): GameSwitchSnapshot | null {
+    return this.snapshot ? { ...this.snapshot } : null
+  }
+
+  async handleProcessStateChange(ev: ProcessStateEvent): Promise<void> {
+    const { kind, processName, active } = ev
+    const cfg = this.deps.getConfig()
+    const st = this.deps.getStatus()
+    const servers = this.deps.getServers()
+
+    if (kind === 'app') {
+      this.activeAppProcess = active ? processName : null
+      const desiredTun =
+        Boolean(this.activeAppProcess) ||
+        Boolean(this.activeGameProcess) ||
+        cfg.network.routingMode === 'tun' ||
+        cfg.network.tunEnabled
+      const tunSwitched = st.state === 'connected' && st.tunActive !== desiredTun
+      if (tunSwitched) {
+        await this.deps.connectOrReload(desiredTun)
+      }
+      return
+    }
+
+    // kind === 'game'
+    this.activeGameProcess = active ? processName : null
+
+    const resolveName = (serverId: string | null): string => {
+      if (!serverId) return 'не выбран'
+      const srv = servers.find((s) => s.id === serverId)
+      if (!srv) return 'прежний сервер'
+      return cfg.serverCustomizations?.[srv.id]?.customName || srv.name
+    }
+
+    if (active) {
+      const gameSrv = cfg.defaultGameServerId
+        ? servers.find((s) => s.id === cfg.defaultGameServerId) ?? null
+        : null
+      const matchedGame = (cfg.gameRules ?? []).find(
+        (r) => r.enabled && r.processName.toLowerCase() === processName.toLowerCase()
+      )
+      const desiredTun = true
+
+      if (cfg.autoSwitchGameServer && gameSrv) {
+        const isCurrentlyActive =
+          st.state === 'connected' || st.state === 'connecting' || st.state === 'reloading'
+        if (!this.snapshot) {
+          this.snapshot = {
+            prevMainServerId: cfg.activeMainServerId,
+            wasConnected: isCurrentlyActive,
+            gameServerId: gameSrv.id,
+            processName
+          }
+        }
+
+        const needsServerChange = cfg.activeMainServerId !== gameSrv.id
+        if (needsServerChange) {
+          this.deps.setActiveMainServer(gameSrv.id)
+        }
+
+        const needsReconnect = !isCurrentlyActive || needsServerChange || st.tunActive !== desiredTun
+        this.deps.emitGameDetected({
+          processName,
+          active: true,
+          tunSwitched: st.tunActive !== desiredTun || needsReconnect
+        })
+
+        if (needsReconnect) {
+          await this.deps.connectOrReload(desiredTun)
+        }
+
+        this.deps.emitNotice({
+          level: 'info',
+          title: `Игровой режим: ${matchedGame?.displayName || processName}`,
+          message: `Активен игровой сервер «${resolveName(gameSrv.id)}»`
+        })
+        return
+      }
+
+      // Автопереключение выключено или игровой сервер не выбран — поднимаем Per-App TUN только если VPN уже включён
+      const tunSwitched = st.state === 'connected' && st.tunActive !== desiredTun
+      this.deps.emitGameDetected({ processName, active: true, tunSwitched })
+      if (tunSwitched) {
+        await this.deps.connectOrReload(desiredTun)
+      }
+      return
+    }
+
+    // Игра закрыта (active === false)
+    const normalTun =
+      Boolean(this.activeAppProcess) || cfg.network.routingMode === 'tun' || cfg.network.tunEnabled
+
+    if (this.snapshot) {
+      const snap = this.snapshot
+      this.snapshot = null
+
+      const prevExists =
+        snap.prevMainServerId === null || servers.some((s) => s.id === snap.prevMainServerId)
+      const restoreServerId = prevExists ? snap.prevMainServerId : cfg.activeMainServerId
+
+      if (restoreServerId !== cfg.activeMainServerId) {
+        this.deps.setActiveMainServer(restoreServerId)
+      }
+
+      this.deps.emitGameDetected({
+        processName,
+        active: false,
+        tunSwitched: st.tunActive !== normalTun || !snap.wasConnected
+      })
+
+      if (snap.wasConnected) {
+        await this.deps.connectOrReload(normalTun)
+        this.deps.emitNotice({
+          level: 'info',
+          title: `Игра закрыта (${processName})`,
+          message: `Возвращён прежний сервер «${resolveName(restoreServerId)}» — VPN активен.`
+        })
+      } else {
+        await this.deps.disconnect()
+        this.deps.emitNotice({
+          level: 'info',
+          title: `Игра закрыта (${processName})`,
+          message: `Возвращён сервер «${resolveName(restoreServerId)}» — VPN отключён.`
+        })
+      }
+      return
+    }
+
+    const tunSwitched = st.state === 'connected' && st.tunActive !== normalTun
+    this.deps.emitGameDetected({ processName, active: false, tunSwitched })
+    if (tunSwitched) {
+      await this.deps.connectOrReload(normalTun)
+    }
+  }
+}
