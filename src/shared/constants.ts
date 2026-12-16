@@ -121,32 +121,6 @@ export const DEFAULT_CONFIG: AppConfig = {
     cursorEffects: { ...DEFAULT_CURSOR_EFFECTS }
   },
   subscriptions: [],
-  domainRules: [
-    { id: 'r-yt-1', pattern: 'youtube.com', matchType: 'domain_suffix', action: 'direct_zapret', enabled: true, syncToZapret: false, note: 'YouTube напрямую через Zapret' },
-    { id: 'r-yt-2', pattern: 'googlevideo.com', matchType: 'domain_suffix', action: 'direct_zapret', enabled: true, syncToZapret: false, note: 'YouTube CDN' },
-    { id: 'r-ml-1', pattern: 'ml.ai', matchType: 'domain_suffix', action: 'direct_zapret', enabled: true, syncToZapret: true, note: 'ML AI Code через Zapret' },
-    { id: 'r-claude', pattern: 'claude.ai', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'Claude AI' },
-    { id: 'r-anthropic', pattern: 'anthropic.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'Anthropic' },
-    { id: 'r-openai', pattern: 'openai.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'OpenAI' },
-    { id: 'r-chatgpt', pattern: 'chatgpt.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'ChatGPT' },
-    { id: 'r-aistudio', pattern: 'aistudio.google.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'Google AI Studio' },
-    { id: 'r-gemini', pattern: 'gemini.google.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'Gemini' },
-    { id: 'r-tiktok', pattern: 'tiktok.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'TikTok' },
-    { id: 'r-speedtest', pattern: 'speedtest.net', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'Ookla Speedtest' },
-    { id: 'r-ookla', pattern: 'ooklaserver.net', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'Ookla Servers' },
-    { id: 'r-soundcloud', pattern: 'soundcloud.com', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'SoundCloud' },
-    { id: 'r-rutracker', pattern: 'rutracker.org', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'RuTracker' },
-    { id: 'r-erotorrent', pattern: 'erotorrent.org', matchType: 'domain_suffix', action: 'vpn', enabled: true, syncToZapret: false, note: 'EroTorrent' }
-  ],
-  appTunRules: [
-    {
-      id: 'app-rl',
-      processName: 'RocketLeague.exe',
-      displayName: 'Rocket League',
-      action: 'vpn',
-      enabled: true,
-      preferredServerId: null,
-      autoActivateTun: true
-    }
-  ]
+  domainRules: [],
+  appTunRules: []
 }

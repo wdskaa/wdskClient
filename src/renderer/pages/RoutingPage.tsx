@@ -38,8 +38,8 @@ export const RoutingPage: React.FC = () => {
     setDomainInput('')
     showNotice(
       `Сайт «${clean}» добавлен`,
-      'Перезапустите браузер (или нажмите «Обновить» в настройках прокси Zen), чтобы правило применилось.',
-      'warning'
+      'Системный PAC обновлён для всех браузеров (Vivaldi, Chrome, Edge, Opera, Firefox) — просто обновите страницу.',
+      'info'
     )
   }
 
@@ -49,8 +49,8 @@ export const RoutingPage: React.FC = () => {
     await patchConfig({ domainRules: next })
     showNotice(
       `Правило «${rule?.pattern ?? 'сайт'}» удалено`,
-      'Перезапустите браузер, чтобы старый маршрут сбросился.',
-      'warning'
+      'Системный PAC обновлён для всех браузеров — просто обновите вкладку (для ручного PAC в Zen — обновите прокси).',
+      'info'
     )
   }
 
@@ -61,8 +61,8 @@ export const RoutingPage: React.FC = () => {
     await patchConfig({ domainRules: next })
     showNotice(
       `Правило «${rule.pattern}» ${enabled ? 'включено' : 'выключено'}`,
-      'Перезапустите браузер (или нажмите «Обновить» в настройках прокси Zen), чтобы изменения применились.',
-      'warning'
+      'Системный PAC обновлён для всех браузеров (Vivaldi, Chrome, Edge, Opera, Firefox) — обновите страницу.',
+      'info'
     )
   }
 

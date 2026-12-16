@@ -9,6 +9,7 @@ import { GlassCard } from '../components/common/GlassCard'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
 import { FloatingConnectButton } from '../components/connect/FloatingConnectButton'
 import { RoutingModePillWidget } from '../components/connect/RoutingModePill'
+import { CustomMediaWidget } from '../components/layout/CustomMediaWidget'
 import { RealtimeTrafficCanvas } from '../components/charts/RealtimeTrafficCanvas'
 import { ServersPage } from '../pages/ServersPage'
 import { RoutingPage } from '../pages/RoutingPage'
@@ -23,6 +24,7 @@ import {
   SubJsonBtnWidget,
   SubChipsWidget,
   ServersListWidget,
+  ServerGroupBoardWidget,
   RulesAddFormWidget,
   RulesDomainsListWidget,
   RulesAppsListWidget,
@@ -922,6 +924,17 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetMeta> = {
     minH: 56,
     render: (w) => <IpGeoBadgeWidget widget={w} />
   },
+  'custom-media': {
+    type: 'custom-media',
+    label: 'Своё медиа (фото / GIF / видео)',
+    category: 'utility',
+    scaleMode: 'reflow',
+    defaultW: 260,
+    defaultH: 180,
+    minW: 80,
+    minH: 80,
+    render: (w) => <CustomMediaWidget widget={w} />
+  },
 
   // Atomic Servers
   'servers-actions': {
@@ -981,7 +994,7 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetMeta> = {
   },
   'sub-chips': {
     type: 'sub-chips',
-    label: 'Чипы подписок (Mile VPN и др.)',
+    label: 'Чипы подписок',
     category: 'atomic',
     scaleMode: 'reflow',
     defaultW: 400,
@@ -992,7 +1005,7 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetMeta> = {
   },
   'servers-list': {
     type: 'servers-list',
-    label: 'Список серверов и групп',
+    label: 'Все серверы (основной список)',
     category: 'atomic',
     scaleMode: 'reflow',
     defaultW: 864,
@@ -1000,6 +1013,17 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetMeta> = {
     minW: 280,
     minH: 160,
     render: (w) => <ServersListWidget widget={w} />
+  },
+  'server-group': {
+    type: 'server-group',
+    label: 'Группа серверов',
+    category: 'atomic',
+    scaleMode: 'reflow',
+    defaultW: 864,
+    defaultH: 190,
+    minW: 260,
+    minH: 100,
+    render: (w) => <ServerGroupBoardWidget widget={w} />
   },
 
   // Atomic Rules

@@ -479,6 +479,8 @@ export function registerIpcHandlers(svc: AppServices): void {
     routingSync.syncZapretUserList(nextCfg)
     if (singBox.getStatus().state === 'connected') {
       await connectOrReload()
+    } else {
+      await networkGuard.enforceOnce()
     }
     return nextCfg.domainRules
   })
@@ -492,6 +494,8 @@ export function registerIpcHandlers(svc: AppServices): void {
     routingSync.syncZapretUserList(nextCfg)
     if (singBox.getStatus().state === 'connected') {
       await connectOrReload()
+    } else {
+      await networkGuard.enforceOnce()
     }
     return nextCfg.domainRules
   })
@@ -528,9 +532,9 @@ export function registerIpcHandlers(svc: AppServices): void {
   ipcMain.handle('routing:forceSync', async () => {
     const cfg = store.getConfig()
     const st = singBox.getStatus()
-    const pac = routingSync.syncZenPac(cfg, st.mixedPort)
+    const pac = routingSync.syncZenPac(cfg, st.mixedPort, true)
     const zapretList = routingSync.syncZapretUserList(cfg)
-    const guard = await networkGuard.enforceOnce()
+    const guard = await networkGuard.enforceOnce(true)
     let singBoxSynced = false
     if (st.state === 'connected') {
       const next = await connectOrReload()

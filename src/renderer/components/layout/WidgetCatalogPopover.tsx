@@ -1,11 +1,13 @@
 import React, { useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { X, Plus } from 'lucide-react'
+import { X, Plus, ImagePlus } from 'lucide-react'
 import type { EditableTabId, WidgetType } from '../../../shared/types/layout'
 import { getActiveProfile, useAppStore } from '../../store/useAppStore'
 import { CATALOG_WIDGET_TYPES, WIDGET_REGISTRY, type WidgetCatalogCategory } from '../../layout/widgetRegistry'
 import { REF_VIEWPORT_H, REF_VIEWPORT_W, round5 } from '../../layout/viewportProjection'
+import { detectWallpaperType } from '../../services/mediaHistory'
 import { CountryFlagSvg } from '../common/CountryFlagSvg'
+import { GROUP_ICON_MAP } from '../servers/ServerGroupModal'
 
 const CATEGORY_LABELS: Array<{ id: WidgetCatalogCategory; title: string }> = [
   { id: 'atomic', title: 'Атомарные элементы' },
@@ -75,7 +77,23 @@ export const WidgetCatalogPopover: React.FC<Props> = ({ tabId, onClose }) => {
         onClose()
         return
       }
-    } else if (type !== 'page-header' && cur.some((w) => w.type === type)) {
+    } else if (type === 'server-group') {
+      const targetGroupId = resolvedProps?.groupId as string | undefined
+      if (targetGroupId && cur.some((w) => w.type === 'server-group' && w.props?.groupId === targetGroupId)) {
+        const grp = (config.serverGroups ?? []).find((g) => g.id === targetGroupId)
+        showNotice(
+          'Группа уже добавлена',
+          `Борд группы «${grp?.name || 'Группа'}» уже находится на этой вкладке.`,
+          'warning'
+        )
+        onClose()
+        return
+      }
+    } else if (
+      type !== 'page-header' &&
+      type !== 'custom-media' &&
+      cur.some((w) => w.type === type)
+    ) {
       showNotice(
         'Элемент уже добавлен',
         `Виджет «${meta.label}» уже есть на этой вкладке.`,
@@ -104,6 +122,42 @@ export const WidgetCatalogPopover: React.FC<Props> = ({ tabId, onClose }) => {
         props: resolvedProps
       }
       await updateTabWidgets(tabId, [...cur, nextWidget], profile.tabs[tabId].mode)
+      onClose()
+    } finally {
+      addingRef.current = false
+    }
+  }
+
+  const handleAddCustomMedia = async (): Promise<void> => {
+    if (addingRef.current) return
+    addingRef.current = true
+    try {
+      const filePath = await window.wdsk.config.pickMediaFile('wallpaper')
+      if (!filePath) return
+      const mediaType = detectWallpaperType(filePath)
+      const meta = WIDGET_REGISTRY['custom-media']
+      const cur = profile.tabs[tabId].widgets
+      const maxZ = cur.reduce((m, w) => Math.max(m, w.zIndex), 1)
+      const offset = (cur.length % 6) * 24
+      const mainEl = document.querySelector('main')
+      const vpW = Math.max(REF_VIEWPORT_W, (mainEl?.clientWidth ?? REF_VIEWPORT_W + 40) - 40)
+      const vpH = Math.max(REF_VIEWPORT_H, (mainEl?.clientHeight ?? REF_VIEWPORT_H + 40) - 40)
+      const nextWidget = {
+        id: `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        type: 'custom-media' as const,
+        nx: round5((24 + offset) / vpW),
+        ny: round5((24 + offset) / vpH),
+        nw: round5(meta.defaultW / REF_VIEWPORT_W),
+        nh: round5(meta.defaultH / REF_VIEWPORT_H),
+        zIndex: maxZ + 1,
+        hasCustomSize: false,
+        props: {
+          mediaPath: filePath,
+          mediaType,
+          objectFit: 'cover' as const
+        }
+      }
+      await updateTabWidgets(tabId, [...cur, nextWidget], 'freeform')
       onClose()
     } finally {
       addingRef.current = false
@@ -166,6 +220,40 @@ export const WidgetCatalogPopover: React.FC<Props> = ({ tabId, onClose }) => {
           </div>
         )}
 
+        {/* User Server Groups (independent boards) */}
+        {(config.serverGroups ?? []).length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[10px] uppercase tracking-wider text-white font-semibold px-1">
+              Группы серверов (отдельные борды)
+            </div>
+            <div className="space-y-1">
+              {(config.serverGroups ?? []).map((grp) => (
+                <button
+                  key={grp.id}
+                  type="button"
+                  onClick={() =>
+                    void handleAddWidget('server-group', {
+                      groupId: grp.id
+                    })
+                  }
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.14] border border-white/10 text-left text-xs text-slate-100 cursor-pointer transition"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span style={{ color: grp.color }} className="shrink-0">
+                      {GROUP_ICON_MAP[grp.icon]}
+                    </span>
+                    <span className="truncate">{grp.name}</span>
+                    <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                      ({grp.serverIds.length})
+                    </span>
+                  </div>
+                  <Plus className="w-3 h-3 text-slate-400 shrink-0" />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Categorized Widgets */}
         {CATEGORY_LABELS.map((cat) => {
           const items = CATALOG_WIDGET_TYPES.map((t) => WIDGET_REGISTRY[t]).filter(
@@ -192,6 +280,29 @@ export const WidgetCatalogPopover: React.FC<Props> = ({ tabId, onClose }) => {
             </div>
           )
         })}
+
+        {/* Add Custom Photo / GIF / Video Widget at the very bottom */}
+        <div className="pt-2 border-t border-white/10 space-y-1.5">
+          <div className="text-[10px] uppercase tracking-wider text-white/90 font-semibold px-1">
+            Своё медиа
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleAddCustomMedia()}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-[rgba(var(--acc-rgb),0.16)] hover:bg-[rgba(var(--acc-rgb),0.28)] border border-[rgba(var(--acc-rgb),0.48)] text-left text-xs font-semibold text-white cursor-pointer transition"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ImagePlus className="w-4 h-4 accent-text shrink-0" />
+              <div className="min-w-0">
+                <div className="truncate">Добавить своё</div>
+                <div className="text-[10px] font-normal text-slate-300 truncate">
+                  Фото, GIF, видео (PNG, WebP, MP4, WebM...)
+                </div>
+              </div>
+            </div>
+            <Plus className="w-3.5 h-3.5 accent-text shrink-0" />
+          </button>
+        </div>
       </div>
     </div>,
     document.body

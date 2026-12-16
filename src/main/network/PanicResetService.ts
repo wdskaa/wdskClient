@@ -57,11 +57,11 @@ export class PanicResetService {
       errors.push(`kill stuck cores: ${err instanceof Error ? err.message : String(err)}`)
     }
 
-    // 3) Clean WinINet proxy & Env vars
+    // 3) Clean WinINet proxy (including AutoConfigURL & DefaultConnectionSettings) & Env vars
     let winInetClean = false
     let envClean = false
     try {
-      const guard = await this.networkGuard.enforceOnce()
+      const guard = await this.networkGuard.enforceOnce(true)
       winInetClean = guard.winInetClean
       envClean = guard.envClean
     } catch (err) {

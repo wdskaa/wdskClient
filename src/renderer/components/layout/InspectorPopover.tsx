@@ -1,10 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { X, RotateCcw, Trash2, Pin, Check, Sparkles, GripHorizontal, Ungroup } from 'lucide-react'
+import { X, RotateCcw, Trash2, Pin, Check, Sparkles, GripHorizontal, Ungroup, ImagePlus } from 'lucide-react'
 import type { EditableTabId, WidgetStyleOverrides } from '../../../shared/types/layout'
 import { getActiveProfile, useAppStore } from '../../store/useAppStore'
 import { EXPLODABLE_WIDGET_TYPES } from '../../layout/widgetRegistry'
+import { detectWallpaperType, getFileBasename } from '../../services/mediaHistory'
 import { TogglePill } from '../common/TogglePill'
+import { SlidingSegmentedControl } from '../common/SlidingSegmentedControl'
 
 const COLOR_PRESETS = ['#ffffff', '#22d3ee', '#a855f7', '#34d399', '#fbbf24', '#fb7185']
 const BG_PRESETS = ['#0c101c', '#111827', '#1e1b4b', '#172554', '#052e16', '#3b0764']
@@ -319,6 +321,50 @@ export const InspectorPopover: React.FC = () => {
                   </label>
                 )
               })}
+            </div>
+          </div>
+        )}
+
+        {/* Custom Media Widget controls (replace file + Cover/Contain fit) */}
+        {widget.type === 'custom-media' && (
+          <div className="space-y-2 pt-2 border-t border-white/10">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] uppercase tracking-wider text-slate-300/80">Медиафайл</span>
+              <span className="text-[10px] text-slate-400 truncate max-w-[140px]">
+                {widget.props?.mediaPath ? getFileBasename(widget.props.mediaPath) : 'Не выбран'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const filePath = await window.wdsk.config.pickMediaFile('wallpaper')
+                if (!filePath) return
+                const mediaType = detectWallpaperType(filePath)
+                await updateWidget(target.tabId, widget.id, {
+                  props: { ...widget.props, mediaPath: filePath, mediaType }
+                })
+              }}
+              className="w-full py-1.5 px-3 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center justify-center gap-1.5 transition"
+            >
+              <ImagePlus className="w-3.5 h-3.5 accent-text" />
+              <span>Заменить фото / GIF / видео</span>
+            </button>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-300/80 mb-1">
+                Заполнение
+              </div>
+              <SlidingSegmentedControl
+                options={[
+                  { id: 'cover' as const, label: 'Обрезать (Cover)' },
+                  { id: 'contain' as const, label: 'Целиком (Contain)' }
+                ]}
+                value={widget.props?.objectFit === 'contain' ? 'contain' : 'cover'}
+                onChange={(fit) =>
+                  void updateWidget(target.tabId, widget.id, {
+                    props: { ...widget.props, objectFit: fit }
+                  })
+                }
+              />
             </div>
           </div>
         )}

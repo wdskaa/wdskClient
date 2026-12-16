@@ -66,7 +66,7 @@ export function sanitizeThemeForExport(config: AppConfig): WdskThemePreset {
       const tab = profile.tabs[tabKey]
       if (!tab || !Array.isArray(tab.widgets)) continue
       tab.widgets = tab.widgets
-        .filter((w) => w.type !== 'server-pill' && !w.props?.serverId)
+        .filter((w) => w.type !== 'server-pill' && w.type !== 'custom-media' && !w.props?.serverId)
         .map((w) => {
           if (w.props?.serverIds) {
             return { ...w, props: { ...w.props, serverIds: [] } }

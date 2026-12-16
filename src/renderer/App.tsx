@@ -24,6 +24,7 @@ import { CursorEffectsLayer } from './components/layout/CursorEffectsLayer'
 import { LayoutCanvas } from './components/layout/LayoutCanvas'
 import { LayoutEditorToolbar } from './components/layout/LayoutEditorToolbar'
 import { InspectorPopover } from './components/layout/InspectorPopover'
+import { SidebarCustomSection } from './components/layout/SidebarCustomSection'
 import { DiagnosticsBanner } from './components/layout/DiagnosticsBanner'
 import { OnboardingModal } from './components/onboarding/OnboardingModal'
 import { ServerSelectedToast } from './components/common/ServerSelectedToast'
@@ -394,8 +395,11 @@ export const App: React.FC = () => {
             })}
           </nav>
 
+          {/* User Custom Quick Buttons in Sidebar */}
+          <SidebarCustomSection isIconOnly={isIconOnly} />
+
           {!isIconOnly && (
-            <div className="p-3 rounded-xl bg-black/35 border border-white/10 space-y-1.5 text-[11px]">
+            <div className="mt-2 p-3 rounded-xl bg-black/35 border border-white/10 space-y-1.5 text-[11px] shrink-0">
               <div className="flex justify-between text-slate-400">
                 <span>Статус</span>
                 <span

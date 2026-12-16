@@ -227,13 +227,16 @@ void app.whenReady().then(async () => {
   })
 
   await singBox.cleanupOrphanProcess()
+  await routingSync.startPacServer().catch(() => 0)
+  routingSync.syncZenPac(store.getConfig(), store.getConfig().network.mixedPort)
 
   const networkGuard = new NetworkGuardService(
     store.getDataDir(),
     winHelper,
     () => store.getConfig(),
     () => singBox.getStatus().mixedPort,
-    () => singBox.getStatus().state === 'connected'
+    () => singBox.getStatus().state === 'connected',
+    () => routingSync.getPacUrl()
   )
 
   const connectOrReload = async (forceTun?: boolean) => {
@@ -557,8 +560,9 @@ void app.whenReady().then(async () => {
     void (async () => {
       try {
         await singBox.stop()
-        await networkGuard.enforceOnce()
+        await networkGuard.enforceOnce(true)
       } finally {
+        routingSync.stopPacServer()
         quitCleanupDone = true
         app.quit()
       }

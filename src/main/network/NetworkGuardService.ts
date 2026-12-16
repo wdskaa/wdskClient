@@ -1,20 +1,23 @@
 import fs from 'fs'
 import path from 'path'
 import type { AppConfig } from '../../shared/types/config'
-import { WinHelperBridge } from '../system/WinHelperBridge'
+import { WinHelperBridge, type WinInetProxySpec } from '../system/WinHelperBridge'
 
 export class NetworkGuardService {
   private timer: NodeJS.Timeout | null = null
   private readonly lockPath: string
   private opQueue: Promise<unknown> = Promise.resolve()
   private systemProxyApplied = false
+  private hybridPacApplied = false
+  private lastAppliedSignature = ''
 
   constructor(
     dataDir: string,
     private readonly winHelper: WinHelperBridge,
     private readonly getConfig: () => AppConfig,
     private readonly getActiveMixedPort: () => number,
-    private readonly isConnected: () => boolean
+    private readonly isConnected: () => boolean,
+    private readonly getPacUrl: () => string | null = () => null
   ) {
     this.lockPath = path.join(dataDir, 'network-guard.lock')
   }
@@ -39,7 +42,7 @@ export class NetworkGuardService {
     }
   }
 
-  async enforceOnce(): Promise<{
+  async enforceOnce(force = false): Promise<{
     winInetClean: boolean
     envClean: boolean
     legacyGuardKilled: boolean
@@ -51,12 +54,22 @@ export class NetworkGuardService {
     }> => {
       const cfg = this.getConfig()
       const proxyActive = this.isConnected()
-      const routingMode = cfg.network.routingMode ?? 'hybrid'
-      const wantSystemProxy = proxyActive && routingMode === 'system-proxy'
+      const routingMode = cfg.network.routingMode ?? 'system-proxy'
+      const pacUrl = this.getPacUrl()
 
-      // Even when guardMode !== 'takeover', we STILL manage WinINet system-proxy transitions cleanly
-      // and always clean up if we previously applied a system proxy!
-      if (cfg.network.guardMode !== 'takeover' && routingMode !== 'system-proxy' && !this.systemProxyApplied) {
+      const wantSystemProxy = proxyActive && routingMode === 'system-proxy'
+      const wantHybridPac = proxyActive && routingMode === 'hybrid' && Boolean(pacUrl)
+
+      // Even when guardMode !== 'takeover', we STILL manage WinINet transitions cleanly for both
+      // system-proxy and hybrid PAC, and always clean up on disconnect or forced reset!
+      if (
+        !force &&
+        cfg.network.guardMode !== 'takeover' &&
+        !wantSystemProxy &&
+        !wantHybridPac &&
+        !this.systemProxyApplied &&
+        !this.hybridPacApplied
+      ) {
         return { winInetClean: true, envClean: true, legacyGuardKilled: false }
       }
 
@@ -69,7 +82,7 @@ export class NetworkGuardService {
       const rawPort = Number(this.getActiveMixedPort())
       const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 12080
       const syncChrome = Boolean(cfg.network.syncChromePolicies) && cfg.network.guardMode === 'takeover'
-      const cleanEnvAndLegacy = cfg.network.guardMode === 'takeover'
+      const cleanEnvAndLegacy = cfg.network.guardMode === 'takeover' || force
 
       const customDirects = cfg.domainRules
         .filter((r) => r.enabled && (r.action === 'direct' || r.action === 'direct_zapret'))
@@ -104,9 +117,36 @@ export class NetworkGuardService {
         .join(';')
         .replace(/['"`$]/g, '')
 
-    const ps = `
+      let targetSpec: WinInetProxySpec
+      let signature: string
+
+      if (wantSystemProxy) {
+        targetSpec = { mode: 'proxy', server: `127.0.0.1:${port}`, bypass: bypassString }
+        signature = `proxy:${port}:${bypassString}`
+      } else if (wantHybridPac && pacUrl) {
+        targetSpec = { mode: 'pac', pacUrl }
+        signature = `pac:${pacUrl}`
+      } else {
+        targetSpec = { mode: 'direct' }
+        signature = 'direct'
+      }
+
+      try {
+        let winInetOk = true
+        if (force || signature !== this.lastAppliedSignature) {
+          winInetOk = await this.winHelper.applyWinInetProxy(targetSpec)
+          if (winInetOk) {
+            this.lastAppliedSignature = signature
+          }
+        }
+
+        let legacyKilled = false
+        if (cleanEnvAndLegacy || syncChrome) {
+          const safePac = (pacUrl ?? '').replace(/'/g, "''")
+          const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
 $legacyKilled = $false
+$needBroadcast = $false
 if (${cleanEnvAndLegacy ? '$true' : '$false'}) {
   $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'"
   foreach ($p in $procs) {
@@ -115,43 +155,11 @@ if (${cleanEnvAndLegacy ? '$true' : '$false'}) {
       $legacyKilled = $true
     }
   }
-}
-
-$inet = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
-$needFlush = $false
-if (${wantSystemProxy ? '$true' : '$false'}) {
-  $desiredServer = "127.0.0.1:${port}"
-  $desiredOverride = '${bypassString}'
-  $curEnable = (Get-ItemProperty -Path $inet -Name ProxyEnable).ProxyEnable
-  $curServer = (Get-ItemProperty -Path $inet -Name ProxyServer).ProxyServer
-  $curOverride = (Get-ItemProperty -Path $inet -Name ProxyOverride).ProxyOverride
-  if ($curEnable -ne 1 -or $curServer -ne $desiredServer -or $curOverride -ne $desiredOverride) {
-    Set-ItemProperty -Path $inet -Name ProxyEnable -Value 1 -Type DWord
-    Set-ItemProperty -Path $inet -Name ProxyServer -Value $desiredServer -Type String
-    Set-ItemProperty -Path $inet -Name ProxyOverride -Value $desiredOverride -Type String
-    Remove-ItemProperty -Path $inet -Name AutoConfigURL
-    $needFlush = $true
-  }
-} else {
-  $curEnable = (Get-ItemProperty -Path $inet -Name ProxyEnable).ProxyEnable
-  if ($curEnable -ne 0) {
-    Set-ItemProperty -Path $inet -Name ProxyEnable -Value 0 -Type DWord
-    $needFlush = $true
-  }
-  foreach ($prop in @('ProxyServer', 'AutoConfigURL')) {
-    if ((Get-ItemProperty -Path $inet -Name $prop)) {
-      Remove-ItemProperty -Path $inet -Name $prop
-      $needFlush = $true
-    }
-  }
-}
-
-if (${cleanEnvAndLegacy ? '$true' : '$false'}) {
   $envPath = 'HKCU:\\Environment'
   foreach ($v in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')) {
     if ((Get-ItemProperty -Path $envPath -Name $v)) {
       Remove-ItemProperty -Path $envPath -Name $v
-      $needFlush = $true
+      $needBroadcast = $true
     }
   }
 }
@@ -162,46 +170,50 @@ if (${syncChrome ? '$true' : '$false'}) {
   foreach ($root in @('HKLM:\\SOFTWARE\\Policies\\Google\\Chrome', 'HKCU:\\SOFTWARE\\Policies\\Google\\Chrome')) {
     if (-not (Test-Path $root)) { New-Item -Path $root -Force | Out-Null }
     Set-ItemProperty -Path $root -Name QuicAllowed -Value 0 -Type DWord
-    if (${proxyActive ? '$true' : '$false'}) {
+    if (${wantSystemProxy ? '$true' : '$false'}) {
       Set-ItemProperty -Path $root -Name ProxyMode -Value 'fixed_servers' -Type String
       Set-ItemProperty -Path $root -Name ProxyServer -Value "127.0.0.1:${port}" -Type String
       Set-ItemProperty -Path $root -Name ProxyBypassList -Value $bypass -Type String
-    } else {
-      Set-ItemProperty -Path $root -Name ProxyMode -Value 'direct' -Type String
+      Remove-ItemProperty -Path $root -Name ProxyPacUrl
+    } elseif (${wantHybridPac ? '$true' : '$false'}) {
+      Set-ItemProperty -Path $root -Name ProxyMode -Value 'pac_script' -Type String
+      Set-ItemProperty -Path $root -Name ProxyPacUrl -Value '${safePac}' -Type String
       Remove-ItemProperty -Path $root -Name ProxyServer
+      Remove-ItemProperty -Path $root -Name ProxyBypassList
+    } else {
+      Remove-ItemProperty -Path $root -Name ProxyMode
+      Remove-ItemProperty -Path $root -Name ProxyServer
+      Remove-ItemProperty -Path $root -Name ProxyBypassList
+      Remove-ItemProperty -Path $root -Name ProxyPacUrl
     }
   }
 }
 
-[PSCustomObject]@{
-  winInetClean = $true
-  envClean = $true
-  legacyGuardKilled = $legacyKilled
-  needFlush = $needFlush
-} | ConvertTo-Json -Compress
+[PSCustomObject]@{ legacyGuardKilled = $legacyKilled; needBroadcast = $needBroadcast } | ConvertTo-Json -Compress
 `
+          const out = await this.winHelper.runPowerShell(ps, 8000)
+          const parsed = JSON.parse(out || '{}') as {
+            legacyGuardKilled?: boolean
+            needBroadcast?: boolean
+          }
+          legacyKilled = Boolean(parsed.legacyGuardKilled)
+          if (parsed.needBroadcast) {
+            await this.winHelper.flushWinInetAndBroadcast()
+          }
+        }
 
-    try {
-      const out = await this.winHelper.runPowerShell(ps, 8000)
-      const parsed = JSON.parse(out || '{}') as {
-        winInetClean?: boolean
-        envClean?: boolean
-        legacyGuardKilled?: boolean
-        needFlush?: boolean
-      }
-      if (parsed.needFlush) {
-        await this.winHelper.flushWinInetAndBroadcast()
-      }
-      this.systemProxyApplied = wantSystemProxy
-      return {
-        winInetClean: Boolean(parsed.winInetClean),
-        envClean: Boolean(parsed.envClean),
-        legacyGuardKilled: Boolean(parsed.legacyGuardKilled)
-      }
+        this.systemProxyApplied = wantSystemProxy
+        this.hybridPacApplied = wantHybridPac
+        return {
+          winInetClean: winInetOk,
+          envClean: true,
+          legacyGuardKilled: legacyKilled
+        }
       } catch {
         return { winInetClean: false, envClean: false, legacyGuardKilled: false }
       }
     }
+
     const next = this.opQueue.then(run, run)
     this.opQueue = next.then(
       () => undefined,

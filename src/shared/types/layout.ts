@@ -20,6 +20,7 @@ export type WidgetType =
   | 'zapret-status'
   | 'rl-tun-status'
   | 'ip-geo-badge'
+  | 'custom-media'
   // Атомарные блоки вкладки «Серверы»
   | 'servers-actions'
   | 'subscription-input'
@@ -28,6 +29,7 @@ export type WidgetType =
   | 'sub-json-btn'
   | 'sub-chips'
   | 'servers-list'
+  | 'server-group'
   // Атомарные части Главной (для плавающего режима / explode)
   | 'traffic-canvas-only'
   | 'connect-orb-only'
@@ -70,12 +72,18 @@ export interface WidgetProps {
   serverIds?: string[]
   /** Для server-pill */
   serverId?: string
+  /** Для server-group (отдельный борд пользовательской группы) */
+  groupId?: string
   showPing?: boolean
   showProtocol?: boolean
   /** Для page-header (дефолтный текст до переименования) */
   defaultTitle?: string
   defaultSubtitle?: string
   compact?: boolean
+  /** Для custom-media (пользовательское фото / GIF / видео) */
+  mediaPath?: string
+  mediaType?: 'image' | 'gif' | 'video'
+  objectFit?: 'cover' | 'contain'
 }
 
 export interface WidgetInstance {
@@ -101,12 +109,27 @@ export interface ServerCustomization {
   badge?: string
 }
 
+export type SidebarCustomItemKind =
+  | 'vpn-toggle'
+  | 'routing-cycle'
+  | 'speedtest'
+  | 'zapret-toggle'
+  | 'server-select'
+
+export interface SidebarCustomItem {
+  id: string
+  kind: SidebarCustomItemKind
+  label?: string
+  serverId?: string
+}
+
 export interface SidebarLayoutConfig {
   width: number
   hasCustomWidth: boolean
   iconOnly: boolean
   hiddenTabs: EditableTabId[]
   tabLabels: Partial<Record<EditableTabId, string>>
+  customItems?: SidebarCustomItem[]
 }
 
 export interface TabLayoutState {

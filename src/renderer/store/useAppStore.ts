@@ -865,14 +865,66 @@ export const useAppStore = create<AppState>((set, get) => ({
   createServerGroup: async ({ name, color, icon, serverIds }) => {
     const cfg = get().config
     const trimmed = name.trim() || 'Новая группа'
-    if (cfg.serverGroups.some((g) => g.name.trim().toLowerCase() === trimmed.toLowerCase())) {
+    const existing = cfg.serverGroups.find(
+      (g) => g.name.trim().toLowerCase() === trimmed.toLowerCase()
+    )
+
+    const spawnGroupBoard = (
+      profiles: LayoutProfile[],
+      activeId: string,
+      groupId: string
+    ): LayoutProfile[] => {
+      return profiles.map((p) => {
+        if (p.id !== activeId) return p
+        const nextP = structuredClone(p)
+        const tab = nextP.tabs.servers
+        if (tab.widgets.some((w) => w.type === 'server-group' && w.props?.groupId === groupId)) {
+          return nextP
+        }
+        const maxZ = tab.widgets.reduce((m, w) => Math.max(m, w.zIndex), 1)
+        const maxBottom = tab.widgets.reduce((m, w) => Math.max(m, w.ny + w.nh), 0)
+        const ny = round5(maxBottom > 0 ? maxBottom + 12 / REF_VIEWPORT_H : 186 / REF_VIEWPORT_H)
+        tab.widgets.push({
+          id: `w-grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          type: 'server-group',
+          nx: 0,
+          ny,
+          nw: round5(864 / REF_VIEWPORT_W),
+          nh: round5(190 / REF_VIEWPORT_H),
+          zIndex: maxZ + 1,
+          hasCustomSize: false,
+          props: { groupId }
+        })
+        return nextP
+      })
+    }
+
+    if (existing) {
+      const active = getActiveProfile(cfg)
+      const hasBoard = active.tabs.servers.widgets.some(
+        (w) => w.type === 'server-group' && w.props?.groupId === existing.id
+      )
+      if (hasBoard) {
+        get().showNotice(
+          'Группа уже существует',
+          `Группа с названием «${trimmed}» уже создана.`,
+          'warning'
+        )
+        return
+      }
+      // Группа была в конфиге, но без отдельного борда на экране — выносим её как отдельный борд
+      const nextProfiles = spawnGroupBoard(cfg.layout.profiles, active.id, existing.id)
+      await get().patchConfig({
+        layout: { ...cfg.layout, profiles: nextProfiles }
+      })
       get().showNotice(
-        'Группа уже существует',
-        `Группа с названием «${trimmed}» уже создана.`,
-        'warning'
+        'Группа вынесена на экран',
+        `Борд группы «${existing.name}» добавлен на вкладку «Серверы».`,
+        'info'
       )
       return
     }
+
     const newGroup: ServerGroup = {
       id: `grp-${Date.now().toString(36)}`,
       name: trimmed,
@@ -887,7 +939,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       ...g,
       serverIds: g.serverIds.filter((sid) => !assigned.has(sid))
     }))
-    await get().patchConfig({ serverGroups: [...cleanedExisting, newGroup] })
+    const active = getActiveProfile(cfg)
+    const nextProfiles = spawnGroupBoard(cfg.layout.profiles, active.id, newGroup.id)
+    await get().patchConfig({
+      serverGroups: [...cleanedExisting, newGroup],
+      layout: { ...cfg.layout, profiles: nextProfiles }
+    })
   },
 
   updateServerGroup: async (id, patch) => {
@@ -903,8 +960,18 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   deleteServerGroup: async (id) => {
     const cfg = get().config
+    const nextProfiles = cfg.layout.profiles.map((p) => {
+      const nextP = structuredClone(p)
+      for (const tabKey of Object.keys(nextP.tabs) as EditableTabId[]) {
+        nextP.tabs[tabKey].widgets = nextP.tabs[tabKey].widgets.filter(
+          (w) => !(w.type === 'server-group' && w.props?.groupId === id)
+        )
+      }
+      return nextP
+    })
     await get().patchConfig({
-      serverGroups: cfg.serverGroups.filter((g) => g.id !== id)
+      serverGroups: cfg.serverGroups.filter((g) => g.id !== id),
+      layout: { ...cfg.layout, profiles: nextProfiles }
     })
   },
 

@@ -271,24 +271,19 @@ export const SubChipsWidget: React.FC<{ widget: WidgetInstance }> = () => {
   )
 }
 
-export const ServersListWidget: React.FC<{ widget: WidgetInstance }> = () => {
+export const ServersListWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }) => {
   const config = useAppStore((s) => s.config)
   const servers = useAppStore((s) => s.servers)
   const selectServer = useAppStore((s) => s.selectServer)
   const upsertJsonServer = useAppStore((s) => s.upsertJsonServer)
   const deleteServer = useAppStore((s) => s.deleteServer)
-  const updateServerGroup = useAppStore((s) => s.updateServerGroup)
-  const deleteServerGroup = useAppStore((s) => s.deleteServerGroup)
   const moveServerToGroup = useAppStore((s) => s.moveServerToGroup)
   const toggleUngroupedCollapsed = useAppStore((s) => s.toggleUngroupedCollapsed)
 
   const [editingJsonServer, setEditingJsonServer] = useState<ServerNode | null>(null)
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
-  const [editingGroup, setEditingGroup] = useState<ServerGroup | null>(null)
-  const [groupModalOpen, setGroupModalOpen] = useState(false)
 
   const groups = config.serverGroups ?? []
-  const serversById = new Map(servers.map((s) => [s.id, s]))
   const groupedIds = new Set(groups.flatMap((g) => g.serverIds))
   const ungroupedServers = servers.filter((s) => !groupedIds.has(s.id))
 
@@ -302,38 +297,10 @@ export const ServersListWidget: React.FC<{ widget: WidgetInstance }> = () => {
 
   return (
     <>
-      <div className="h-full overflow-y-auto space-y-3 pr-0.5 wdsk-scroll-mask">
-        {groups.map((grp) => {
-          const grpServers = grp.serverIds
-            .map((id) => serversById.get(id))
-            .filter((s): s is ServerNode => Boolean(s))
-          return (
-            <ServerGroupSection
-              key={grp.id}
-              group={grp}
-              title={grp.name}
-              servers={grpServers}
-              activeMainServerId={config.activeMainServerId}
-              defaultGameServerId={config.defaultGameServerId}
-              onSelectServer={(id, role) => void selectServer(id, role)}
-              onDropServer={(sid) => void moveServerToGroup(sid, grp.id)}
-              onToggleCollapse={() => void updateServerGroup(grp.id, { collapsed: !grp.collapsed })}
-              onOpenSettings={() => {
-                setEditingGroup(grp)
-                setGroupModalOpen(true)
-              }}
-              onEditJson={(srv) => {
-                setEditingJsonServer(srv)
-                setJsonModalOpen(true)
-              }}
-              onDeleteServer={(id) => void deleteServer(id)}
-            />
-          )
-        })}
-
+      <div className="h-full overflow-y-auto pr-0.5 wdsk-scroll-mask">
         <ServerGroupSection
           group={null}
-          title={groups.length > 0 ? 'Без группы' : 'Все серверы'}
+          title={widget.customTitle || (groups.length > 0 ? 'Без группы' : 'Все серверы')}
           collapsed={Boolean(config.ungroupedServersCollapsed)}
           servers={ungroupedServers}
           activeMainServerId={config.activeMainServerId}
@@ -341,6 +308,72 @@ export const ServersListWidget: React.FC<{ widget: WidgetInstance }> = () => {
           onSelectServer={(id, role) => void selectServer(id, role)}
           onDropServer={(sid) => void moveServerToGroup(sid, null)}
           onToggleCollapse={() => void toggleUngroupedCollapsed()}
+          onEditJson={(srv) => {
+            setEditingJsonServer(srv)
+            setJsonModalOpen(true)
+          }}
+          onDeleteServer={(id) => void deleteServer(id)}
+        />
+      </div>
+
+      {jsonModalOpen && (
+        <JsonServerModal
+          editingServer={editingJsonServer}
+          onClose={() => setJsonModalOpen(false)}
+          onSave={upsertJsonServer}
+        />
+      )}
+    </>
+  )
+}
+
+export const ServerGroupBoardWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }) => {
+  const config = useAppStore((s) => s.config)
+  const servers = useAppStore((s) => s.servers)
+  const selectServer = useAppStore((s) => s.selectServer)
+  const upsertJsonServer = useAppStore((s) => s.upsertJsonServer)
+  const deleteServer = useAppStore((s) => s.deleteServer)
+  const updateServerGroup = useAppStore((s) => s.updateServerGroup)
+  const deleteServerGroup = useAppStore((s) => s.deleteServerGroup)
+  const moveServerToGroup = useAppStore((s) => s.moveServerToGroup)
+
+  const [editingJsonServer, setEditingJsonServer] = useState<ServerNode | null>(null)
+  const [jsonModalOpen, setJsonModalOpen] = useState(false)
+  const [editingGroup, setEditingGroup] = useState<ServerGroup | null>(null)
+  const [groupModalOpen, setGroupModalOpen] = useState(false)
+
+  const groupId = widget.props?.groupId
+  const group = (config.serverGroups ?? []).find((g) => g.id === groupId) ?? null
+
+  if (!group) {
+    return (
+      <GlassCard className="h-full p-4 flex items-center justify-center text-xs text-slate-400 text-center">
+        Группа серверов не найдена или была удалена.
+      </GlassCard>
+    )
+  }
+
+  const serversById = new Map(servers.map((s) => [s.id, s]))
+  const grpServers = group.serverIds
+    .map((id) => serversById.get(id))
+    .filter((s): s is ServerNode => Boolean(s))
+
+  return (
+    <>
+      <div className="h-full overflow-y-auto pr-0.5 wdsk-scroll-mask">
+        <ServerGroupSection
+          group={group}
+          title={widget.customTitle || group.name}
+          servers={grpServers}
+          activeMainServerId={config.activeMainServerId}
+          defaultGameServerId={config.defaultGameServerId}
+          onSelectServer={(id, role) => void selectServer(id, role)}
+          onDropServer={(sid) => void moveServerToGroup(sid, group.id)}
+          onToggleCollapse={() => void updateServerGroup(group.id, { collapsed: !group.collapsed })}
+          onOpenSettings={() => {
+            setEditingGroup(group)
+            setGroupModalOpen(true)
+          }}
           onEditJson={(srv) => {
             setEditingJsonServer(srv)
             setJsonModalOpen(true)
@@ -402,8 +435,8 @@ export const RulesAddFormWidget: React.FC<{ widget: WidgetInstance }> = ({ widge
     setDomainInput('')
     showNotice(
       `Сайт «${clean}» добавлен`,
-      'Перезапустите браузер (или нажмите «Обновить» в настройках прокси Zen), чтобы правило применилось.',
-      'warning'
+      'Системный PAC обновлён для всех браузеров (Vivaldi, Chrome, Edge, Opera, Firefox) — просто обновите страницу.',
+      'info'
     )
   }
 
@@ -513,8 +546,8 @@ export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ w
                   await patchConfig({ domainRules: next })
                   showNotice(
                     `Правило «${r.pattern}» ${v ? 'включено' : 'выключено'}`,
-                    'Перезапустите браузер (или нажмите «Обновить» в настройках прокси Zen), чтобы изменения применились.',
-                    'warning'
+                    'Системный PAC обновлён для всех браузеров — обновите страницу (в Zen при ручном PAC нажмите «Обновить»).',
+                    'info'
                   )
                 }}
               />
@@ -525,8 +558,8 @@ export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ w
                   await patchConfig({ domainRules: next })
                   showNotice(
                     `Правило «${r.pattern}» удалено`,
-                    'Перезапустите браузер, чтобы старый маршрут сбросился.',
-                    'warning'
+                    'Системный PAC обновлён — обновите вкладку, чтобы старый маршрут сбросился.',
+                    'info'
                   )
                 }}
                 className="text-slate-500 hover:text-rose-400 cursor-pointer"
