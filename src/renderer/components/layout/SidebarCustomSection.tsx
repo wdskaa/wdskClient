@@ -239,7 +239,7 @@ export const SidebarCustomSection: React.FC<Props> = ({ isIconOnly }) => {
         key={item.id}
         className={`group/sb relative flex items-center rounded-xl border transition-all ${
           isActive
-            ? 'border-[rgba(var(--acc-rgb),0.55)] bg-[rgba(var(--acc-rgb),0.18)] text-white accent-glow'
+            ? 'border-[rgba(var(--acc-rgb),0.55)] bg-[rgba(var(--acc-rgb),0.18)] text-white shadow-[0_0_12px_-3px_rgba(var(--acc-rgb),var(--glow-opacity)),inset_0_0_12px_rgba(var(--acc-rgb),0.18)]'
             : 'border-white/8 bg-white/[0.04] hover:bg-white/[0.09] hover:border-white/15 text-slate-200'
         }`}
       >
@@ -292,21 +292,23 @@ export const SidebarCustomSection: React.FC<Props> = ({ isIconOnly }) => {
   }
 
   return (
-    <div className="mt-2 pt-2 border-t border-white/10 flex flex-col gap-1.5 min-h-0 flex-1 overflow-y-auto pr-0.5">
-      {items.map((item) => renderItem(item))}
+    <div className="mt-2 pt-1 border-t border-white/10 flex flex-col min-h-0 flex-1">
+      <div className="-mx-2.5 px-2.5 py-2 flex flex-col gap-1.5 min-h-0 flex-1 overflow-y-auto">
+        {items.map((item) => renderItem(item))}
 
-      <button
-        ref={addBtnRef}
-        type="button"
-        onClick={openPicker}
-        title="Добавить свою кнопку в боковую панель"
-        className={`flex items-center ${
-          isIconOnly ? 'justify-center px-2' : 'justify-center gap-1.5 px-2.5'
-        } py-1.5 rounded-xl border border-dashed border-white/15 hover:border-[rgba(var(--acc-rgb),0.55)] bg-white/[0.02] hover:bg-[rgba(var(--acc-rgb),0.12)] text-[11px] font-medium text-slate-400 hover:text-white cursor-pointer transition shrink-0`}
-      >
-        <Plus className="w-3.5 h-3.5 accent-text shrink-0" />
-        {!isIconOnly && <span className="truncate">Добавить кнопку</span>}
-      </button>
+        <button
+          ref={addBtnRef}
+          type="button"
+          onClick={openPicker}
+          title="Добавить свою кнопку в боковую панель"
+          className={`flex items-center ${
+            isIconOnly ? 'justify-center px-2' : 'justify-center gap-1.5 px-2.5'
+          } py-1.5 rounded-xl border border-dashed border-white/15 hover:border-[rgba(var(--acc-rgb),0.55)] bg-white/[0.02] hover:bg-[rgba(var(--acc-rgb),0.12)] text-[11px] font-medium text-slate-400 hover:text-white cursor-pointer transition shrink-0`}
+        >
+          <Plus className="w-3.5 h-3.5 accent-text shrink-0" />
+          {!isIconOnly && <span className="truncate">Добавить кнопку</span>}
+        </button>
+      </div>
 
       {pickerOpen &&
         createPortal(
