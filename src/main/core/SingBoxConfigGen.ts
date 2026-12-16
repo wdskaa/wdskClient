@@ -1,0 +1,266 @@
+import type { AppConfig } from '../../shared/types/config'
+import type { ServerNode } from '../../shared/types/server'
+import { expandWithCompanionDomains } from '../network/RoutingSyncService'
+
+export interface GeneratedSingBoxInput {
+  config: AppConfig
+  mainServer: ServerNode | null
+  gameServer: ServerNode | null
+  tunActive: boolean
+  clashSecret: string
+  mixedPortOverride?: number
+  clashApiPortOverride?: number
+  compatSocksPort?: number | null
+  compatHttpPort?: number | null
+}
+
+export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<string, unknown> {
+  const { config, mainServer, gameServer, tunActive, clashSecret } = input
+  const mixedPort = input.mixedPortOverride ?? config.network.mixedPort
+  const clashApiPort = input.clashApiPortOverride ?? config.network.clashApiPort
+
+  const mainOutbound: Record<string, unknown> =
+    config.mode === 'happ-bridge'
+      ? {
+          type: 'socks',
+          tag: 'proxy-main',
+          server: '127.0.0.1',
+          server_port: config.network.happSocksPort,
+          version: '5',
+          udp_fragment: true
+        }
+      : {
+          ...(mainServer?.outboundSpec ?? { type: 'direct' }),
+          tag: 'proxy-main',
+          udp_fragment: true
+        }
+
+  const hasSeparateGameOutbound = Boolean(
+    gameServer && config.mode === 'core' && gameServer.id !== mainServer?.id
+  )
+  const gameOutboundTag = hasSeparateGameOutbound ? 'proxy-game' : 'proxy-main'
+
+  const outbounds: Record<string, unknown>[] = [
+    mainOutbound,
+    ...(hasSeparateGameOutbound && gameServer
+      ? [{ ...gameServer.outboundSpec, tag: 'proxy-game', udp_fragment: true }]
+      : []),
+    { type: 'direct', tag: 'direct', udp_fragment: true }
+  ]
+
+  const inbounds: Record<string, unknown>[] = [
+    {
+      type: 'mixed',
+      tag: 'mixed-in',
+      listen: '127.0.0.1',
+      listen_port: mixedPort,
+      set_system_proxy: false
+    }
+  ]
+
+  // Drop-in compatibility ports (10808 SOCKS5 / 10809 HTTP) when Happ is not running,
+  // so Antigravity, Chrome, Claude, and Zen Browser work seamlessly without reconfiguration
+  if (input.compatSocksPort) {
+    inbounds.push({
+      type: 'socks',
+      tag: 'compat-socks-in',
+      listen: '127.0.0.1',
+      listen_port: input.compatSocksPort
+    })
+  }
+  if (input.compatHttpPort) {
+    inbounds.push({
+      type: 'http',
+      tag: 'compat-http-in',
+      listen: '127.0.0.1',
+      listen_port: input.compatHttpPort,
+      set_system_proxy: false
+    })
+  }
+
+  if (tunActive) {
+    inbounds.push({
+      type: 'tun',
+      tag: 'tun-in',
+      interface_name: 'wdsk-tun',
+      address: ['172.19.0.1/30'],
+      mtu: config.network.tunMtu,
+      auto_route: true,
+      strict_route: false,
+      stack: config.network.tunStack,
+      udp_timeout: '5m'
+    })
+  }
+
+  const vpnSuffixes = expandWithCompanionDomains(
+    config.domainRules
+      .filter((r) => r.enabled && r.action === 'vpn' && r.matchType === 'domain_suffix')
+      .map((r) => r.pattern)
+  )
+  const vpnExact = config.domainRules
+    .filter((r) => r.enabled && r.action === 'vpn' && r.matchType === 'domain')
+    .map((r) => r.pattern)
+  const vpnKeywords = config.domainRules
+    .filter((r) => r.enabled && r.action === 'vpn' && r.matchType === 'domain_keyword')
+    .map((r) => r.pattern)
+
+  const directSuffixes = config.domainRules
+    .filter(
+      (r) =>
+        r.enabled &&
+        (r.action === 'direct' || r.action === 'direct_zapret') &&
+        r.matchType === 'domain_suffix'
+    )
+    .map((r) => r.pattern)
+  const directExact = config.domainRules
+    .filter(
+      (r) =>
+        r.enabled &&
+        (r.action === 'direct' || r.action === 'direct_zapret') &&
+        r.matchType === 'domain'
+    )
+    .map((r) => r.pattern)
+  const directKeywords = config.domainRules
+    .filter(
+      (r) =>
+        r.enabled &&
+        (r.action === 'direct' || r.action === 'direct_zapret') &&
+        r.matchType === 'domain_keyword'
+    )
+    .map((r) => r.pattern)
+
+  const blockSuffixes = config.domainRules
+    .filter((r) => r.enabled && r.action === 'block' && r.matchType === 'domain_suffix')
+    .map((r) => r.pattern)
+  const blockExact = config.domainRules
+    .filter((r) => r.enabled && r.action === 'block' && r.matchType === 'domain')
+    .map((r) => r.pattern)
+  const blockKeywords = config.domainRules
+    .filter((r) => r.enabled && r.action === 'block' && r.matchType === 'domain_keyword')
+    .map((r) => r.pattern)
+
+  const routingMode = config.network.routingMode ?? 'hybrid'
+  const fullTunMode = tunActive && routingMode === 'tun'
+
+  const tunProcessNames = config.appTunRules
+    .filter((r) => r.enabled && (r.action ?? 'vpn') === 'vpn')
+    .flatMap((r) => {
+      if (r.processName.toLowerCase() === 'rocketleague.exe') {
+        return [
+          'RocketLeague.exe',
+          'EOSOverlayRenderer-Win64-Shipping.exe',
+          'EpicOnlineServicesUserHelper.exe'
+        ]
+      }
+      return [r.processName]
+    })
+
+  const directProcessNames = config.appTunRules
+    .filter((r) => r.enabled && r.action === 'direct_zapret')
+    .map((r) => r.processName)
+
+  const rules: Record<string, unknown>[] = [
+    { action: 'sniff' },
+    { protocol: 'dns', action: 'hijack-dns' },
+    // Loop prevention ONLY for TUN inbound — NEVER bypass proxy for wdskClient.exe on mixed-in!
+    ...(tunActive
+      ? [
+          {
+            inbound: ['tun-in'],
+            process_name: Array.from(
+              new Set([
+                'Happ.exe',
+                'xray.exe',
+                'sing-box.exe',
+                'winws.exe',
+                'wdskClient.exe',
+                ...directProcessNames
+              ])
+            ),
+            outbound: 'direct'
+          }
+        ]
+      : []),
+    { ip_is_private: true, outbound: 'direct' }
+  ]
+
+  if (blockSuffixes.length > 0) rules.push({ domain_suffix: blockSuffixes, action: 'reject' })
+  if (blockExact.length > 0) rules.push({ domain: blockExact, action: 'reject' })
+  if (blockKeywords.length > 0) rules.push({ domain_keyword: blockKeywords, action: 'reject' })
+  if (directSuffixes.length > 0) rules.push({ domain_suffix: directSuffixes, outbound: 'direct' })
+  if (directExact.length > 0) rules.push({ domain: directExact, outbound: 'direct' })
+  if (directKeywords.length > 0) rules.push({ domain_keyword: directKeywords, outbound: 'direct' })
+  if (tunActive && tunProcessNames.length > 0) {
+    rules.push({
+      inbound: ['tun-in'],
+      process_name: Array.from(new Set(tunProcessNames)),
+      outbound: gameOutboundTag
+    })
+  }
+  if (vpnSuffixes.length > 0) {
+    rules.push({ domain_suffix: vpnSuffixes, outbound: 'proxy-main' })
+  }
+  if (vpnExact.length > 0) {
+    rules.push({ domain: vpnExact, outbound: 'proxy-main' })
+  }
+  if (vpnKeywords.length > 0) {
+    rules.push({ domain_keyword: vpnKeywords, outbound: 'proxy-main' })
+  }
+
+  // All proxied inbound traffic (Zen PAC, Chrome Policy, System Proxy, Antigravity, Claude, Speedtest) -> proxy-main
+  const proxyInboundTags = ['mixed-in']
+  if (input.compatSocksPort) proxyInboundTags.push('compat-socks-in')
+  if (input.compatHttpPort) proxyInboundTags.push('compat-http-in')
+  rules.push({ inbound: proxyInboundTags, outbound: 'proxy-main' })
+
+  // In full TUN mode ("Весь ПК (TUN)"), route all remaining TUN traffic via proxy-main
+  if (fullTunMode) {
+    rules.push({ inbound: ['tun-in'], outbound: 'proxy-main' })
+  }
+
+  const dnsRules: Record<string, unknown>[] = []
+  if (directSuffixes.length > 0) dnsRules.push({ domain_suffix: directSuffixes, server: 'dns-local' })
+  if (directExact.length > 0) dnsRules.push({ domain: directExact, server: 'dns-local' })
+  if (directProcessNames.length > 0) {
+    dnsRules.push({ process_name: Array.from(new Set(directProcessNames)), server: 'dns-local' })
+  }
+  if (vpnSuffixes.length > 0) dnsRules.push({ domain_suffix: vpnSuffixes, server: 'dns-remote' })
+  if (vpnExact.length > 0) dnsRules.push({ domain: vpnExact, server: 'dns-remote' })
+  if (vpnKeywords.length > 0) dnsRules.push({ domain_keyword: vpnKeywords, server: 'dns-remote' })
+  if (tunActive && tunProcessNames.length > 0) {
+    dnsRules.push({
+      process_name: Array.from(new Set(tunProcessNames)),
+      server: 'dns-remote'
+    })
+  }
+  if (fullTunMode) {
+    dnsRules.push({ inbound: ['tun-in'], server: 'dns-remote' })
+  }
+
+  return {
+    log: { level: 'warn', timestamp: true },
+    dns: {
+      servers: [
+        { tag: 'dns-remote', type: 'https', server: '1.1.1.1', detour: 'proxy-main' },
+        { tag: 'dns-local', type: 'udp', server: '77.88.8.8' }
+      ],
+      rules: dnsRules,
+      final: 'dns-local',
+      strategy: 'ipv4_only'
+    },
+    inbounds,
+    outbounds,
+    route: {
+      auto_detect_interface: true,
+      default_domain_resolver: 'dns-local',
+      rules,
+      final: 'direct'
+    },
+    experimental: {
+      clash_api: {
+        external_controller: `127.0.0.1:${clashApiPort}`,
+        secret: clashSecret
+      }
+    }
+  }
+}

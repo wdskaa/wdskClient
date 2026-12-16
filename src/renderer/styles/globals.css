@@ -1,0 +1,567 @@
+@import "tailwindcss";
+
+:root {
+  --acc: #7c5cff;
+  --acc-rgb: 124, 92, 255;
+  --glow-opacity: 0.62;
+  --glass-blur: 18px;
+  --card-alpha: 0.62;
+  --bg-dim: 0.56;
+  --bg-blur: 0px;
+  --anim-speed: 1;
+  --tab-duration: 220ms;
+  --pulse-duration: 2.2s;
+  --pulse-scale: 1.21;
+  --pulse-breathe: 1.07;
+  --pulse-opacity: 0.78;
+  --pulse-glow-px: 22px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Custom thin dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--acc-rgb), 0.45);
+}
+
+/* Ambient orbs */
+@keyframes orbFloatA {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(55px, 35px) scale(1.14); }
+}
+@keyframes orbFloatB {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(-45px, -30px) scale(1.1); }
+}
+@keyframes shapePulse {
+  0% { transform: scale(0.98); opacity: 0.72; }
+  75% { transform: scale(1.19); opacity: 0; }
+  100% { transform: scale(1.19); opacity: 0; }
+}
+
+.wdsk-orb {
+  position: fixed;
+  border-radius: 9999px;
+  filter: blur(85px);
+  pointer-events: none;
+  z-index: 1;
+  opacity: calc(var(--glow-opacity) * 0.58);
+  transition: background 0.8s ease, opacity 0.4s ease;
+}
+.wdsk-orb-1 {
+  width: 320px;
+  height: 320px;
+  top: -80px;
+  left: -60px;
+  background: var(--acc);
+  animation: orbFloatA 12s ease-in-out infinite alternate;
+}
+.wdsk-orb-2 {
+  width: 280px;
+  height: 280px;
+  bottom: -70px;
+  right: -50px;
+  background: #3b82f6;
+  animation: orbFloatB 15s ease-in-out infinite alternate;
+}
+
+/* Tab transition keyframes (no forwards -> no leftover transform/filter trapping fixed elements) */
+@keyframes wdskTabFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes wdskTabSlide {
+  from { opacity: 0; transform: translate3d(0, 12px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wdskTabZoom {
+  from { opacity: 0; transform: scale(0.975); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wdskTabBlurFade {
+  from { opacity: 0; filter: blur(6px); transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; filter: none; transform: none; }
+}
+
+.wdsk-tab-enter-fade {
+  animation: wdskTabFade calc(var(--tab-duration) * var(--anim-speed)) ease-out;
+}
+.wdsk-tab-enter-slide {
+  animation: wdskTabSlide calc(var(--tab-duration) * var(--anim-speed)) cubic-bezier(0.22, 1, 0.36, 1);
+}
+.wdsk-tab-enter-zoom {
+  animation: wdskTabZoom calc(var(--tab-duration) * var(--anim-speed)) cubic-bezier(0.22, 1, 0.36, 1);
+}
+.wdsk-tab-enter-blur-fade {
+  animation: wdskTabBlurFade calc(var(--tab-duration) * var(--anim-speed)) cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 4 Pulse Animation Modes for Connect Button (SVG shapes & Custom PNG silhouette) */
+@keyframes pulseRipple {
+  0% { transform: scale(0.98); opacity: var(--pulse-opacity); }
+  78% { transform: scale(var(--pulse-scale)); opacity: 0; }
+  100% { transform: scale(var(--pulse-scale)); opacity: 0; }
+}
+@keyframes pulseBreathe {
+  0%, 100% { transform: scale(0.98); opacity: calc(var(--pulse-opacity) * 0.32); }
+  50% { transform: scale(var(--pulse-breathe)); opacity: var(--pulse-opacity); }
+}
+@keyframes pulseHeartbeat {
+  0% { transform: scale(0.98); opacity: calc(var(--pulse-opacity) * 0.42); }
+  14% { transform: scale(var(--pulse-breathe)); opacity: var(--pulse-opacity); }
+  26% { transform: scale(1.0); opacity: calc(var(--pulse-opacity) * 0.52); }
+  40% { transform: scale(var(--pulse-scale)); opacity: 0; }
+  100% { transform: scale(0.98); opacity: 0; }
+}
+
+.wdsk-pulse-ripple {
+  animation: pulseRipple var(--pulse-duration) cubic-bezier(0.2, 0.8, 0.4, 1) infinite;
+}
+.wdsk-pulse-breathe {
+  animation: pulseBreathe var(--pulse-duration) ease-in-out infinite;
+}
+.wdsk-pulse-heartbeat {
+  animation: pulseHeartbeat var(--pulse-duration) cubic-bezier(0.25, 0.8, 0.25, 1) infinite;
+}
+.wdsk-pulse-double-wave {
+  animation: pulseRipple var(--pulse-duration) cubic-bezier(0.2, 0.8, 0.4, 1) infinite;
+}
+.wdsk-pulse-wave-2 {
+  opacity: 0;
+  animation-delay: calc(var(--pulse-duration) * 0.32);
+}
+
+.orbs-off .wdsk-orb {
+  display: none !important;
+}
+
+.micro-anim-on button:not(:disabled) {
+  transition:
+    transform calc(140ms * var(--anim-speed)) cubic-bezier(0.22, 1, 0.36, 1),
+    background-color calc(180ms * var(--anim-speed)) ease,
+    border-color calc(180ms * var(--anim-speed)) ease,
+    color calc(180ms * var(--anim-speed)) ease,
+    box-shadow calc(220ms * var(--anim-speed)) ease,
+    opacity calc(180ms * var(--anim-speed)) ease;
+}
+.micro-anim-on button:not(:disabled):active {
+  transform: scale(0.97);
+}
+.micro-anim-on [data-no-press-scale="true"]:active {
+  transform: none;
+}
+
+.no-anim *,
+.no-anim .wdsk-orb,
+.no-anim .shape-pulse,
+.no-anim .wdsk-pulse-ripple,
+.no-anim .wdsk-pulse-breathe,
+.no-anim .wdsk-pulse-heartbeat,
+.no-anim .wdsk-pulse-double-wave {
+  animation: none !important;
+  transition: none !important;
+}
+
+.no-glow .wdsk-orb {
+  opacity: 0 !important;
+}
+.no-glow .accent-glow,
+.no-glow .power-svg-wrap {
+  box-shadow: none !important;
+  filter: none !important;
+}
+
+.wdsk-card {
+  background: rgba(12, 16, 28, var(--card-alpha));
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  transition: border-color 0.35s ease, box-shadow 0.35s ease, background 0.25s ease, backdrop-filter 0.25s ease;
+}
+
+.glass-blur-on .wdsk-card {
+  backdrop-filter: blur(22px) saturate(150%) brightness(1.06);
+  -webkit-backdrop-filter: blur(22px) saturate(150%) brightness(1.06);
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.015)),
+    rgba(12, 16, 28, var(--card-alpha));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.glass-blur-off .wdsk-card {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Unified frosted glass surface for Modals, InspectorPopover, EditorToolbar, Catalog */
+.wdsk-surface-overlay {
+  background:
+    linear-gradient(145deg, rgba(var(--acc-rgb), 0.14), rgba(8, 11, 22, 0.18)),
+    rgba(8, 11, 22, 0.90);
+  backdrop-filter: blur(28px) saturate(145%);
+  -webkit-backdrop-filter: blur(28px) saturate(145%);
+  border: 1px solid rgba(var(--acc-rgb), 0.42);
+  box-shadow: 0 22px 54px -12px rgba(0, 0, 0, 0.85), 0 0 28px -8px rgba(var(--acc-rgb), 0.28);
+}
+
+.glow-on .wdsk-card:hover {
+  border-color: rgba(var(--acc-rgb), 0.36);
+  box-shadow: 0 0 24px -6px rgba(var(--acc-rgb), calc(var(--glow-opacity) * 0.5));
+}
+
+/* Clean Mode ("Скрыть борды") — cards disappear, content floats over wallpaper */
+.clean-mode .wdsk-card {
+  background: transparent !important;
+  border-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+.clean-mode .wdsk-readable {
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+
+/* Per-widget Inspector overrides */
+.wdsk-styled-widget[data-custom-bg="true"] .wdsk-card,
+.wdsk-styled-widget[data-custom-bg="true"] .wdsk-radius-target {
+  background: var(--w-bg) !important;
+}
+.wdsk-styled-widget[data-custom-radius="true"] .wdsk-card,
+.wdsk-styled-widget[data-custom-radius="true"] .wdsk-radius-target {
+  border-radius: var(--w-radius) !important;
+}
+.wdsk-styled-widget[data-custom-text="true"],
+.wdsk-styled-widget[data-custom-text="true"] h1,
+.wdsk-styled-widget[data-custom-text="true"] h2,
+.wdsk-styled-widget[data-custom-text="true"] h3,
+.wdsk-styled-widget[data-custom-text="true"] p,
+.wdsk-styled-widget[data-custom-text="true"] .wdsk-custom-text {
+  color: var(--w-text) !important;
+}
+.wdsk-frameless .wdsk-card {
+  background: transparent !important;
+  border-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+.wdsk-frameless .wdsk-readable {
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+/* Empty space inside frameless widgets lets clicks pass through to overlapped buttons below */
+.wdsk-frameless-passthrough,
+.wdsk-frameless-passthrough .wdsk-styled-widget,
+.wdsk-frameless-passthrough .wdsk-card {
+  pointer-events: none;
+}
+.wdsk-frameless-passthrough button,
+.wdsk-frameless-passthrough input,
+.wdsk-frameless-passthrough select,
+.wdsk-frameless-passthrough textarea,
+.wdsk-frameless-passthrough a,
+.wdsk-frameless-passthrough label,
+.wdsk-frameless-passthrough canvas,
+.wdsk-frameless-passthrough [draggable="true"],
+.wdsk-frameless-passthrough .wdsk-readable {
+  pointer-events: auto;
+}
+
+.accent-text {
+  color: var(--acc);
+  transition: color 0.7s ease;
+}
+.accent-bg {
+  background: var(--acc);
+  transition: background 0.7s ease;
+}
+.accent-glow {
+  box-shadow: 0 0 26px -4px rgba(var(--acc-rgb), var(--glow-opacity));
+  transition: box-shadow 0.7s ease, background 0.7s ease;
+}
+
+.power-svg-wrap {
+  filter: drop-shadow(0 0 22px rgba(var(--acc-rgb), var(--glow-opacity)));
+  transition: filter 0.7s ease;
+}
+.power-disconnected .power-svg-wrap {
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.55));
+}
+
+input[type="range"] {
+  accent-color: var(--acc);
+}
+
+/* Main window default dark background; transparent when running as #tray popup */
+html:not(.tray-mode),
+html:not(.tray-mode) body {
+  background-color: #070a12;
+}
+
+html.tray-mode,
+html.tray-mode body,
+html.tray-mode #root {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+.wdsk-tray-shell {
+  background:
+    radial-gradient(120% 80% at 0% 0%, rgba(124, 92, 255, 0.16) 0%, transparent 55%),
+    radial-gradient(100% 75% at 100% 100%, rgba(56, 189, 248, 0.14) 0%, transparent 55%),
+    linear-gradient(160deg, rgba(13, 18, 36, 0.96) 0%, rgba(8, 11, 22, 0.98) 100%);
+  border: 1px solid rgba(124, 92, 255, 0.38);
+  box-shadow:
+    0 12px 28px -6px rgba(3, 5, 14, 0.88),
+    0 0 22px -8px rgba(124, 92, 255, 0.42),
+    inset 0 1px 0 rgba(167, 139, 250, 0.25);
+}
+
+.wdsk-tray-accent-bar {
+  background: linear-gradient(90deg, #7c5cff 0%, #5b7cfa 50%, #38bdf8 100%);
+}
+
+.wdsk-tray-primary-btn {
+  background: linear-gradient(135deg, #7c5cff 0%, #4f6ef7 54%, #38bdf8 100%);
+  box-shadow:
+    0 6px 18px -4px rgba(102, 108, 255, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.wdsk-tray-disconnect-btn {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.24) 0%, rgba(190, 24, 93, 0.2) 100%);
+  border: 1px solid rgba(251, 113, 133, 0.42);
+  box-shadow: 0 4px 14px -4px rgba(244, 63, 94, 0.32);
+}
+.wdsk-tray-disconnect-btn:hover {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.34) 0%, rgba(190, 24, 93, 0.28) 100%);
+  border-color: rgba(251, 113, 133, 0.65);
+}
+
+.wdsk-tray-row {
+  border: 1px solid transparent;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+.wdsk-tray-row:hover {
+  background: linear-gradient(90deg, rgba(124, 92, 255, 0.16), rgba(56, 189, 248, 0.09));
+  border-color: rgba(124, 92, 255, 0.32);
+}
+
+@keyframes wdskTraySlideRight {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes wdskTraySlideLeft {
+  from {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.wdsk-tray-slide-in-right {
+  animation: wdskTraySlideRight 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wdsk-tray-slide-in-left {
+  animation: wdskTraySlideLeft 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Flagship Spring Modals, Backdrop Fade, Scroll Mask & One-Shot Connect Burst */
+@keyframes wdskBackdropFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes wdskModalSpring {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.955);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes wdskConnectBurst {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.92;
+  }
+  65% {
+    transform: scale(1.42);
+    opacity: 0.38;
+  }
+  100% {
+    transform: scale(1.58);
+    opacity: 0;
+  }
+}
+
+.wdsk-backdrop-fade {
+  animation: wdskBackdropFade calc(180ms * var(--anim-speed)) ease-out;
+}
+
+.wdsk-modal-spring {
+  animation: wdskModalSpring calc(240ms * var(--anim-speed)) cubic-bezier(0.34, 1.38, 0.64, 1);
+}
+
+.wdsk-connect-burst {
+  animation: wdskConnectBurst calc(740ms * var(--anim-speed)) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.wdsk-scroll-mask {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 10px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 10px),
+    transparent 100%
+  );
+}
+
+.no-anim .wdsk-backdrop-fade,
+.no-anim .wdsk-modal-spring,
+.no-anim .wdsk-connect-burst {
+  animation: none !important;
+}
+
+/* First-Run Full-Window Onboarding Transitions & Brand Surfaces */
+@keyframes wdskObEnterForward {
+  from {
+    opacity: 0;
+    transform: translate3d(26px, 0, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes wdskObEnterBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-26px, 0, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes wdskObHeroFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+@keyframes wdskObProgressFill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.wdsk-ob-enter-forward {
+  animation: wdskObEnterForward 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wdsk-ob-enter-back {
+  animation: wdskObEnterBack 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wdsk-ob-hero-float {
+  animation: wdskObHeroFloat 4.2s ease-in-out infinite;
+}
+
+.wdsk-ob-progress-bar {
+  transform-origin: left center;
+  animation: wdskObProgressFill 2150ms linear forwards;
+}
+
+.wdsk-ob-shell {
+  background:
+    radial-gradient(62% 58% at 14% 10%, rgba(124, 92, 255, 0.26) 0%, transparent 62%),
+    radial-gradient(56% 52% at 88% 92%, rgba(56, 189, 248, 0.22) 0%, transparent 60%),
+    radial-gradient(45% 40% at 50% 48%, rgba(91, 124, 250, 0.1) 0%, transparent 72%),
+    #070914;
+}
+
+.wdsk-ob-card {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.055), rgba(13, 18, 36, 0.72));
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow:
+    0 24px 60px -18px rgba(0, 0, 0, 0.8),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+.wdsk-ob-primary-btn {
+  background: linear-gradient(135deg, #7c5cff 0%, #5b7cfa 52%, #38bdf8 100%);
+  box-shadow:
+    0 10px 28px -6px rgba(102, 108, 255, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease, box-shadow 180ms ease;
+}
+
+.wdsk-ob-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow:
+    0 14px 34px -6px rgba(102, 108, 255, 0.82),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.wdsk-ob-primary-btn:active:not(:disabled) {
+  transform: scale(0.975);
+}

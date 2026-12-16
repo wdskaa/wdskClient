@@ -1,0 +1,768 @@
+import fs from 'fs'
+import path from 'path'
+import crypto from 'crypto'
+import { app, clipboard, dialog, ipcMain, shell, type BrowserWindow } from 'electron'
+import type { AppConfig, CoreMode, RoutingMode } from '../../shared/types/config'
+import type { DeepPartial, NavTabId, PushEventMap } from '../../shared/types/ipc'
+import type { ServerNode } from '../../shared/types/server'
+import { DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
+import {
+  aiProfileSchema,
+  appTunRuleSchema,
+  coreModeSchema,
+  domainRuleSchema,
+  selectServerSchema,
+  subscriptionUrlSchema
+} from '../../shared/schemas/configSchema'
+import { ConfigStore } from '../storage/ConfigStore'
+import { sanitizeThemeForExport, validateAndMergeThemePreset } from '../storage/ThemePresetIO'
+import { fetchSubscription, parseSubscriptionBody } from '../core/SubscriptionParser'
+import { SingBoxManager } from '../core/SingBoxManager'
+import { getBundledAssetDir } from '../core/CoreBinaryResolver'
+import { HappBridgeManager } from '../core/HappBridgeManager'
+import { TelemetryService } from '../network/TelemetryService'
+import { ServerLatencyTester } from '../network/ServerLatencyTester'
+import { RoutingSyncService } from '../network/RoutingSyncService'
+import { NetworkGuardService } from '../network/NetworkGuardService'
+import { SpeedtestService } from '../network/SpeedtestService'
+import { TunnelWatchdogService } from '../network/TunnelWatchdogService'
+import { PanicResetService } from '../network/PanicResetService'
+import { fetchLiveConnections } from '../network/LiveConnectionsClient'
+import { WinHelperBridge } from '../system/WinHelperBridge'
+import { AiLauncherService } from '../system/AiLauncherService'
+import { ZapretDoctorService } from '../system/ZapretDoctorService'
+import { HotkeyManager } from '../system/HotkeyManager'
+import { StartupDiagnosticsService } from '../system/StartupDiagnosticsService'
+import { TrayWindowManager } from '../tray/TrayWindowManager'
+import { importFromClipboard } from '../tray/ClipboardImporter'
+
+export interface AppServices {
+  store: ConfigStore
+  singBox: SingBoxManager
+  happBridge: HappBridgeManager
+  telemetry: TelemetryService
+  latencyTester: ServerLatencyTester
+  routingSync: RoutingSyncService
+  networkGuard: NetworkGuardService
+  speedtest: SpeedtestService
+  watchdog: TunnelWatchdogService
+  panicReset: PanicResetService
+  winHelper: WinHelperBridge
+  aiLauncher: AiLauncherService
+  zapretDoctor: ZapretDoctorService
+  hotkeyManager: HotkeyManager
+  diagnostics: StartupDiagnosticsService
+  trayWindowManager: TrayWindowManager
+  getWindow: () => BrowserWindow | null
+  emit: <K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]) => void
+  connectOrReload: (forceTun?: boolean) => Promise<ReturnType<SingBoxManager['getStatus']>>
+}
+
+export function registerIpcHandlers(svc: AppServices): void {
+  const {
+    store,
+    singBox,
+    happBridge,
+    telemetry,
+    latencyTester,
+    routingSync,
+    networkGuard,
+    speedtest,
+    watchdog,
+    panicReset,
+    winHelper,
+    aiLauncher,
+    zapretDoctor,
+    hotkeyManager,
+    diagnostics,
+    trayWindowManager,
+    emit,
+    connectOrReload
+  } = svc
+
+  // --- Config ---
+  ipcMain.handle('config:get', () => store.getConfig())
+
+  ipcMain.handle('config:patch', async (ev, partial: DeepPartial<AppConfig>) => {
+    const next = store.patchConfig(partial)
+    if (partial.network?.guardMode === 'takeover') {
+      await networkGuard.enforceOnce()
+    }
+    if (partial.hotkeys !== undefined) {
+      hotkeyManager.sync(next.hotkeys)
+    }
+    const mainWin = svc.getWindow()
+    if (!mainWin || ev.sender !== mainWin.webContents) {
+      emit('config:updated', next)
+    } else {
+      const trayWin = trayWindowManager.getWindow()
+      if (trayWin && !trayWin.isDestroyed()) {
+        trayWin.webContents.send('config:updated', next)
+      }
+    }
+    return next
+  })
+
+  ipcMain.handle('config:export', async () => {
+    const win = svc.getWindow()
+    const opts = {
+      title: 'Экспорт настроек wdskClient',
+      defaultPath: 'wdskClient-config.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }]
+    }
+    const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (res.canceled || !res.filePath) return null
+    fs.writeFileSync(res.filePath, JSON.stringify(store.getConfig(), null, 2), 'utf8')
+    return res.filePath
+  })
+
+  ipcMain.handle('config:import', async () => {
+    const win = svc.getWindow()
+    const opts = {
+      title: 'Импорт настроек wdskClient',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+      properties: ['openFile' as const]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths[0]) return null
+    const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as AppConfig
+    const replaced = store.replaceConfig(raw)
+    hotkeyManager.sync(replaced.hotkeys)
+    emit('config:updated', replaced)
+    return replaced
+  })
+
+  ipcMain.handle('config:exportTheme', async () => {
+    const win = svc.getWindow()
+    const opts = {
+      title: 'Экспорт темы и раскладки wdskClient (без ключей)',
+      defaultPath: 'wdskClient-theme.json',
+      filters: [{ name: 'wdskClient Theme Preset', extensions: ['json'] }]
+    }
+    const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (res.canceled || !res.filePath) return null
+    const preset = sanitizeThemeForExport(store.getConfig())
+    fs.writeFileSync(res.filePath, JSON.stringify(preset, null, 2), 'utf8')
+    return res.filePath
+  })
+
+  ipcMain.handle('config:importTheme', async () => {
+    const win = svc.getWindow()
+    const opts = {
+      title: 'Импорт темы и раскладки wdskClient',
+      filters: [{ name: 'wdskClient Theme Preset', extensions: ['json'] }],
+      properties: ['openFile' as const]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths[0]) return null
+    const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as unknown
+    const merged = validateAndMergeThemePreset(raw, store.getConfig())
+    const saved = store.replaceConfig(merged)
+    emit('config:updated', saved)
+    return saved
+  })
+
+  ipcMain.handle('config:pickMedia', async (_ev, kind: 'wallpaper' | 'svg' | 'exe') => {
+    const win = svc.getWindow()
+    const filters =
+      kind === 'wallpaper'
+        ? [
+            {
+              name: 'Обои (Фото / GIF / Видео)',
+              extensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'jfif', 'gif', 'mp4', 'webm', 'mov', 'm4v', 'ogv', 'ogg']
+            }
+          ]
+        : kind === 'svg'
+          ? [{ name: 'SVG / Иконка', extensions: ['svg', 'png'] }]
+          : [{ name: 'Приложение (.exe)', extensions: ['exe'] }]
+
+    const opts = {
+      title: kind === 'wallpaper' ? 'Выберите обои' : kind === 'svg' ? 'Выберите SVG-иконку' : 'Выберите .exe',
+      filters,
+      properties: ['openFile' as const]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths[0]) return null
+    return res.filePaths[0]
+  })
+
+  ipcMain.handle('config:setAutoStart', async (_ev, enabled: boolean) => {
+    const ok = await winHelper.setTaskSchedulerAutoStart(app.getPath('exe'), Boolean(enabled))
+    const next = store.patchConfig({ autoStartMinimized: Boolean(enabled) })
+    emit('config:updated', next)
+    return ok
+  })
+
+  // --- Core ---
+  ipcMain.handle('core:getStatus', async () => {
+    const cfg = store.getConfig()
+    const happAlive = await happBridge.isPortAlive(cfg.network.happSocksPort, 300)
+    return { ...singBox.getStatus(), happAlive }
+  })
+
+  ipcMain.handle('core:connect', async () => {
+    return connectOrReload()
+  })
+
+  ipcMain.handle('core:disconnect', async () => {
+    watchdog.bumpEpoch()
+    telemetry.stop()
+    const st = await singBox.stop()
+    await networkGuard.enforceOnce()
+    return st
+  })
+
+  ipcMain.handle('core:setMode', async (_ev, rawMode: unknown) => {
+    const mode: CoreMode = coreModeSchema.parse(rawMode)
+    const nextCfg = store.patchConfig({ mode })
+    emit('config:updated', nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      return connectOrReload()
+    }
+    const happAlive = await happBridge.isPortAlive(store.getConfig().network.happSocksPort, 300)
+    return { ...singBox.getStatus(), mode, happAlive }
+  })
+
+  ipcMain.handle('core:setRoutingMode', async (_ev, rawMode: unknown) => {
+    const allowed: RoutingMode[] = ['hybrid', 'system-proxy', 'tun']
+    const routingMode: RoutingMode = allowed.includes(rawMode as RoutingMode)
+      ? (rawMode as RoutingMode)
+      : 'hybrid'
+    const nextCfg = store.patchConfig({
+      network: {
+        routingMode,
+        tunEnabled: routingMode === 'tun'
+      }
+    })
+    emit('config:updated', nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      return connectOrReload(routingMode === 'tun')
+    }
+    await networkGuard.enforceOnce()
+    return singBox.getStatus()
+  })
+
+  ipcMain.handle('core:selectServer', async (_ev, payload: unknown) => {
+    const { serverId, role } = selectServerSchema.parse(payload)
+    const nextCfg =
+      role === 'main'
+        ? store.patchConfig({ activeMainServerId: serverId, mode: 'core' })
+        : store.patchConfig({ defaultGameServerId: serverId })
+    emit('config:updated', nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      return connectOrReload()
+    }
+    return singBox.getStatus()
+  })
+
+  ipcMain.handle('core:launchHapp', async () => {
+    const cfg = store.getConfig()
+    return happBridge.launchHappMinimized(cfg.network.happExePath, cfg.network.happSocksPort)
+  })
+
+  // --- Servers & Subscriptions ---
+  ipcMain.handle('servers:list', () => store.getServers())
+
+  ipcMain.handle('servers:addSub', async (_ev, payload: unknown) => {
+    const { url, customName } = subscriptionUrlSchema.parse(payload)
+    const normUrl = (u: string): string =>
+      u.trim().replace(/^happ:\/\/add\//i, '').replace(/\/+$/, '').toLowerCase()
+
+    const cfg = store.getConfig()
+    if (cfg.subscriptions.some((s) => normUrl(s.url) === normUrl(url))) {
+      throw new Error('Подписка с этой ссылкой уже добавлена')
+    }
+
+    const id = `sub-${crypto.randomBytes(4).toString('hex')}`
+    const fetched = await fetchSubscription(url, id, customName || 'Новая подписка')
+    if (customName) fetched.meta.name = customName
+
+    const nextSubs = [...cfg.subscriptions, fetched.meta]
+    const existingServers = store.getServers()
+    const existingIds = new Set(existingServers.map((s) => s.id))
+    const uniqueNewServers = fetched.servers.filter((s) => !existingIds.has(s.id))
+    const nextServers = [...existingServers, ...uniqueNewServers]
+    store.setServers(nextServers)
+
+    const patch: DeepPartial<AppConfig> = { subscriptions: nextSubs }
+    if (!cfg.activeMainServerId && fetched.servers[0]) {
+      patch.activeMainServerId = fetched.servers[0].id
+    }
+    if (!cfg.defaultGameServerId) {
+      const gameSafe = fetched.servers.find((s) => s.udpGameSafe)
+      if (gameSafe) patch.defaultGameServerId = gameSafe.id
+    }
+    const nextCfg = store.patchConfig(patch)
+    emit('servers:updated', nextServers)
+    emit('config:updated', nextCfg)
+    return fetched
+  })
+
+  ipcMain.handle(
+    'servers:upsertJson',
+    async (_ev, payload: { id?: string; name?: string; rawJson: string }) => {
+      const rawJson = String(payload?.rawJson ?? '').trim()
+      if (!rawJson) throw new Error('JSON пустой')
+
+      const parsedNodes = parseSubscriptionBody(rawJson, 'manual-json')
+      if (parsedNodes.length === 0) {
+        throw new Error('Не удалось распознать сервер (ожидается Xray JSON или sing-box JSON)')
+      }
+
+      const canonicalizeJson = (str: string | undefined): string => {
+        if (!str) return ''
+        try {
+          return JSON.stringify(JSON.parse(str))
+        } catch {
+          return str.trim()
+        }
+      }
+
+      const customName = payload?.name?.trim()
+      const existing = store.getServers()
+      let nextServers = [...existing]
+
+      if (payload.id) {
+        const node = {
+          ...parsedNodes[0],
+          id: payload.id,
+          name: customName || parsedNodes[0].name,
+          rawJson
+        }
+        const idx = nextServers.findIndex((s) => s.id === payload.id)
+        if (idx >= 0) nextServers[idx] = node
+        else nextServers.push(node)
+      } else {
+        const targetCanon = canonicalizeJson(rawJson)
+        let addedAny = false
+        for (const n of parsedNodes) {
+          const isDup = nextServers.some(
+            (s) =>
+              s.id === n.id ||
+              (s.rawJson && canonicalizeJson(s.rawJson) === targetCanon)
+          )
+          if (isDup) continue
+          const node = {
+            ...n,
+            name: customName && parsedNodes.length === 1 ? customName : n.name,
+            rawJson
+          }
+          nextServers.push(node)
+          addedAny = true
+        }
+        if (!addedAny) {
+          throw new Error('Такой JSON-сервер уже добавлен')
+        }
+      }
+
+      store.setServers(nextServers)
+      const cfg = store.getConfig()
+      if (!cfg.activeMainServerId && nextServers[0]) {
+        const nextCfg = store.patchConfig({ activeMainServerId: nextServers[0].id })
+        emit('config:updated', nextCfg)
+      }
+      emit('servers:updated', nextServers)
+      return nextServers
+    }
+  )
+
+  ipcMain.handle('servers:deleteServer', async (_ev, id: string) => {
+    const nextServers = store.getServers().filter((s) => s.id !== id)
+    store.setServers(nextServers)
+    const cfg = store.getConfig()
+    const nextGroups = (cfg.serverGroups ?? []).map((g) => ({
+      ...g,
+      serverIds: g.serverIds.filter((sid) => sid !== id)
+    }))
+    const nextCfg = store.patchConfig({
+      serverGroups: nextGroups,
+      activeMainServerId:
+        cfg.activeMainServerId === id ? nextServers[0]?.id ?? null : cfg.activeMainServerId,
+      defaultGameServerId:
+        cfg.defaultGameServerId === id
+          ? nextServers.find((s) => s.udpGameSafe)?.id ?? null
+          : cfg.defaultGameServerId
+    })
+    emit('servers:updated', nextServers)
+    emit('config:updated', nextCfg)
+    return nextServers
+  })
+
+  ipcMain.handle('servers:removeSub', async (_ev, id: string) => {
+    const cfg = store.getConfig()
+    const nextSubs = cfg.subscriptions.filter((s) => s.id !== id)
+    const nextServers = store.getServers().filter((s) => s.subscriptionId !== id)
+    store.setServers(nextServers)
+    const validIds = new Set(nextServers.map((s) => s.id))
+    const nextCfg = store.patchConfig({
+      subscriptions: nextSubs,
+      activeMainServerId:
+        cfg.activeMainServerId && validIds.has(cfg.activeMainServerId)
+          ? cfg.activeMainServerId
+          : nextServers[0]?.id ?? null,
+      defaultGameServerId:
+        cfg.defaultGameServerId && validIds.has(cfg.defaultGameServerId)
+          ? cfg.defaultGameServerId
+          : nextServers.find((s) => s.udpGameSafe)?.id ?? null
+    })
+    emit('servers:updated', nextServers)
+    emit('config:updated', nextCfg)
+  })
+
+  ipcMain.handle('servers:refreshSubs', async (_ev, targetId?: string) => {
+    const cfg = store.getConfig()
+    const subs = targetId ? cfg.subscriptions.filter((s) => s.id === targetId) : cfg.subscriptions
+    const updatedSubs = [...cfg.subscriptions]
+    let servers = store.getServers()
+
+    for (const sub of subs) {
+      if (sub.url.startsWith('manual://')) continue
+      try {
+        const fetched = await fetchSubscription(sub.url, sub.id, sub.name)
+        const idx = updatedSubs.findIndex((s) => s.id === sub.id)
+        if (idx >= 0) updatedSubs[idx] = fetched.meta
+        servers = [...servers.filter((n) => n.subscriptionId !== sub.id), ...fetched.servers]
+      } catch {
+        // Keep previously cached servers for failing subscription
+      }
+    }
+
+    store.setServers(servers)
+    const patch: DeepPartial<AppConfig> = { subscriptions: updatedSubs }
+    if (!cfg.activeMainServerId && servers[0]) {
+      patch.activeMainServerId = servers[0].id
+    }
+    if (!cfg.defaultGameServerId) {
+      const gameSafe = servers.find((s) => s.udpGameSafe)
+      if (gameSafe) patch.defaultGameServerId = gameSafe.id
+    }
+    const nextCfg = store.patchConfig(patch)
+    emit('servers:updated', servers)
+    emit('config:updated', nextCfg)
+    return servers
+  })
+
+  ipcMain.handle('servers:autoTestAll', async () => {
+    watchdog.setSuppressed('autoTest', true)
+    try {
+      const list = store.getServers()
+      const updated = await latencyTester.testAll(list, (progress) => {
+        emit('server:testProgress', progress)
+      })
+      updated.sort((a, b) => (a.lastLatencyMs ?? 99999) - (b.lastLatencyMs ?? 99999))
+      const saved = store.setServers(updated)
+      emit('servers:updated', saved)
+      return saved
+    } finally {
+      watchdog.setSuppressed('autoTest', false)
+    }
+  })
+
+  ipcMain.handle('servers:cancelAutoTest', () => {
+    latencyTester.cancel()
+  })
+
+  // --- Routing ---
+  ipcMain.handle('routing:upsertDomain', async (_ev, raw: unknown) => {
+    const parsed = domainRuleSchema.parse(raw)
+    const cfg = store.getConfig()
+    const rules = [...cfg.domainRules]
+    const id = parsed.id ?? `r-${crypto.randomBytes(4).toString('hex')}`
+    const idx = rules.findIndex((r) => r.id === id)
+    const nextRule = { ...parsed, id }
+    if (idx >= 0) rules[idx] = nextRule
+    else rules.unshift(nextRule)
+
+    const nextCfg = store.patchConfig({ domainRules: rules })
+    emit('config:updated', nextCfg)
+    routingSync.syncZenPac(nextCfg, singBox.getStatus().mixedPort)
+    routingSync.syncZapretUserList(nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      await connectOrReload()
+    }
+    return nextCfg.domainRules
+  })
+
+  ipcMain.handle('routing:deleteDomain', async (_ev, id: string) => {
+    const cfg = store.getConfig()
+    const rules = cfg.domainRules.filter((r) => r.id !== id)
+    const nextCfg = store.patchConfig({ domainRules: rules })
+    emit('config:updated', nextCfg)
+    routingSync.syncZenPac(nextCfg, singBox.getStatus().mixedPort)
+    routingSync.syncZapretUserList(nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      await connectOrReload()
+    }
+    return nextCfg.domainRules
+  })
+
+  ipcMain.handle('routing:upsertApp', async (_ev, raw: unknown) => {
+    const parsed = appTunRuleSchema.parse(raw)
+    const cfg = store.getConfig()
+    const rules = [...cfg.appTunRules]
+    const id = parsed.id ?? `app-${crypto.randomBytes(4).toString('hex')}`
+    const idx = rules.findIndex((r) => r.id === id)
+    const nextRule = { ...parsed, id }
+    if (idx >= 0) rules[idx] = nextRule
+    else rules.unshift(nextRule)
+
+    const nextCfg = store.patchConfig({ appTunRules: rules })
+    emit('config:updated', nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      await connectOrReload()
+    }
+    return nextCfg.appTunRules
+  })
+
+  ipcMain.handle('routing:deleteApp', async (_ev, id: string) => {
+    const cfg = store.getConfig()
+    const rules = cfg.appTunRules.filter((r) => r.id !== id)
+    const nextCfg = store.patchConfig({ appTunRules: rules })
+    emit('config:updated', nextCfg)
+    if (singBox.getStatus().state === 'connected') {
+      await connectOrReload()
+    }
+    return nextCfg.appTunRules
+  })
+
+  ipcMain.handle('routing:forceSync', async () => {
+    const cfg = store.getConfig()
+    const st = singBox.getStatus()
+    const pac = routingSync.syncZenPac(cfg, st.mixedPort)
+    const zapretList = routingSync.syncZapretUserList(cfg)
+    const guard = await networkGuard.enforceOnce()
+    let singBoxSynced = false
+    if (st.state === 'connected') {
+      const next = await connectOrReload()
+      singBoxSynced = next.state === 'connected'
+    }
+    return {
+      pac,
+      singBox: singBoxSynced,
+      zapretList,
+      chromePolicy: guard.winInetClean
+    }
+  })
+
+  ipcMain.handle('routing:getLiveConnections', async () => {
+    const st = singBox.getStatus()
+    if (st.state !== 'connected') return []
+    return fetchLiveConnections(st.clashApiPort, singBox.getClashSecret())
+  })
+
+  // --- Speedtest ---
+  ipcMain.handle('speedtest:run', async (_ev, opts: { includeUdp: boolean }) => {
+    watchdog.setSuppressed('speedtest', true)
+    try {
+      const cfg = store.getConfig()
+      const st = singBox.getStatus()
+      const proxyPort =
+        st.state === 'connected' ? st.mixedPort : cfg.network.happSocksPort
+      const servers = store.getServers()
+      const activeSrv: ServerNode | undefined = servers.find((s) => s.id === cfg.activeMainServerId)
+      const serverName =
+        cfg.mode === 'happ-bridge'
+          ? 'Happ Bridge (ZiP)'
+          : activeSrv?.name ?? 'Активный сервер'
+
+      const res = await speedtest.runFull({
+        proxyPort,
+        mode: cfg.mode,
+        serverName,
+        includeUdp: Boolean(opts?.includeUdp),
+        onProgress: (p) => emit('speedtest:progress', p)
+      })
+      store.appendSpeedResult(res)
+      return res
+    } finally {
+      watchdog.setSuppressed('speedtest', false)
+    }
+  })
+
+  ipcMain.handle('speedtest:cancel', () => {
+    speedtest.cancel()
+  })
+
+  ipcMain.handle('speedtest:history', () => store.getSpeedHistory())
+  ipcMain.handle('speedtest:clearHistory', () => store.clearSpeedHistory())
+
+  // --- Extras (Zapret Doctor, Guard, AI Launchers) ---
+  ipcMain.handle('extras:zapretHealth', () => {
+    return zapretDoctor.checkCurrentHealth(store.getConfig().zapret)
+  })
+
+  ipcMain.handle('extras:zapretServiceStatus', async () => {
+    const cfg = store.getConfig()
+    const st = await zapretDoctor.getServiceStatus(cfg.zapret.serviceName)
+    if (st.detectedRootDir && !fs.existsSync(cfg.zapret.rootDir)) {
+      const userListPath = path.join(st.detectedRootDir, 'lists', 'list-general-user.txt')
+      const nextCfg = store.patchConfig({ zapret: { rootDir: st.detectedRootDir, userListPath } })
+      emit('config:updated', nextCfg)
+    }
+    return st
+  })
+
+  ipcMain.handle('extras:zapretToggleService', async () => {
+    const cfg = store.getConfig()
+    return zapretDoctor.toggleService(cfg.zapret.serviceName)
+  })
+
+  ipcMain.handle('extras:zapretDir', async (_ev, mode: 'auto' | 'pick') => {
+    const cfg = store.getConfig()
+    let foundDir: string | null = null
+    if (mode === 'auto') {
+      foundDir = await zapretDoctor.autoDetectZapretDir(cfg.zapret.serviceName)
+    } else {
+      const win = svc.getWindow()
+      const opts: Electron.OpenDialogOptions = {
+        title: 'Выберите корневую папку Zapret (где лежат general*.bat и папка bin)',
+        properties: ['openDirectory']
+      }
+      const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+      if (!res.canceled && res.filePaths[0]) {
+        foundDir = res.filePaths[0]
+      }
+    }
+    if (!foundDir) {
+      return { rootDir: null, userListPath: null }
+    }
+    const userListPath = path.join(foundDir, 'lists', 'list-general-user.txt')
+    const nextCfg = store.patchConfig({ zapret: { rootDir: foundDir, userListPath } })
+    emit('config:updated', nextCfg)
+    return { rootDir: foundDir, userListPath }
+  })
+
+  ipcMain.handle('extras:zapretDoctor', async (_ev, applyBest: boolean) => {
+    watchdog.setSuppressed('zapretDoctor', true)
+    try {
+      const cfg = store.getConfig()
+      const result = await zapretDoctor.runDoctor(cfg.zapret, Boolean(applyBest), (log) => {
+        emit('zapret:doctorLog', log)
+      })
+      if (result.appliedStrategy) {
+        const nextCfg = store.patchConfig({ zapret: { activeStrategyFile: result.appliedStrategy } })
+        emit('config:updated', nextCfg)
+      }
+      return result
+    } finally {
+      watchdog.setSuppressed('zapretDoctor', false)
+    }
+  })
+
+  ipcMain.handle('extras:zapretCancel', () => {
+    zapretDoctor.cancel()
+  })
+
+  ipcMain.handle('extras:zapretRollback', () => {
+    return zapretDoctor.rollbackLatest(store.getConfig().zapret)
+  })
+
+  ipcMain.handle('extras:guardNow', () => {
+    return networkGuard.enforceOnce()
+  })
+
+  ipcMain.handle('extras:panicResetNetwork', async () => {
+    watchdog.bumpEpoch()
+    return panicReset.runPanicReset()
+  })
+
+  // --- Hotkeys ---
+  ipcMain.handle('hotkeys:getStatus', () => hotkeyManager.getStatus())
+
+  ipcMain.handle('hotkeys:setRecordingPaused', (_ev, paused: unknown) => {
+    hotkeyManager.setRecordingPaused(Boolean(paused))
+  })
+
+  ipcMain.handle('hotkeys:resetDefaults', () => {
+    const nextCfg = store.patchConfig({
+      hotkeys: structuredClone(DEFAULT_HOTKEYS_CONFIG)
+    })
+    const status = hotkeyManager.sync(nextCfg.hotkeys)
+    emit('config:updated', nextCfg)
+    return { config: nextCfg, status }
+  })
+
+  // --- Startup Diagnostics ---
+  ipcMain.handle('diagnostics:getReport', async () => {
+    return diagnostics.getLastReport() ?? diagnostics.run(store.getConfig())
+  })
+
+  ipcMain.handle('diagnostics:runCheck', async () => {
+    const report = await diagnostics.run(store.getConfig())
+    emit('diagnostics:updated', report)
+    return report
+  })
+
+  ipcMain.handle('diagnostics:openBinDir', async () => {
+    await shell.openPath(getBundledAssetDir())
+  })
+
+  ipcMain.handle('extras:launchAi', async (_ev, rawProfile: unknown) => {
+    const profile = aiProfileSchema.parse(rawProfile)
+    const st = singBox.getStatus()
+    const port = st.state === 'connected' ? st.mixedPort : store.getConfig().network.happSocksPort
+    return aiLauncher.launch(profile, port)
+  })
+
+  ipcMain.handle('config:openDataDir', async () => {
+    await shell.openPath(store.getDataDir())
+  })
+
+  // --- Window controls ---
+  ipcMain.on('window:minimize', () => svc.getWindow()?.minimize())
+  ipcMain.on('window:toggleMaximize', () => {
+    const w = svc.getWindow()
+    if (!w) return
+    if (w.isMaximized()) w.unmaximize()
+    else w.maximize()
+  })
+  ipcMain.on('window:closeToTray', () => {
+    if (store.getConfig().minimizeToTrayOnClose === false) {
+      app.quit()
+    } else {
+      svc.getWindow()?.hide()
+    }
+  })
+  ipcMain.on('window:quit', () => {
+    app.quit()
+  })
+
+  // --- Custom Tray Popup ---
+  ipcMain.on('tray:hide', () => trayWindowManager.hide())
+
+  ipcMain.on('tray:resize', (_ev, height: unknown) => {
+    if (typeof height === 'number' && Number.isFinite(height)) {
+      trayWindowManager.resize(height)
+    }
+  })
+
+  ipcMain.on('tray:copyText', (_ev, text: unknown) => {
+    if (typeof text === 'string' && text.length > 0) {
+      clipboard.writeText(text)
+    }
+  })
+
+  ipcMain.handle('tray:getLastTelemetry', () => telemetry.getLastSnapshot())
+
+  ipcMain.handle('tray:openTab', async (_ev, rawTab: unknown) => {
+    const allowed: NavTabId[] = ['dashboard', 'servers', 'rules', 'speed', 'extras', 'settings']
+    const tab: NavTabId = allowed.includes(rawTab as NavTabId) ? (rawTab as NavTabId) : 'dashboard'
+    trayWindowManager.hide()
+    const win = svc.getWindow()
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+      win.webContents.send('ui:navigate', tab)
+    }
+  })
+
+  ipcMain.handle('tray:importClipboard', async () => {
+    const res = await importFromClipboard(store)
+    if (res.ok) {
+      emit('servers:updated', store.getServers())
+      emit('config:updated', store.getConfig())
+    }
+    return res
+  })
+}

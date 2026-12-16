@@ -1,0 +1,200 @@
+import type { AppConfig, CoreMode, HotkeyAction, RoutingMode, ThemeConfig } from './config'
+import type { LayoutStateConfig } from './layout'
+import type { ServerNode, SubscriptionMeta } from './server'
+import type { DomainRule, AppTunRule } from './routing'
+import type {
+  CoreStatus,
+  TrafficTick,
+  IpGeoInfo,
+  SpeedtestResult,
+  ZapretProbeStatus
+} from './telemetry'
+
+export type NavTabId = 'dashboard' | 'servers' | 'rules' | 'speed' | 'extras' | 'settings'
+
+export interface ClipboardImportResult {
+  ok: boolean
+  message: string
+  addedCount: number
+  skippedDuplicates?: number
+}
+
+export interface AppNoticePayload {
+  level: 'info' | 'warn' | 'error' | 'success'
+  title: string
+  message: string
+}
+
+export interface LiveConnectionItem {
+  id: string
+  host: string
+  destinationIP: string
+  destinationPort: string
+  processName: string
+  rule: string
+  chains: string[]
+  upload: number
+  download: number
+  start: string
+}
+
+export interface HotkeySyncResult {
+  registered: Partial<Record<HotkeyAction, boolean>>
+  conflicts: Partial<Record<HotkeyAction, string>>
+}
+
+export interface PanicResetReport {
+  killedProcesses: number
+  winInetClean: boolean
+  envClean: boolean
+  dnsFlushed: boolean
+  zapretRestarted: boolean | null
+  errors: string[]
+}
+
+export interface StartupDiagnosticsReport {
+  checkedAt: number
+  isAdmin: boolean
+  binDir: string
+  missingBinaries: string[]
+  conflictingDpiProcesses: Array<{ pid: number; name: string; path: string }>
+  sanitizedMediaCount: number
+}
+
+export interface WdskThemePreset {
+  kind: 'wdsk-theme-preset'
+  version: 1
+  exportedAt: number
+  uiScale: number
+  theme: ThemeConfig
+  layout: LayoutStateConfig
+}
+
+export interface PushEventMap {
+  'core:state': CoreStatus
+  'telemetry:tick': TrafficTick
+  'telemetry:ip': IpGeoInfo
+  'config:updated': AppConfig
+  'servers:updated': ServerNode[]
+  'ui:navigate': NavTabId
+  'tray:opened': { resetToMain: boolean; skipSync?: boolean }
+  'window:visibility': { hidden: boolean }
+  'app:notice': AppNoticePayload
+  'diagnostics:updated': StartupDiagnosticsReport
+  'server:testProgress': {
+    serverId: string
+    latencyMs: number | null
+    done: number
+    total: number
+  }
+  'speedtest:progress': {
+    phase: 'ping' | 'dl' | 'ul' | 'udp'
+    currentMbps?: number
+    progressPct: number
+  }
+  'zapret:doctorLog': {
+    line: string
+    progressPct: number
+    currentStrategy?: string
+  }
+  'process:gameDetected': {
+    processName: string
+    active: boolean
+    tunSwitched: boolean
+  }
+}
+
+export interface WdskApi {
+  config: {
+    get(): Promise<AppConfig>
+    patch(partial: DeepPartial<AppConfig>): Promise<AppConfig>
+    exportToFile(): Promise<string | null>
+    importFromFile(): Promise<AppConfig | null>
+    exportTheme(): Promise<string | null>
+    importTheme(): Promise<AppConfig | null>
+    pickMediaFile(kind: 'wallpaper' | 'svg' | 'exe'): Promise<string | null>
+    setAutoStart(enabled: boolean): Promise<boolean>
+    openDataDir(): Promise<void>
+  }
+  core: {
+    connect(): Promise<CoreStatus>
+    disconnect(): Promise<CoreStatus>
+    setMode(mode: CoreMode): Promise<CoreStatus>
+    setRoutingMode(mode: RoutingMode): Promise<CoreStatus>
+    selectServer(serverId: string, role: 'main' | 'game'): Promise<CoreStatus>
+    getStatus(): Promise<CoreStatus>
+    launchHappMinimized(): Promise<boolean>
+  }
+  servers: {
+    list(): Promise<ServerNode[]>
+    addSubscription(url: string, customName?: string): Promise<{ meta: SubscriptionMeta; servers: ServerNode[] }>
+    upsertJsonServer(payload: { id?: string; name?: string; rawJson: string }): Promise<ServerNode[]>
+    deleteServer(id: string): Promise<ServerNode[]>
+    removeSubscription(id: string): Promise<void>
+    refreshSubscriptions(id?: string): Promise<ServerNode[]>
+    autoTestAll(): Promise<ServerNode[]>
+    cancelAutoTest(): Promise<void>
+  }
+  routing: {
+    upsertDomainRule(rule: Omit<DomainRule, 'id'> & { id?: string }): Promise<DomainRule[]>
+    deleteDomainRule(id: string): Promise<DomainRule[]>
+    upsertAppRule(rule: Omit<AppTunRule, 'id'> & { id?: string }): Promise<AppTunRule[]>
+    deleteAppRule(id: string): Promise<AppTunRule[]>
+    forceSyncAll(): Promise<{ pac: boolean; singBox: boolean; zapretList: boolean; chromePolicy: boolean }>
+    getLiveConnections(): Promise<LiveConnectionItem[]>
+  }
+  speedtest: {
+    runFull(options: { includeUdp: boolean }): Promise<SpeedtestResult>
+    cancel(): Promise<void>
+    getHistory(): Promise<SpeedtestResult[]>
+    clearHistory(): Promise<void>
+  }
+  extras: {
+    checkZapretHealth(): Promise<ZapretProbeStatus>
+    getZapretServiceStatus(): Promise<{ installed: boolean; running: boolean; detectedRootDir: string | null }>
+    toggleZapretService(): Promise<{ installed: boolean; running: boolean; detectedRootDir: string | null; error?: string }>
+    detectOrPickZapretDir(mode: 'auto' | 'pick'): Promise<{ rootDir: string | null; userListPath: string | null }>
+    runZapretDoctor(applyBest: boolean): Promise<{ appliedStrategy: string | null; results: ZapretProbeStatus[] }>
+    cancelZapretDoctor(): Promise<void>
+    rollbackZapret(): Promise<boolean>
+    enforceWinGuardNow(): Promise<{ winInetClean: boolean; envClean: boolean; legacyGuardKilled: boolean }>
+    panicResetNetwork(): Promise<PanicResetReport>
+    launchAiApp(profileId: 'antigravity' | 'claude' | 'gemini'): Promise<{ ok: boolean; error?: string }>
+  }
+  hotkeys: {
+    getStatus(): Promise<HotkeySyncResult>
+    setRecordingPaused(paused: boolean): Promise<void>
+    resetDefaults(): Promise<{ config: AppConfig; status: HotkeySyncResult }>
+  }
+  diagnostics: {
+    getReport(): Promise<StartupDiagnosticsReport>
+    runCheck(): Promise<StartupDiagnosticsReport>
+    openBinDir(): Promise<void>
+  }
+  window: {
+    minimize(): void
+    toggleMaximize(): void
+    closeToTray(): void
+    quit(): void
+  }
+  tray: {
+    hide(): void
+    resize(height: number): void
+    openTab(tab: NavTabId): Promise<void>
+    importClipboard(): Promise<ClipboardImportResult>
+    copyText(text: string): void
+    getLastTelemetry(): Promise<{ tick: TrafficTick | null; ip: IpGeoInfo | null }>
+  }
+  onEvent: <K extends keyof PushEventMap>(
+    channel: K,
+    cb: (payload: PushEventMap[K]) => void
+  ) => () => void
+}
+
+export type DeepPartial<T> = {
+  [P in keyof T]?: T[P] extends Array<infer U>
+    ? Array<U>
+    : T[P] extends object
+      ? DeepPartial<T[P]>
+      : T[P]
+}

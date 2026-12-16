@@ -1,0 +1,310 @@
+import React, { useState } from 'react'
+import { Plus, Trash2, RefreshCw, FolderOpen, Activity } from 'lucide-react'
+import type { AppRoutingAction, DomainAction } from '../../shared/types/routing'
+import { useAppStore } from '../store/useAppStore'
+import { GlassCard } from '../components/common/GlassCard'
+import { TogglePill } from '../components/common/TogglePill'
+import { LiveConnectionsModal } from '../components/routing/LiveConnectionsModal'
+
+export const RoutingPage: React.FC = () => {
+  const config = useAppStore((s) => s.config)
+  const patchConfig = useAppStore((s) => s.patchConfig)
+  const showNotice = useAppStore((s) => s.showNotice)
+
+  const [domainInput, setDomainInput] = useState('')
+  const [domainAction, setDomainAction] = useState<DomainAction>('vpn')
+  const [syncZapret, setSyncZapret] = useState(false)
+  const [appExe, setAppExe] = useState('')
+  const [appDisplay, setAppDisplay] = useState('')
+  const [appAction, setAppAction] = useState<AppRoutingAction>('vpn')
+  const [syncMsg, setSyncMsg] = useState<string | null>(null)
+  const [liveConnOpen, setLiveConnOpen] = useState(false)
+
+  const handleAddDomain = async (): Promise<void> => {
+    const clean = domainInput.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0]
+    if (!clean) return
+    if (config.domainRules.some((r) => r.pattern.trim().toLowerCase() === clean.toLowerCase())) {
+      showNotice('Сайт уже добавлен', `Домен «${clean}» уже есть в списке правил.`, 'warning')
+      return
+    }
+    const next = await window.wdsk.routing.upsertDomainRule({
+      pattern: clean,
+      matchType: 'domain_suffix',
+      action: domainAction,
+      enabled: true,
+      syncToZapret: domainAction === 'direct_zapret' ? true : syncZapret
+    })
+    await patchConfig({ domainRules: next })
+    setDomainInput('')
+    showNotice(
+      `Сайт «${clean}» добавлен`,
+      'Перезапустите браузер (или нажмите «Обновить» в настройках прокси Zen), чтобы правило применилось.',
+      'warning'
+    )
+  }
+
+  const handleDeleteDomain = async (id: string): Promise<void> => {
+    const rule = config.domainRules.find((r) => r.id === id)
+    const next = await window.wdsk.routing.deleteDomainRule(id)
+    await patchConfig({ domainRules: next })
+    showNotice(
+      `Правило «${rule?.pattern ?? 'сайт'}» удалено`,
+      'Перезапустите браузер, чтобы старый маршрут сбросился.',
+      'warning'
+    )
+  }
+
+  const handleToggleDomain = async (id: string, enabled: boolean): Promise<void> => {
+    const rule = config.domainRules.find((r) => r.id === id)
+    if (!rule) return
+    const next = await window.wdsk.routing.upsertDomainRule({ ...rule, enabled })
+    await patchConfig({ domainRules: next })
+    showNotice(
+      `Правило «${rule.pattern}» ${enabled ? 'включено' : 'выключено'}`,
+      'Перезапустите браузер (или нажмите «Обновить» в настройках прокси Zen), чтобы изменения применились.',
+      'warning'
+    )
+  }
+
+  const handlePickExe = async (): Promise<void> => {
+    const p = await window.wdsk.config.pickMediaFile('exe')
+    if (!p) return
+    const base = p.split(/[\\/]/).pop() ?? p
+    setAppExe(base)
+    if (!appDisplay) setAppDisplay(base.replace(/\.exe$/i, ''))
+  }
+
+  const handleAddApp = async (): Promise<void> => {
+    const cleanExe = appExe.trim()
+    if (!cleanExe) return
+    if (config.appTunRules.some((a) => a.processName.trim().toLowerCase() === cleanExe.toLowerCase())) {
+      showNotice('Приложение уже добавлено', `Процесс «${cleanExe}» уже есть в списке.`, 'warning')
+      return
+    }
+    const next = await window.wdsk.routing.upsertAppRule({
+      processName: cleanExe,
+      displayName: appDisplay.trim() || cleanExe,
+      action: appAction,
+      enabled: true,
+      preferredServerId: null,
+      autoActivateTun: appAction === 'vpn'
+    })
+    await patchConfig({ appTunRules: next })
+    setAppExe('')
+    setAppDisplay('')
+  }
+
+  const handleForceSync = async (): Promise<void> => {
+    const res = await window.wdsk.routing.forceSyncAll()
+    setSyncMsg(
+      `PAC: ${res.pac ? 'OK' : '—'} · Zapret list: ${res.zapretList ? 'OK' : '—'} · sing-box: ${res.singBox ? 'перезапущен' : 'готов'}`
+    )
+    setTimeout(() => setSyncMsg(null), 3500)
+  }
+
+  const badgeMap: Record<DomainAction, string> = {
+    vpn: 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35',
+    direct_zapret: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35',
+    direct: 'bg-slate-500/20 text-slate-300 border-slate-400/30',
+    block: 'bg-rose-500/15 text-rose-300 border-rose-400/35'
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 wdsk-readable">
+        <div>
+          <h2 className="text-base font-bold text-white">Маршрутизация</h2>
+          <p className="text-xs text-slate-400">
+            Раздельный трафик: управляйте тем, какие сайты и приложения идут через VPN, а какие напрямую или через Zapret
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setLiveConnOpen(true)}
+            className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[rgba(var(--acc-rgb),0.18)] hover:bg-[rgba(var(--acc-rgb),0.28)] border border-[rgba(var(--acc-rgb),0.45)] text-white cursor-pointer flex items-center gap-1.5"
+          >
+            <Activity className="w-3.5 h-3.5 accent-text" /> Живые соединения
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleForceSync()}
+            className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/8 hover:bg-white/14 border border-white/12 text-white cursor-pointer flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Синхронизировать всё
+          </button>
+        </div>
+      </div>
+
+      {syncMsg && (
+        <GlassCard className="p-2.5 text-xs text-emerald-300 border-emerald-400/30">{syncMsg}</GlassCard>
+      )}
+
+      {/* Domain Rules Section */}
+      <GlassCard className="p-3.5 space-y-3">
+        <div className="text-xs font-semibold text-white">Добавить сайт / домен</div>
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={domainInput}
+            onChange={(e) => setDomainInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') void handleAddDomain() }}
+            placeholder="Например: instagram.com или speedtest.net"
+            className="flex-1 min-w-[200px] bg-black/45 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none"
+          />
+          <select
+            value={domainAction}
+            onChange={(e) => {
+              const v = e.target.value as DomainAction
+              setDomainAction(v)
+              setSyncZapret(v === 'direct_zapret')
+            }}
+            className="bg-black/70 border border-white/10 rounded-lg px-2.5 py-2 text-xs text-white"
+          >
+            <option value="vpn">Через VPN</option>
+            <option value="direct_zapret">Напрямую + Zapret</option>
+            <option value="direct">Напрямую (Direct)</option>
+            <option value="block">Блокировать</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => void handleAddDomain()}
+            className="px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-950 accent-bg cursor-pointer flex items-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" /> Добавить
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[250px] overflow-y-auto pr-1 wdsk-scroll-mask">
+          {config.domainRules.map((r) => (
+            <div
+              key={r.id}
+              className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/30 border border-white/8"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-white truncate">{r.pattern}</div>
+                {r.note && <div className="text-[11px] text-slate-400 truncate">{r.note}</div>}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className={`text-[11px] px-2 py-0.5 rounded-md border font-mono ${badgeMap[r.action]}`}>
+                  {r.action === 'direct_zapret' ? 'ZAPRET' : r.action.toUpperCase()}
+                </span>
+                <TogglePill checked={r.enabled} onChange={(v) => void handleToggleDomain(r.id, v)} />
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteDomain(r.id)}
+                  className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </GlassCard>
+
+      {/* Per-App Game / App Routing Rules */}
+      <GlassCard className="p-3.5 space-y-3">
+        <div className="text-xs font-semibold text-white">Приложения и Игры (через VPN или Напрямую / Zapret)</div>
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={appExe}
+            onChange={(e) => setAppExe(e.target.value)}
+            placeholder="RocketLeague.exe или Discord.exe"
+            className="flex-1 min-w-[160px] bg-black/45 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none"
+          />
+          <input
+            type="text"
+            value={appDisplay}
+            onChange={(e) => setAppDisplay(e.target.value)}
+            placeholder="Название"
+            className="w-32 bg-black/45 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none"
+          />
+          <select
+            value={appAction}
+            onChange={(e) => setAppAction(e.target.value as AppRoutingAction)}
+            className="bg-black/70 border border-white/10 rounded-lg px-2.5 py-2 text-xs text-white"
+          >
+            <option value="vpn">Через VPN</option>
+            <option value="direct_zapret">Напрямую / Zapret</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => void handlePickExe()}
+            className="px-3 py-2 rounded-lg text-xs bg-white/8 hover:bg-white/14 border border-white/12 text-white cursor-pointer flex items-center gap-1"
+          >
+            <FolderOpen className="w-3.5 h-3.5" /> .exe
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleAddApp()}
+            className="px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-950 accent-bg cursor-pointer flex items-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" /> Добавить
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          {config.appTunRules.map((app) => {
+            const action: AppRoutingAction = app.action ?? 'vpn'
+            const isVpn = action === 'vpn'
+            return (
+              <div
+                key={app.id}
+                className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-black/30 border border-white/8"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white">{app.displayName}</div>
+                  <div className="text-[11px] font-mono text-slate-400">
+                    {app.processName} · {isVpn ? 'через VPN (авто-TUN)' : 'мимо VPN / Zapret'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextAction: AppRoutingAction = isVpn ? 'direct_zapret' : 'vpn'
+                      const next = await window.wdsk.routing.upsertAppRule({
+                        ...app,
+                        action: nextAction,
+                        autoActivateTun: nextAction === 'vpn'
+                      })
+                      await patchConfig({ appTunRules: next })
+                    }}
+                    className={`text-[11px] px-2 py-0.5 rounded-md border font-mono cursor-pointer transition ${
+                      isVpn
+                        ? 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35'
+                        : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                    }`}
+                  >
+                    {isVpn ? 'VPN' : 'ZAPRET'}
+                  </button>
+                  <TogglePill
+                    checked={app.enabled}
+                    onChange={async (v) => {
+                      const next = await window.wdsk.routing.upsertAppRule({ ...app, enabled: v })
+                      await patchConfig({ appTunRules: next })
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = await window.wdsk.routing.deleteAppRule(app.id)
+                      await patchConfig({ appTunRules: next })
+                    }}
+                    className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </GlassCard>
+
+      {liveConnOpen && <LiveConnectionsModal onClose={() => setLiveConnOpen(false)} />}
+    </div>
+  )
+}

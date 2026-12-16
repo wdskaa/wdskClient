@@ -1,0 +1,153 @@
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { execFileSync } from 'child_process'
+import { describe, expect, it } from 'vitest'
+import { DEFAULT_CONFIG, DEFAULT_SINGBOX_PATH } from '../src/shared/constants'
+import { generateSingBoxConfig } from '../src/main/core/SingBoxConfigGen'
+import type { ServerNode } from '../src/shared/types/server'
+
+const MAIN_HY2: ServerNode = {
+  id: 'nl-hy2',
+  subscriptionId: 'sub-1',
+  name: 'NL Hysteria2',
+  protocol: 'hysteria2',
+  address: 'nl.example.com',
+  port: 443,
+  countryCode: 'NL',
+  udpGameSafe: false,
+  outboundSpec: {
+    type: 'hysteria2',
+    server: 'nl.example.com',
+    server_port: 443,
+    password: 'secret',
+    tls: { enabled: true, server_name: 'nl.example.com', insecure: false }
+  }
+}
+
+const GAME_VLESS: ServerNode = {
+  id: 'de-vless',
+  subscriptionId: 'sub-1',
+  name: 'DE VLESS',
+  protocol: 'vless',
+  address: 'de.example.com',
+  port: 443,
+  countryCode: 'DE',
+  udpGameSafe: true,
+  outboundSpec: {
+    type: 'vless',
+    server: 'de.example.com',
+    server_port: 443,
+    uuid: '11111111-1111-4111-8111-111111111111',
+    tls: { enabled: true, server_name: 'github.com', utls: { enabled: true, fingerprint: 'chrome' } }
+  }
+}
+
+describe('SingBoxConfigGen', () => {
+  it('generates valid dual-outbound sing-box 1.12.12 config with strict WinINet isolation', () => {
+    const cfg = generateSingBoxConfig({
+      config: { ...DEFAULT_CONFIG, mode: 'core' },
+      mainServer: MAIN_HY2,
+      gameServer: GAME_VLESS,
+      tunActive: true,
+      clashSecret: 'test-secret'
+    })
+
+    const inbounds = cfg.inbounds as Array<Record<string, unknown>>
+    const mixed = inbounds.find((i) => i.tag === 'mixed-in')!
+    expect(mixed.set_system_proxy).toBe(false)
+    expect(mixed.listen_port).toBe(12080)
+
+    const tun = inbounds.find((i) => i.tag === 'tun-in')!
+    expect(tun.interface_name).toBe('wdsk-tun')
+    expect(tun.mtu).toBe(1280)
+    expect(tun.strict_route).toBe(false)
+
+    const outbounds = cfg.outbounds as Array<Record<string, unknown>>
+    expect(outbounds.some((o) => o.tag === 'proxy-main' && o.udp_fragment === true)).toBe(true)
+    expect(outbounds.some((o) => o.tag === 'proxy-game' && o.type === 'vless')).toBe(true)
+
+    // Validate against real sing-box.exe binary if installed on this machine
+    if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
+      const tmpFile = path.join(os.tmpdir(), `wdsk-test-core-${Date.now()}.json`)
+      fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2), 'utf8')
+      try {
+        execFileSync(DEFAULT_SINGBOX_PATH, ['check', '-c', tmpFile], { windowsHide: true })
+      } finally {
+        fs.unlinkSync(tmpFile)
+      }
+    }
+  })
+
+  it('generates valid happ-bridge config pointing to 127.0.0.1:10808 without port conflict', () => {
+    const cfg = generateSingBoxConfig({
+      config: { ...DEFAULT_CONFIG, mode: 'happ-bridge' },
+      mainServer: null,
+      gameServer: null,
+      tunActive: false,
+      clashSecret: 'bridge-secret'
+    })
+
+    const outbounds = cfg.outbounds as Array<Record<string, unknown>>
+    const main = outbounds.find((o) => o.tag === 'proxy-main')!
+    expect(main.type).toBe('socks')
+    expect(main.server).toBe('127.0.0.1')
+    expect(main.server_port).toBe(10808)
+
+    if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
+      const tmpFile = path.join(os.tmpdir(), `wdsk-test-bridge-${Date.now()}.json`)
+      fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2), 'utf8')
+      try {
+        execFileSync(DEFAULT_SINGBOX_PATH, ['check', '-c', tmpFile], { windowsHide: true })
+      } finally {
+        fs.unlinkSync(tmpFile)
+      }
+    }
+  })
+
+  it('supports full TUN mode while bypassing direct_zapret processes (e.g. Discord.exe)', () => {
+    const cfg = generateSingBoxConfig({
+      config: {
+        ...DEFAULT_CONFIG,
+        mode: 'core',
+        network: { ...DEFAULT_CONFIG.network, routingMode: 'tun', tunEnabled: true },
+        appTunRules: [
+          ...DEFAULT_CONFIG.appTunRules,
+          {
+            id: 'app-discord',
+            processName: 'Discord.exe',
+            displayName: 'Discord',
+            action: 'direct_zapret',
+            enabled: true,
+            preferredServerId: null,
+            autoActivateTun: false
+          }
+        ]
+      },
+      mainServer: MAIN_HY2,
+      gameServer: GAME_VLESS,
+      tunActive: true,
+      clashSecret: 'tun-secret'
+    })
+
+    const route = cfg.route as { rules: Array<Record<string, unknown>> }
+    const directBypass = route.rules.find(
+      (r) => r.outbound === 'direct' && Array.isArray(r.process_name) && r.process_name.includes('Discord.exe')
+    )
+    expect(directBypass).toBeTruthy()
+    const fullTunFallback = route.rules.find(
+      (r) => r.outbound === 'proxy-main' && Array.isArray(r.inbound) && r.inbound.includes('tun-in')
+    )
+    expect(fullTunFallback).toBeTruthy()
+
+    if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
+      const tmpFile = path.join(os.tmpdir(), `wdsk-test-tun-${Date.now()}.json`)
+      fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2), 'utf8')
+      try {
+        execFileSync(DEFAULT_SINGBOX_PATH, ['check', '-c', tmpFile], { windowsHide: true })
+      } finally {
+        fs.unlinkSync(tmpFile)
+      }
+    }
+  })
+})

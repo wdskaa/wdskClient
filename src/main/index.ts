@@ -1,0 +1,571 @@
+import fs from 'fs'
+import path from 'path'
+import { app, BrowserWindow, nativeImage, protocol, Tray, net as electronNet } from 'electron'
+import { pathToFileURL } from 'url'
+import type { PushEventMap } from '../shared/types/ipc'
+import { ConfigStore } from './storage/ConfigStore'
+import { HappBridgeManager } from './core/HappBridgeManager'
+import { SingBoxManager } from './core/SingBoxManager'
+import { TelemetryService } from './network/TelemetryService'
+import { ServerLatencyTester } from './network/ServerLatencyTester'
+import { RoutingSyncService } from './network/RoutingSyncService'
+import { NetworkGuardService } from './network/NetworkGuardService'
+import { SpeedtestService } from './network/SpeedtestService'
+import { TunnelWatchdogService } from './network/TunnelWatchdogService'
+import { PanicResetService } from './network/PanicResetService'
+import { SubscriptionScheduler } from './core/SubscriptionScheduler'
+import { WinHelperBridge } from './system/WinHelperBridge'
+import { ProcessWatcher } from './system/ProcessWatcher'
+import { AiLauncherService } from './system/AiLauncherService'
+import { ZapretDoctorService } from './system/ZapretDoctorService'
+import { HotkeyManager } from './system/HotkeyManager'
+import { StartupDiagnosticsService } from './system/StartupDiagnosticsService'
+import { TrayWindowManager } from './tray/TrayWindowManager'
+import { registerIpcHandlers } from './ipc/registerHandlers'
+import type { HotkeyAction, RoutingMode } from '../shared/types/config'
+
+// Windows Task Manager / Shell grouping & icon consistency
+app.setAppUserModelId('com.wdsk.client')
+
+// Required on Windows when running elevated from a user-profile Desktop folder
+// (prevents Chromium AppContainer sandbox error_code=18 on GPU/Renderer spawn)
+app.commandLine.appendSwitch('no-sandbox')
+
+// RAM-conscious Chromium switches (safe for backdrop-filter, CSS animations & video playback)
+app.commandLine.appendSwitch('num-raster-threads', '2')
+app.commandLine.appendSwitch('renderer-process-limit', '2')
+app.commandLine.appendSwitch('disable-http-cache')
+app.commandLine.appendSwitch(
+  'disable-features',
+  'SpareRendererForSitePerProcess,BackForwardCache,MediaRouter,DialMediaRouteProvider'
+)
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=192')
+
+// Register custom protocol for safe local wallpapers (images, GIF, MP4/WebM) and SVGs
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'wdsk-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      bypassCSP: false
+    }
+  }
+])
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+  process.exit(0)
+}
+
+let mainWindow: BrowserWindow | null = null
+let tray: Tray | null = null
+let trayWindowManager: TrayWindowManager | null = null
+let isQuitting = false
+
+function resolveResource(relPath: string): string {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, relPath)
+  }
+  return path.join(app.getAppPath(), 'resources', relPath)
+}
+
+function emit<K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const skipMainTick =
+      channel === 'telemetry:tick' && (!mainWindow.isVisible() || mainWindow.isMinimized())
+    if (!skipMainTick) {
+      mainWindow.webContents.send(channel, payload)
+    }
+  }
+  const trayWin = trayWindowManager?.getWindow()
+  if (
+    trayWin &&
+    !trayWin.isDestroyed() &&
+    channel !== 'ui:navigate' &&
+    channel !== 'window:visibility'
+  ) {
+    if (channel === 'telemetry:tick' && !trayWin.isVisible()) return
+    trayWin.webContents.send(channel, payload)
+  }
+}
+
+function createWindow(
+  startMinimized: boolean,
+  shouldHideOnClose: () => boolean,
+  onVisibilityChanged?: (hidden: boolean) => void
+): BrowserWindow {
+  const iconPath = resolveResource(path.join('icons', 'app.ico'))
+  const win = new BrowserWindow({
+    width: 1120,
+    height: 740,
+    minWidth: 780,
+    minHeight: 580,
+    frame: false,
+    backgroundColor: '#070a12',
+    show: !startMinimized,
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false,
+      backgroundThrottling: true
+    }
+  })
+
+  let hideTrimTimer: NodeJS.Timeout | null = null
+  const clearHideTrim = (): void => {
+    if (hideTrimTimer) {
+      clearTimeout(hideTrimTimer)
+      hideTrimTimer = null
+    }
+  }
+
+  const handleVisibility = (hidden: boolean): void => {
+    clearHideTrim()
+    if (!win.isDestroyed()) {
+      win.webContents.send('window:visibility', { hidden })
+    }
+    onVisibilityChanged?.(hidden)
+    if (hidden) {
+      hideTrimTimer = setTimeout(() => {
+        hideTrimTimer = null
+        if (win.isDestroyed() || (win.isVisible() && !win.isMinimized())) return
+        void win.webContents.session.clearCache().catch(() => undefined)
+      }, 3500)
+    }
+  }
+
+  win.on('hide', () => handleVisibility(true))
+  win.on('minimize', () => handleVisibility(true))
+  win.on('show', () => handleVisibility(false))
+  win.on('restore', () => handleVisibility(false))
+  win.on('closed', () => clearHideTrim())
+
+  win.on('close', (e) => {
+    if (!isQuitting && shouldHideOnClose()) {
+      e.preventDefault()
+      win.hide()
+    }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    void win.loadFile(path.join(__dirname, '../renderer/index.html'))
+  }
+
+  return win
+}
+
+function updateTrayIcon(state: string, mode: string, serverName?: string): void {
+  if (!tray) return
+  const file =
+    state === 'connected'
+      ? mode === 'happ-bridge'
+        ? 'tray-bridge.png'
+        : 'tray-active.png'
+      : 'tray-idle.png'
+  const p = resolveResource(path.join('icons', file))
+  if (fs.existsSync(p)) {
+    tray.setImage(nativeImage.createFromPath(p))
+  }
+  const suffix = serverName ? ` · ${serverName}` : ''
+  const label =
+    state === 'connected'
+      ? `wdskClient — Подключено${suffix}`
+      : state === 'connecting' || state === 'reloading'
+        ? `wdskClient — Подключение${suffix}...`
+        : 'wdskClient — Отключено'
+  tray.setToolTip(label)
+}
+
+app.on('second-instance', () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
+})
+
+void app.whenReady().then(async () => {
+  const store = new ConfigStore()
+  const winHelper = new WinHelperBridge()
+  const happBridge = new HappBridgeManager()
+  const routingSync = new RoutingSyncService()
+  const latencyTester = new ServerLatencyTester()
+  const speedtest = new SpeedtestService()
+  const aiLauncher = new AiLauncherService(winHelper)
+  const zapretDoctor = new ZapretDoctorService(store.getDataDir())
+  const diagnostics = new StartupDiagnosticsService()
+  diagnostics.setSanitizedMediaCount(store.getSanitizedMediaCount())
+
+  let watchdogRef: TunnelWatchdogService | null = null
+
+  const telemetry = new TelemetryService(
+    (tick) => emit('telemetry:tick', tick),
+    (ip) => emit('telemetry:ip', ip)
+  )
+
+  const singBox = new SingBoxManager(store.getDataDir(), happBridge, (status) => {
+    emit('core:state', status)
+    watchdogRef?.onStatusChanged(status)
+    const cfg = store.getConfig()
+    const servers = store.getServers()
+    const activeSrv =
+      servers.find((s) => s.id === cfg.activeMainServerId) ??
+      servers.find((s) => s.id === status.activeMainServerId)
+    const srvName = activeSrv
+      ? cfg.serverCustomizations?.[activeSrv.id]?.customName || activeSrv.name
+      : undefined
+    updateTrayIcon(status.state, status.mode, srvName)
+  })
+
+  await singBox.cleanupOrphanProcess()
+
+  const networkGuard = new NetworkGuardService(
+    store.getDataDir(),
+    winHelper,
+    () => store.getConfig(),
+    () => singBox.getStatus().mixedPort,
+    () => singBox.getStatus().state === 'connected'
+  )
+
+  const connectOrReload = async (forceTun?: boolean) => {
+    watchdogRef?.bumpEpoch()
+    let cfg = store.getConfig()
+    if (cfg.mode !== 'core') {
+      cfg = store.patchConfig({ mode: 'core' })
+    }
+    const servers = store.getServers()
+    const mainServer = servers.find((s) => s.id === cfg.activeMainServerId) ?? servers[0] ?? null
+    const gameServer =
+      servers.find((s) => s.id === cfg.defaultGameServerId) ??
+      servers.find((s) => s.udpGameSafe) ??
+      null
+
+    const st = await singBox.start(cfg, mainServer, gameServer, forceTun)
+    if (st.state === 'connected') {
+      telemetry.start(st.mixedPort, st.clashApiPort, singBox.getClashSecret())
+      routingSync.syncZenPac(cfg, st.mixedPort)
+      await networkGuard.enforceOnce()
+    } else {
+      telemetry.stop()
+    }
+    return st
+  }
+
+  const watchdog = new TunnelWatchdogService({
+    getConfig: () => store.getConfig(),
+    getServers: () => store.getServers(),
+    getStatus: () => singBox.getStatus(),
+    reconnectCurrent: () => connectOrReload(),
+    selectAndReconnect: async (serverId: string) => {
+      const nextCfg = store.patchConfig({ activeMainServerId: serverId, mode: 'core' })
+      emit('config:updated', nextCfg)
+      return connectOrReload()
+    },
+    emitNotice: (notice) => emit('app:notice', notice)
+  })
+  watchdogRef = watchdog
+
+  const panicReset = new PanicResetService(
+    store.getDataDir(),
+    singBox,
+    telemetry,
+    networkGuard,
+    zapretDoctor,
+    () => store.getConfig().zapret.serviceName
+  )
+
+  const subscriptionScheduler = new SubscriptionScheduler(store, (servers, nextCfg) => {
+    emit('servers:updated', servers)
+    emit('config:updated', nextCfg)
+  })
+
+  const handleHotkeyAction = (action: HotkeyAction): void => {
+    void (async () => {
+      try {
+        if (action === 'toggleWindow') {
+          trayWindowManager?.hide()
+          if (!mainWindow || mainWindow.isDestroyed()) return
+          if (mainWindow.isVisible() && mainWindow.isFocused()) {
+            mainWindow.hide()
+          } else {
+            if (mainWindow.isMinimized()) mainWindow.restore()
+            mainWindow.show()
+            mainWindow.focus()
+          }
+          return
+        }
+        if (action === 'toggleConnect') {
+          const st = singBox.getStatus()
+          if (st.state === 'connected' || st.state === 'connecting' || st.state === 'reloading') {
+            watchdog.bumpEpoch()
+            telemetry.stop()
+            await singBox.stop()
+            await networkGuard.enforceOnce()
+            emit('app:notice', {
+              level: 'info',
+              title: 'Хоткей: VPN отключён',
+              message: 'Туннель остановлен'
+            })
+          } else {
+            const next = await connectOrReload()
+            emit('app:notice', {
+              level: next.state === 'connected' ? 'success' : 'warn',
+              title: next.state === 'connected' ? 'Хоткей: VPN подключён' : 'Хоткей: ошибка VPN',
+              message: next.error ?? 'Туннель активен'
+            })
+          }
+          return
+        }
+        if (action === 'nextServer') {
+          const servers = store.getServers()
+          if (servers.length === 0) return
+          const cfg = store.getConfig()
+          const curIdx = servers.findIndex((s) => s.id === cfg.activeMainServerId)
+          const nextSrv = servers[(curIdx + 1) % servers.length]
+          const nextCfg = store.patchConfig({ activeMainServerId: nextSrv.id, mode: 'core' })
+          emit('config:updated', nextCfg)
+          const displayName = cfg.serverCustomizations?.[nextSrv.id]?.customName || nextSrv.name
+          emit('app:notice', {
+            level: 'info',
+            title: 'Хоткей: смена сервера',
+            message: `Выбран сервер: ${displayName}`
+          })
+          if (singBox.getStatus().state === 'connected') {
+            await connectOrReload()
+          }
+          return
+        }
+        if (action === 'cycleRoutingMode') {
+          const order: RoutingMode[] = ['hybrid', 'system-proxy', 'tun']
+          const labels: Record<RoutingMode, string> = {
+            hybrid: 'Гибрид (PAC + Zapret)',
+            'system-proxy': 'Системный прокси',
+            tun: 'Весь ПК (TUN)'
+          }
+          const cur = store.getConfig().network.routingMode ?? 'hybrid'
+          const nextMode = order[(order.indexOf(cur) + 1) % order.length]
+          const nextCfg = store.patchConfig({
+            network: { routingMode: nextMode, tunEnabled: nextMode === 'tun' }
+          })
+          emit('config:updated', nextCfg)
+          emit('app:notice', {
+            level: 'info',
+            title: 'Хоткей: режим маршрутизации',
+            message: labels[nextMode]
+          })
+          if (singBox.getStatus().state === 'connected') {
+            await connectOrReload(nextMode === 'tun')
+          } else {
+            await networkGuard.enforceOnce()
+          }
+          return
+        }
+        if (action === 'toggleZapret') {
+          const res = await zapretDoctor.toggleService(store.getConfig().zapret.serviceName)
+          emit('app:notice', {
+            level: res.error ? 'warn' : 'info',
+            title: res.running ? 'Хоткей: Zapret включён' : 'Хоткей: Zapret отключён',
+            message: res.error ?? 'Статус службы Zapret обновлён'
+          })
+        }
+      } catch {
+        // ignore transient hotkey error
+      }
+    })()
+  }
+
+  const hotkeyManager = new HotkeyManager(handleHotkeyAction)
+
+  const processWatcher = new ProcessWatcher(
+    winHelper,
+    () => store.getConfig(),
+    (processName, active) => {
+      const cfg = store.getConfig()
+      const st = singBox.getStatus()
+      const desiredTun = active || cfg.network.routingMode === 'tun' || cfg.network.tunEnabled
+      const tunSwitched = st.state === 'connected' && st.tunActive !== desiredTun
+      emit('process:gameDetected', { processName, active, tunSwitched })
+      if (tunSwitched) {
+        void connectOrReload(desiredTun)
+      }
+    }
+  )
+
+  // Handle wdsk-media://local/?path=... safely (block UNC, require local file, sandbox SVG)
+  const ALLOWED_MEDIA_EXTS = new Set([
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.avif',
+    '.bmp',
+    '.jfif',
+    '.gif',
+    '.mp4',
+    '.webm',
+    '.mov',
+    '.m4v',
+    '.ogv',
+    '.ogg',
+    '.svg'
+  ])
+  protocol.handle('wdsk-media', async (request) => {
+    try {
+      const url = new URL(request.url)
+      const rawPath = url.searchParams.get('path') ?? ''
+      if (!rawPath || /^(\\\\|\/\/)/.test(rawPath) || !path.isAbsolute(rawPath)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const resolved = path.resolve(rawPath)
+      const ext = path.extname(resolved).toLowerCase()
+      if (!ALLOWED_MEDIA_EXTS.has(ext) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        return new Response('Not Found', { status: 404 })
+      }
+      const resp = await electronNet.fetch(pathToFileURL(resolved).toString(), {
+        headers: request.headers
+      })
+      const headers = new Headers(resp.headers)
+      headers.set('Access-Control-Allow-Origin', '*')
+      headers.set('Cache-Control', 'no-store')
+      if (ext === '.svg') {
+        headers.set('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+      }
+      return new Response(resp.body, { status: resp.status, headers })
+    } catch {
+      return new Response('Bad Request', { status: 400 })
+    }
+  })
+
+  trayWindowManager = new TrayWindowManager(
+    path.join(__dirname, '../preload/index.js'),
+    process.env.ELECTRON_RENDERER_URL,
+    path.join(__dirname, '../renderer/index.html')
+  )
+
+  registerIpcHandlers({
+    store,
+    singBox,
+    happBridge,
+    telemetry,
+    latencyTester,
+    routingSync,
+    networkGuard,
+    speedtest,
+    watchdog,
+    panicReset,
+    winHelper,
+    aiLauncher,
+    zapretDoctor,
+    hotkeyManager,
+    diagnostics,
+    trayWindowManager,
+    getWindow: () => mainWindow,
+    emit,
+    connectOrReload
+  })
+
+  const startMinimized = process.argv.includes('--minimized')
+  mainWindow = createWindow(
+    startMinimized,
+    () => store.getConfig().minimizeToTrayOnClose !== false,
+    (hidden) => {
+      if (!hidden && mainWindow && !mainWindow.isDestroyed()) {
+        const { tick } = telemetry.getLastSnapshot()
+        if (tick) {
+          mainWindow.webContents.send('telemetry:tick', tick)
+        }
+      }
+    }
+  )
+  // Tray popup window is now created lazily on first right-click and reaped after 35s idle (saves ~90 MB RAM)
+
+  // Setup System Tray with custom violet-blue glass popup menu on right-click
+  const trayIconPath = resolveResource(path.join('icons', 'tray-idle.png'))
+  tray = new Tray(
+    fs.existsSync(trayIconPath) ? nativeImage.createFromPath(trayIconPath) : nativeImage.createEmpty()
+  )
+  tray.setToolTip('wdskClient — Отключено')
+
+  tray.on('click', () => {
+    trayWindowManager?.hide()
+    if (!mainWindow) return
+    if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
+      mainWindow.hide()
+    } else {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+  })
+
+  tray.on('right-click', () => {
+    if (tray) {
+      trayWindowManager?.toggle(tray)
+    }
+  })
+
+  networkGuard.start()
+  processWatcher.start()
+  watchdog.start()
+  subscriptionScheduler.start()
+  hotkeyManager.sync(store.getConfig().hotkeys)
+
+  // Run non-blocking startup diagnostics (missing binaries / Defender / foreign WinDivert)
+  setTimeout(() => {
+    void diagnostics.run(store.getConfig()).then((report) => {
+      emit('diagnostics:updated', report)
+    })
+  }, 1600)
+
+  if (store.getConfig().autoConnectOnLaunch) {
+    setTimeout(() => {
+      if (singBox.getStatus().state === 'disconnected') {
+        void connectOrReload()
+      }
+    }, 1200)
+  }
+
+  let quitCleanupStarted = false
+  let quitCleanupDone = false
+  app.on('before-quit', (e) => {
+    if (quitCleanupDone) return
+    e.preventDefault()
+    if (quitCleanupStarted) return
+    quitCleanupStarted = true
+    isQuitting = true
+    trayWindowManager?.destroy()
+    hotkeyManager.dispose()
+    watchdog.stop()
+    subscriptionScheduler.stop()
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy()
+      tray = null
+    }
+    processWatcher.stop()
+    networkGuard.stop()
+    telemetry.stop()
+    zapretDoctor.cancel()
+    void (async () => {
+      try {
+        await singBox.stop()
+        await networkGuard.enforceOnce()
+      } finally {
+        quitCleanupDone = true
+        app.quit()
+      }
+    })()
+  })
+
+  app.on('will-quit', () => {
+    hotkeyManager.dispose()
+  })
+})
