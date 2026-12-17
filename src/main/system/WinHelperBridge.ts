@@ -230,6 +230,43 @@ public class WdskWinNet {
     }
   }
 
+  /**
+   * Detects if a running process (e.g. Telegram.exe) is stuck in SynSent trying to connect
+   * to a dead local proxy on 127.0.0.1 / ::1 (outside wdskClient's own listening ports).
+   */
+  async detectDeadLoopbackProxy(
+    processName: string,
+    allowedPorts: number[] = []
+  ): Promise<number | null> {
+    const base = processName
+      .trim()
+      .replace(/\.exe$/i, '')
+      .replace(/[^a-zA-Z0-9 _.-]/g, '')
+    if (!base) return null
+    const safeAllowed = allowedPorts.filter((p) => Number.isInteger(p) && p > 0).join(',')
+    const ps = `
+$pids = @(Get-Process -Name '${base.replace(/'/g, "''")}' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+if ($pids.Count -gt 0) {
+  $allow = @(${safeAllowed})
+  $hit = Get-NetTCPConnection -OwningProcess $pids -ErrorAction SilentlyContinue |
+    Where-Object {
+      ($_.RemoteAddress -eq '127.0.0.1' -or $_.RemoteAddress -eq '::1') -and
+      $_.State -eq 'SynSent' -and
+      $_.RemotePort -gt 0 -and
+      ($allow -notcontains $_.RemotePort)
+    } | Select-Object -First 1 -ExpandProperty RemotePort
+  if ($hit) { [string]$hit }
+}
+`
+    try {
+      const out = await this.runPowerShell(ps, 3500)
+      const port = Number(out.trim())
+      return Number.isInteger(port) && port > 0 ? port : null
+    } catch {
+      return null
+    }
+  }
+
   async setTaskSchedulerAutoStart(exePath: string, enabled: boolean): Promise<boolean> {
     const taskName = 'wdskClientAutoStart'
     try {

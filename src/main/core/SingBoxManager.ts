@@ -62,6 +62,17 @@ export class SingBoxManager {
   private clashSecret = ''
   private activeMixedPort = 12080
   private activeClashPort = 19090
+  private lastSpawnHadTun = false
+  private isStopping = false
+  private crashTimestamps: number[] = []
+  private crashRecoveryTimer: NodeJS.Timeout | null = null
+  private lastStartContext: {
+    config: AppConfig
+    mainServer: ServerNode | null
+    gameServer: ServerNode | null
+    tunActive: boolean
+    allServers?: ServerNode[]
+  } | null = null
   private mountedServerIds: Set<string> = new Set()
   private logs: string[] = []
   private opQueue: Promise<unknown> = Promise.resolve()
@@ -115,6 +126,74 @@ export class SingBoxManager {
     if (this.logs.length > 200) this.logs.shift()
   }
 
+  private extractFatalReason(): string {
+    const lines = this.logs
+      .flatMap((chunk) => chunk.split(/\r?\n/))
+      .map((l) => l.trim())
+      .filter((l) => Boolean(l) && !l.startsWith('[wdsk]'))
+    const fatal = lines.filter((l) => /FATAL|ERROR|failed|cannot|bind|wintun|tun|panic/i.test(l))
+    const picked = (fatal.length > 0 ? fatal : lines).slice(-2)
+    return picked.join(' | ').slice(0, 260)
+  }
+
+  /**
+   * Removes orphaned/disconnected ("Unknown") Wintun PnP devices left behind when Windows
+   * terminates sing-box without WintunCloseAdapter. Never touches active network interfaces.
+   */
+  private async cleanupGhostWintunAdapters(): Promise<void> {
+    try {
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          `Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Unknown' -and $_.InstanceId -like 'SWD\\WINTUN\\*' } | ForEach-Object { & pnputil.exe /remove-device $_.InstanceId | Out-Null }`
+        ],
+        { windowsHide: true, timeout: 5000 }
+      ).catch(() => undefined)
+    } catch {
+      // ignore
+    }
+  }
+
+  private dumpLastLog(header?: string): void {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true })
+      const body = [
+        `=== ${new Date().toISOString()} ${header ?? ''} ===`,
+        ...this.logs
+      ].join('\n')
+      fs.writeFileSync(path.join(this.dataDir, 'singbox-last.log'), body, 'utf8')
+    } catch {
+      // ignore disk write errors
+    }
+  }
+
+  private async waitForClashReady(port: number, secret: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (!this.child || this.child.exitCode !== null) return false
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 500)
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/version`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: controller.signal
+        })
+        if (res.ok) return true
+      } catch {
+        // retry
+      } finally {
+        clearTimeout(timer)
+      }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    return false
+  }
+
   private emitStatus(patch: Partial<CoreStatus>): CoreStatus {
     this.status = { ...this.status, ...patch }
     this.onStatusChange(this.getStatus())
@@ -131,7 +210,10 @@ export class SingBoxManager {
   }
 
   async cleanupOrphanProcess(): Promise<void> {
-    if (!fs.existsSync(this.pidPath)) return
+    if (!fs.existsSync(this.pidPath)) {
+      await this.cleanupGhostWintunAdapters()
+      return
+    }
     try {
       const pidStr = fs.readFileSync(this.pidPath, 'utf8').trim()
       const pid = Number(pidStr)
@@ -157,6 +239,7 @@ export class SingBoxManager {
       } catch {
         // ignore
       }
+      await this.cleanupGhostWintunAdapters()
     }
   }
 
@@ -165,11 +248,21 @@ export class SingBoxManager {
     mainServer: ServerNode | null,
     gameServer: ServerNode | null,
     forceTunActive?: boolean,
-    allServers?: ServerNode[]
+    allServers?: ServerNode[],
+    options?: { tunStackOverride?: 'mixed' | 'system' | 'gvisor'; isRecovery?: boolean }
   ): Promise<CoreStatus> {
+    if (this.crashRecoveryTimer) {
+      clearTimeout(this.crashRecoveryTimer)
+      this.crashRecoveryTimer = null
+    }
+    if (!options?.isRecovery) {
+      this.crashTimestamps = []
+    }
     return this.enqueue(async () => {
+      this.logs = []
       const tunActive =
         forceTunActive ?? (config.network.routingMode === 'tun' || config.network.tunEnabled)
+      this.lastStartContext = { config, mainServer, gameServer, tunActive, allServers }
       this.emitStatus({
         state: this.child ? 'reloading' : 'connecting',
         mode: config.mode,
@@ -489,67 +582,134 @@ export class SingBoxManager {
       const resolvedMain = resolvedPool.find((s) => s.id === mainServer?.id) ?? mainServer
       const resolvedGame = resolvedPool.find((s) => s.id === gameServer?.id) ?? gameServer
 
-      const compatSocksFree = await isTcpPortFree(10808)
-      const compatHttpFree = await isTcpPortFree(10809)
+      const tryLaunchSingBox = async (
+        tunStackOverride?: 'mixed' | 'system' | 'gvisor',
+        tunInterfaceName?: string
+      ): Promise<boolean> => {
+        if (tunActive) {
+          await this.cleanupGhostWintunAdapters()
+        }
+        // Re-check compat ports on every attempt to avoid transient bind races
+        const compatSocksFree = await isTcpPortFree(10808)
+        const compatHttpFree = await isTcpPortFree(10809)
 
-      const finalConfig = generateSingBoxConfig({
-        config,
-        mainServer: resolvedMain,
-        gameServer: resolvedGame,
-        allServers: resolvedPool,
-        tunActive,
-        clashSecret: this.clashSecret,
-        mixedPortOverride: this.activeMixedPort,
-        clashApiPortOverride: this.activeClashPort,
-        compatSocksPort: compatSocksFree ? 10808 : null,
-        compatHttpPort: compatHttpFree ? 10809 : null
-      })
-      fs.writeFileSync(this.configPath, JSON.stringify(finalConfig, null, 2), 'utf8')
-      try {
-        fs.unlinkSync(candidatePath)
-      } catch {
-        // ignore
+        const finalConfig = generateSingBoxConfig({
+          config,
+          mainServer: resolvedMain,
+          gameServer: resolvedGame,
+          allServers: resolvedPool,
+          tunActive,
+          tunStackOverride,
+          tunInterfaceName,
+          clashSecret: this.clashSecret,
+          mixedPortOverride: this.activeMixedPort,
+          clashApiPortOverride: this.activeClashPort,
+          compatSocksPort: compatSocksFree ? 10808 : null,
+          compatHttpPort: compatHttpFree ? 10809 : null
+        })
+        fs.writeFileSync(this.configPath, JSON.stringify(finalConfig, null, 2), 'utf8')
+        try {
+          fs.unlinkSync(candidatePath)
+        } catch {
+          // ignore
+        }
+
+        const proc = spawn(binPath, ['run', '-c', this.configPath], {
+          cwd: path.dirname(binPath),
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe']
+        })
+        proc.on('error', (err) => {
+          this.pushLog(`spawn error: ${err.message}`)
+          if (this.child === proc) this.child = null
+        })
+        this.child = proc
+        this.lastSpawnHadTun = tunActive
+        if (proc.pid) {
+          fs.writeFileSync(this.pidPath, String(proc.pid), 'utf8')
+        }
+
+        proc.stdout?.on('data', (d: Buffer) => this.pushLog(d.toString('utf8')))
+        proc.stderr?.on('data', (d: Buffer) => this.pushLog(d.toString('utf8')))
+        proc.once('exit', (code) => {
+          if (this.child === proc) {
+            this.child = null
+            this.mountedServerIds.clear()
+            try {
+              fs.unlinkSync(this.pidPath)
+            } catch {
+              // ignore
+            }
+            if (this.status.state === 'connected' && !this.isStopping) {
+              this.dumpLastLog(`unexpected exit code=${code ?? 'unknown'}`)
+              const now = Date.now()
+              this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < 60_000)
+              const ctx = this.lastStartContext
+              if (this.crashTimestamps.length < 2 && ctx) {
+                const attempt = this.crashTimestamps.length + 1
+                this.crashTimestamps.push(now)
+                this.emitStatus({
+                  state: 'reloading',
+                  error: undefined
+                })
+                this.crashRecoveryTimer = setTimeout(() => {
+                  this.crashRecoveryTimer = null
+                  void this.start(
+                    ctx.config,
+                    ctx.mainServer,
+                    ctx.gameServer,
+                    ctx.tunActive,
+                    ctx.allServers,
+                    {
+                      tunStackOverride: attempt >= 2 ? 'gvisor' : undefined,
+                      isRecovery: true
+                    }
+                  )
+                }, 800)
+                return
+              }
+
+              const reason = this.extractFatalReason()
+              this.emitStatus({
+                state: 'error',
+                startedAt: null,
+                error: reason
+                  ? `sing-box завершился неожиданно (код ${code ?? 'unknown'}): ${reason}`
+                  : `sing-box завершился неожиданно (код ${code ?? 'unknown'})`
+              })
+            }
+          }
+        })
+
+        // 3-step readiness gate: mixedPort -> Clash API /version -> 350ms survival check
+        const portOk = await this.waitForPort(this.activeMixedPort, tunActive ? 6000 : 4000)
+        if (!portOk) return false
+        const clashOk = await this.waitForClashReady(this.activeClashPort, this.clashSecret, 2500)
+        if (!clashOk) return false
+        await new Promise((r) => setTimeout(r, 350))
+        return this.child === proc && proc.exitCode === null
       }
 
-      const proc = spawn(binPath, ['run', '-c', this.configPath], {
-        cwd: path.dirname(binPath),
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe']
-      })
-      proc.on('error', (err) => {
-        this.pushLog(`spawn error: ${err.message}`)
-        if (this.child === proc) this.child = null
-      })
-      this.child = proc
-      if (proc.pid) {
-        fs.writeFileSync(this.pidPath, String(proc.pid), 'utf8')
-      }
-
-      proc.stdout?.on('data', (d: Buffer) => this.pushLog(d.toString('utf8')))
-      proc.stderr?.on('data', (d: Buffer) => this.pushLog(d.toString('utf8')))
-      proc.once('exit', (code) => {
-        if (this.child === proc) {
-          this.child = null
-          this.mountedServerIds.clear()
+      let ready = await tryLaunchSingBox(options?.tunStackOverride)
+      if (!ready && tunActive) {
+        this.dumpLastLog('initial TUN launch failed, retrying with fresh interface name + gvisor')
+        this.pushLog('[wdsk] TUN startup failed — retrying with fresh Wintun interface + gvisor...')
+        if (this.child && this.child.exitCode === null && !this.child.killed) {
           try {
-            fs.unlinkSync(this.pidPath)
+            this.child.kill('SIGKILL')
           } catch {
             // ignore
           }
-          if (this.status.state === 'connected') {
-            this.emitStatus({
-              state: 'error',
-              startedAt: null,
-              error: `sing-box завершился неожиданно (код ${code ?? 'unknown'})`
-            })
-          }
         }
-      })
+        this.child = null
+        await new Promise((r) => setTimeout(r, 500))
+        const freshTunName = `wdsk-tun-${crypto.randomBytes(2).toString('hex')}`
+        ready = await tryLaunchSingBox('gvisor', freshTunName)
+      }
 
-      // Wait until mixedPort accepts TCP connections (up to 4s)
-      const ready = await this.waitForPort(this.activeMixedPort, 4000)
       if (!ready) {
-        const tail = this.logs.slice(-4).join(' | ')
+        this.dumpLastLog('startup failed')
+        const tail = this.extractFatalReason()
         await this.stopInternal()
         return this.emitStatus({
           state: 'error',
@@ -680,14 +840,25 @@ export class SingBoxManager {
   }
 
   async stop(): Promise<CoreStatus> {
+    if (this.crashRecoveryTimer) {
+      clearTimeout(this.crashRecoveryTimer)
+      this.crashRecoveryTimer = null
+    }
+    this.crashTimestamps = []
+    this.lastStartContext = null
     return this.enqueue(async () => {
-      await this.stopInternal()
-      return this.emitStatus({
-        state: 'disconnected',
-        tunActive: false,
-        startedAt: null,
-        error: undefined
-      })
+      this.isStopping = true
+      try {
+        await this.stopInternal()
+        return this.emitStatus({
+          state: 'disconnected',
+          tunActive: false,
+          startedAt: null,
+          error: undefined
+        })
+      } finally {
+        this.isStopping = false
+      }
     })
   }
 
@@ -702,6 +873,9 @@ export class SingBoxManager {
         // ignore
       }
     }
+
+    const hadTun = this.lastSpawnHadTun
+    this.lastSpawnHadTun = false
 
     const proc = this.child
     this.child = null
@@ -734,6 +908,12 @@ export class SingBoxManager {
           }
         }, 2500)
       })
+    }
+
+    if (hadTun) {
+      // Remove any orphaned Unknown Wintun PnP device left behind by Windows TerminateProcess
+      await this.cleanupGhostWintunAdapters()
+      await new Promise((r) => setTimeout(r, 250))
     }
 
     try {

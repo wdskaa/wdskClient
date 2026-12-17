@@ -14,6 +14,9 @@ export interface GeneratedSingBoxInput {
   gameServer: ServerNode | null
   allServers?: ServerNode[]
   tunActive: boolean
+  enableTunIpv6?: boolean
+  tunStackOverride?: 'mixed' | 'system' | 'gvisor'
+  tunInterfaceName?: string
   clashSecret: string
   mixedPortOverride?: number
   clashApiPortOverride?: number
@@ -105,15 +108,34 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
 
   outbounds.push({ type: 'direct', tag: 'direct', udp_fragment: true })
 
-  const inbounds: Record<string, unknown>[] = [
-    {
-      type: 'mixed',
-      tag: 'mixed-in',
-      listen: '127.0.0.1',
-      listen_port: mixedPort,
-      set_system_proxy: false
-    }
-  ]
+  const routingMode = config.network.routingMode ?? 'hybrid'
+  const fullTunMode = tunActive && routingMode === 'tun'
+
+  // Put tun-in FIRST in inbounds so sing-box only opens mixed-in / Clash API AFTER wdsk-tun succeeds
+  const inbounds: Record<string, unknown>[] = []
+  if (tunActive) {
+    inbounds.push({
+      type: 'tun',
+      tag: 'tun-in',
+      interface_name: input.tunInterfaceName || 'wdsk-tun',
+      address: input.enableTunIpv6
+        ? ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
+        : ['172.19.0.1/30'],
+      mtu: config.network.tunMtu,
+      auto_route: true,
+      strict_route: fullTunMode,
+      stack: input.tunStackOverride ?? config.network.tunStack,
+      udp_timeout: '5m'
+    })
+  }
+
+  inbounds.push({
+    type: 'mixed',
+    tag: 'mixed-in',
+    listen: '127.0.0.1',
+    listen_port: mixedPort,
+    set_system_proxy: false
+  })
 
   // Drop-in compatibility ports (10808 SOCKS5 / 10809 HTTP) when Happ is not running,
   // so Antigravity, Chrome, Claude, and Zen Browser work seamlessly without reconfiguration
@@ -132,20 +154,6 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
       listen: '127.0.0.1',
       listen_port: input.compatHttpPort,
       set_system_proxy: false
-    })
-  }
-
-  if (tunActive) {
-    inbounds.push({
-      type: 'tun',
-      tag: 'tun-in',
-      interface_name: 'wdsk-tun',
-      address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
-      mtu: config.network.tunMtu,
-      auto_route: true,
-      strict_route: false,
-      stack: config.network.tunStack,
-      udp_timeout: '5m'
     })
   }
 
@@ -196,8 +204,7 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
     .filter((r) => r.enabled && r.action === 'block' && r.matchType === 'domain_keyword')
     .map((r) => r.pattern)
 
-  const routingMode = config.network.routingMode ?? 'hybrid'
-  const fullTunMode = tunActive && routingMode === 'tun'
+  // (routingMode & fullTunMode computed above for tun-in strict_route)
 
   const expandGameProcess = (name: string): string[] => {
     if (name.toLowerCase() === 'rocketleague.exe') {
@@ -274,6 +281,27 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
       process_path_regex: uniqueRegexes(appVpnProcessNames),
       outbound: 'proxy-main'
     })
+    const hasTelegramApp = appVpnProcessNames.some((n) => /telegram|ayugram|unigram/i.test(n))
+    if (hasTelegramApp) {
+      // Safety-net CIDR rule for official Telegram DC ranges in case Windows PID lookup misses an initial packet
+      rules.push({
+        inbound: ['tun-in'],
+        ip_cidr: [
+          '149.154.160.0/20',
+          '91.108.4.0/22',
+          '91.108.8.0/22',
+          '91.108.12.0/22',
+          '91.108.16.0/22',
+          '91.108.20.0/22',
+          '91.108.56.0/22',
+          '95.161.64.0/20',
+          '2001:b28:f23d::/48',
+          '2001:b28:f23f::/48',
+          '2001:67c:4e8::/48'
+        ],
+        outbound: 'proxy-main'
+      })
+    }
   }
   if (vpnSuffixes.length > 0) {
     rules.push({ domain_suffix: vpnSuffixes, outbound: 'proxy-main' })

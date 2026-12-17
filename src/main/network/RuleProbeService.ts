@@ -15,19 +15,16 @@ export interface ProbeEndpoint {
   label: string
 }
 
+const TELEGRAM_ENDPOINTS: ProbeEndpoint[] = [
+  { host: 'api.telegram.org', port: 443, httpPath: '/bot0/getMe', label: 'api.telegram.org' },
+  { host: 'zws2.web.telegram.org', port: 443, httpPath: '/', label: 'web.telegram.org' },
+  { host: 't.me', port: 443, httpPath: '/telegram', label: 't.me' }
+]
+
 const APP_PROBE_ENDPOINTS: Record<string, ProbeEndpoint[]> = {
-  'telegram.exe': [
-    { host: '149.154.167.51', port: 443, httpPath: null, label: 'Telegram DC2' },
-    { host: 'api.telegram.org', port: 443, httpPath: '/', label: 'api.telegram.org' }
-  ],
-  'ayugram.exe': [
-    { host: '149.154.167.51', port: 443, httpPath: null, label: 'Telegram DC2' },
-    { host: 'api.telegram.org', port: 443, httpPath: '/', label: 'api.telegram.org' }
-  ],
-  'unigram.exe': [
-    { host: '149.154.167.51', port: 443, httpPath: null, label: 'Telegram DC2' },
-    { host: 'api.telegram.org', port: 443, httpPath: '/', label: 'api.telegram.org' }
-  ],
+  'telegram.exe': TELEGRAM_ENDPOINTS,
+  'ayugram.exe': TELEGRAM_ENDPOINTS,
+  'unigram.exe': TELEGRAM_ENDPOINTS,
   'discord.exe': [{ host: 'discord.com', port: 443, httpPath: '/api/v9/experiments', label: 'discord.com' }],
   'discordptb.exe': [{ host: 'discord.com', port: 443, httpPath: '/api/v9/experiments', label: 'discord.com' }],
   'discordcanary.exe': [{ host: 'discord.com', port: 443, httpPath: '/api/v9/experiments', label: 'discord.com' }],
@@ -103,13 +100,8 @@ function probeViaProxy(
         return
       }
 
-      if (endpoint.httpPath === null) {
-        const latencyMs = Math.max(1, Math.round(performance.now() - started))
-        socket.destroy()
-        finish({ ok: true, latencyMs })
-        return
-      }
-
+      // Never resolve early on HTTP 200 CONNECT (sing-box responds optimistically in ~1ms before remote dial).
+      // Always perform real TLS handshake + HTTP GET (immediately destroying response on headers) for honest RTT.
       const tlsSock = tls.connect({
         socket,
         servername: net.isIP(endpoint.host) ? undefined : endpoint.host,
@@ -120,8 +112,8 @@ function probeViaProxy(
         {
           hostname: endpoint.host,
           port: endpoint.port,
-          path: endpoint.httpPath,
-          method: 'HEAD',
+          path: endpoint.httpPath || '/',
+          method: 'GET',
           headers: {
             Host: endpoint.host,
             'User-Agent': 'Mozilla/5.0',
@@ -131,7 +123,7 @@ function probeViaProxy(
         },
         (httpsRes) => {
           const latencyMs = Math.max(1, Math.round(performance.now() - started))
-          httpsRes.resume()
+          httpsRes.destroy()
           tlsSock.destroy()
           finish({ ok: true, latencyMs, statusCode: httpsRes.statusCode })
         }
@@ -339,6 +331,26 @@ export class RuleProbeService {
     const isRunning = runningSet.has(procName.toLowerCase())
     const diag = this.diagnostics.getLastReport()
     const isAdmin = diag ? diag.isAdmin : true
+    const isTelegram = /telegram|ayugram|unigram/i.test(procName)
+
+    if (isRunning) {
+      const deadPort = await this.winHelper
+        .detectDeadLoopbackProxy(procName, [st.mixedPort, 10808, 10809, 12081])
+        .catch(() => null)
+      if (deadPort !== null) {
+        const fixHint = isTelegram
+          ? 'отключите прокси в настройках самого Telegram (Настройки → Продвинутые настройки → Тип соединения → По умолчанию).'
+          : 'отключите встроенный локальный прокси в настройках этого приложения.'
+        return {
+          ok: false,
+          latencyMs: null,
+          via: 'direct',
+          target: `127.0.0.1:${deadPort}`,
+          warnings: [`Внутри приложения активен мёртвый прокси 127.0.0.1:${deadPort}`],
+          summary: `${procName} пытается подключиться к мёртвому локальному прокси 127.0.0.1:${deadPort} и не доходит до VPN — ${fixHint}`
+        }
+      }
+    }
 
     if (payload.action === 'vpn') {
       if (st.state !== 'connected') {
@@ -379,7 +391,6 @@ export class RuleProbeService {
         lastErr = res.error || 'таймаут'
       }
 
-      const isTelegram = /telegram|ayugram|unigram/i.test(procName)
       if (bestLatency !== null) {
         const extraHint =
           isTelegram && isRunning

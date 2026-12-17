@@ -10,10 +10,11 @@ describe('Country flag detection and RuleProbe helpers', () => {
     expect(detectCountryCode('Server 1', 'nl02.example.com')).toBe('NL')
   })
 
-  it('maps Telegram, Discord, Rocket League to dedicated endpoints and normalizes probe hosts', () => {
+  it('maps Telegram, Discord, Rocket League to real HTTPS endpoints and normalizes probe hosts', () => {
     const tg = resolveAppProbeTargets('telegram.exe')
-    expect(tg.some((e) => e.host === '149.154.167.51')).toBe(true)
-    expect(tg.some((e) => e.host === 'api.telegram.org')).toBe(true)
+    expect(tg.some((e) => e.host === 'api.telegram.org' && e.httpPath === '/bot0/getMe')).toBe(true)
+    expect(tg.some((e) => e.host === 'zws2.web.telegram.org')).toBe(true)
+    expect(tg.every((e) => e.httpPath !== null)).toBe(true)
 
     const dc = resolveAppProbeTargets('Discord.exe')
     expect(dc[0]?.host).toBe('discord.com')

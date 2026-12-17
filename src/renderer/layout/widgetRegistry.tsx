@@ -155,7 +155,12 @@ const ConnectStatusTextWidget: React.FC<{ widget: WidgetInstance }> = ({ widget 
       <div className="text-sm font-bold text-white wdsk-custom-text">{statusText}</div>
       <div className="text-xs font-mono text-slate-400 mt-0.5">{subtitleText}</div>
       {coreStatus.error && (
-        <div className="text-[11px] text-rose-400 mt-0.5 max-w-[210px] truncate">{coreStatus.error}</div>
+        <div
+          title={coreStatus.error}
+          className="text-[11px] text-rose-400 mt-1 max-w-[260px] line-clamp-2 break-words leading-tight"
+        >
+          {coreStatus.error}
+        </div>
       )}
     </div>
   )

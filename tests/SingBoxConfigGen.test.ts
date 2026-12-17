@@ -59,11 +59,11 @@ describe('SingBoxConfigGen', () => {
     expect(mixed.listen_port).toBe(12080)
 
     const tun = inbounds.find((i) => i.tag === 'tun-in')!
+    expect(inbounds[0].tag).toBe('tun-in')
     expect(tun.interface_name).toBe('wdsk-tun')
     expect(tun.mtu).toBe(1280)
     expect(tun.strict_route).toBe(false)
-    expect(Array.isArray(tun.address)).toBe(true)
-    expect((tun.address as string[]).some((a) => a.includes(':'))).toBe(true)
+    expect(tun.address).toEqual(['172.19.0.1/30'])
 
     const outbounds = cfg.outbounds as Array<Record<string, unknown>>
     expect(outbounds.some((o) => o.tag === 'node-nl-hy2' && o.udp_fragment === true)).toBe(true)
@@ -207,8 +207,15 @@ describe('SingBoxConfigGen', () => {
         Array.isArray(r.process_path_regex) &&
         (r.process_path_regex as string[]).some((rx) => rx.includes('Telegram\\.exe'))
     )
+    const tgCidrRule = route.rules.find(
+      (r) =>
+        r.outbound === 'proxy-main' &&
+        Array.isArray(r.ip_cidr) &&
+        (r.ip_cidr as string[]).includes('149.154.160.0/20')
+    )
     expect(gameRule).toBeTruthy()
     expect(appRule).toBeTruthy()
+    expect(tgCidrRule).toBeTruthy()
 
     if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
       const tmpFile = path.join(os.tmpdir(), `wdsk-test-split-${Date.now()}.json`)
