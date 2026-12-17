@@ -62,10 +62,19 @@ describe('SingBoxConfigGen', () => {
     expect(tun.interface_name).toBe('wdsk-tun')
     expect(tun.mtu).toBe(1280)
     expect(tun.strict_route).toBe(false)
+    expect(Array.isArray(tun.address)).toBe(true)
+    expect((tun.address as string[]).some((a) => a.includes(':'))).toBe(true)
 
     const outbounds = cfg.outbounds as Array<Record<string, unknown>>
-    expect(outbounds.some((o) => o.tag === 'proxy-main' && o.udp_fragment === true)).toBe(true)
-    expect(outbounds.some((o) => o.tag === 'proxy-game' && o.type === 'vless')).toBe(true)
+    expect(outbounds.some((o) => o.tag === 'node-nl-hy2' && o.udp_fragment === true)).toBe(true)
+    expect(outbounds.some((o) => o.tag === 'node-de-vless' && o.type === 'vless')).toBe(true)
+    const mainSel = outbounds.find((o) => o.tag === 'proxy-main')!
+    const gameSel = outbounds.find((o) => o.tag === 'proxy-game')!
+    expect(mainSel.type).toBe('selector')
+    expect(mainSel.default).toBe('node-nl-hy2')
+    expect(mainSel.interrupt_exist_connections).toBe(true)
+    expect(gameSel.type).toBe('selector')
+    expect(gameSel.default).toBe('node-de-vless')
 
     // Validate against real sing-box.exe binary if installed on this machine
     if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
@@ -132,7 +141,10 @@ describe('SingBoxConfigGen', () => {
 
     const route = cfg.route as { rules: Array<Record<string, unknown>> }
     const directBypass = route.rules.find(
-      (r) => r.outbound === 'direct' && Array.isArray(r.process_name) && r.process_name.includes('Discord.exe')
+      (r) =>
+        r.outbound === 'direct' &&
+        Array.isArray(r.process_path_regex) &&
+        (r.process_path_regex as string[]).some((rx) => rx.includes('Discord\\.exe'))
     )
     expect(directBypass).toBeTruthy()
     const fullTunFallback = route.rules.find(
@@ -184,12 +196,28 @@ describe('SingBoxConfigGen', () => {
 
     const route = cfg.route as { rules: Array<Record<string, unknown>> }
     const gameRule = route.rules.find(
-      (r) => r.outbound === 'proxy-game' && Array.isArray(r.process_name) && r.process_name.includes('RocketLeague.exe')
+      (r) =>
+        r.outbound === 'proxy-game' &&
+        Array.isArray(r.process_path_regex) &&
+        (r.process_path_regex as string[]).some((rx) => rx.includes('RocketLeague\\.exe'))
     )
     const appRule = route.rules.find(
-      (r) => r.outbound === 'proxy-main' && Array.isArray(r.process_name) && r.process_name.includes('Telegram.exe')
+      (r) =>
+        r.outbound === 'proxy-main' &&
+        Array.isArray(r.process_path_regex) &&
+        (r.process_path_regex as string[]).some((rx) => rx.includes('Telegram\\.exe'))
     )
     expect(gameRule).toBeTruthy()
     expect(appRule).toBeTruthy()
+
+    if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
+      const tmpFile = path.join(os.tmpdir(), `wdsk-test-split-${Date.now()}.json`)
+      fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2), 'utf8')
+      try {
+        execFileSync(DEFAULT_SINGBOX_PATH, ['check', '-c', tmpFile], { windowsHide: true })
+      } finally {
+        fs.unlinkSync(tmpFile)
+      }
+    }
   })
 })

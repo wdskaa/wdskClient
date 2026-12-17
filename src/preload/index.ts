@@ -38,7 +38,9 @@ const api: WdskApi = {
     upsertAppRule: (rule) => ipcRenderer.invoke('routing:upsertApp', rule),
     deleteAppRule: (id) => ipcRenderer.invoke('routing:deleteApp', id),
     forceSyncAll: () => ipcRenderer.invoke('routing:forceSync'),
-    getLiveConnections: () => ipcRenderer.invoke('routing:getLiveConnections')
+    getLiveConnections: () => ipcRenderer.invoke('routing:getLiveConnections'),
+    probeDomain: (payload) => ipcRenderer.invoke('routing:probeDomain', payload),
+    probeApp: (payload) => ipcRenderer.invoke('routing:probeApp', payload)
   },
   speedtest: {
     runFull: (options) => ipcRenderer.invoke('speedtest:run', options),

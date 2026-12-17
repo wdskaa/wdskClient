@@ -13,6 +13,7 @@ import { NetworkGuardService } from './network/NetworkGuardService'
 import { SpeedtestService } from './network/SpeedtestService'
 import { TunnelWatchdogService } from './network/TunnelWatchdogService'
 import { PanicResetService } from './network/PanicResetService'
+import { RuleProbeService } from './network/RuleProbeService'
 import { SubscriptionScheduler } from './core/SubscriptionScheduler'
 import { WinHelperBridge } from './system/WinHelperBridge'
 import { ProcessWatcher } from './system/ProcessWatcher'
@@ -207,6 +208,7 @@ void app.whenReady().then(async () => {
   diagnostics.setSanitizedMediaCount(store.getSanitizedMediaCount())
 
   let watchdogRef: TunnelWatchdogService | null = null
+  let processWatcherRef: ProcessWatcher | null = null
 
   const telemetry = new TelemetryService(
     (tick) => emit('telemetry:tick', tick),
@@ -253,7 +255,23 @@ void app.whenReady().then(async () => {
       servers.find((s) => s.udpGameSafe) ??
       null
 
-    const st = await singBox.start(cfg, mainServer, gameServer, forceTun)
+    const effectiveTun =
+      forceTun !== undefined
+        ? forceTun
+        : cfg.network.routingMode === 'tun' ||
+          cfg.network.tunEnabled ||
+          Boolean(processWatcherRef?.isAppOrGameActive())
+
+    const diagReport = diagnostics.getLastReport()
+    if (effectiveTun && diagReport && !diagReport.isAdmin) {
+      emit('app:notice', {
+        level: 'warn',
+        title: 'Для TUN нужны права администратора',
+        message: 'Запустите wdskClient от имени администратора — иначе перехват приложений (Telegram, игры и т.д.) не сможет создать TUN-адаптер.'
+      })
+    }
+
+    const st = await singBox.start(cfg, mainServer, gameServer, effectiveTun, servers)
     if (st.state === 'connected') {
       telemetry.start(st.mixedPort, st.clashApiPort, singBox.getClashSecret())
       routingSync.syncZenPac(cfg, st.mixedPort)
@@ -264,6 +282,31 @@ void app.whenReady().then(async () => {
     return st
   }
 
+  const hotSwitchOrReload = async (
+    role: 'main' | 'game',
+    serverId: string,
+    forceTun?: boolean
+  ) => {
+    const cur = singBox.getStatus()
+    const cfg = store.getConfig()
+    if (
+      cur.state === 'connected' &&
+      cur.mode === 'core' &&
+      (forceTun === undefined || forceTun === cur.tunActive)
+    ) {
+      const syncGame = role === 'main' && !cfg.defaultGameServerId
+      const res = await singBox.hotSwitchServer(role, serverId, syncGame)
+      if (res.swapped) {
+        watchdogRef?.bumpEpoch()
+        if (role === 'main') {
+          telemetry.onHotSwapped()
+        }
+        return res.status
+      }
+    }
+    return connectOrReload(forceTun)
+  }
+
   const watchdog = new TunnelWatchdogService({
     getConfig: () => store.getConfig(),
     getServers: () => store.getServers(),
@@ -272,7 +315,7 @@ void app.whenReady().then(async () => {
     selectAndReconnect: async (serverId: string) => {
       const nextCfg = store.patchConfig({ activeMainServerId: serverId, mode: 'core' })
       emit('config:updated', nextCfg)
-      return connectOrReload()
+      return hotSwitchOrReload('main', serverId)
     },
     emitNotice: (notice) => emit('app:notice', notice)
   })
@@ -287,10 +330,17 @@ void app.whenReady().then(async () => {
     () => store.getConfig().zapret.serviceName
   )
 
-  const subscriptionScheduler = new SubscriptionScheduler(store, (servers, nextCfg) => {
-    emit('servers:updated', servers)
-    emit('config:updated', nextCfg)
-  })
+  const subscriptionScheduler = new SubscriptionScheduler(
+    store,
+    (servers, nextCfg) => {
+      emit('servers:updated', servers)
+      emit('config:updated', nextCfg)
+    },
+    () => {
+      const st = singBox.getStatus()
+      return st.state === 'connected' ? st.mixedPort : undefined
+    }
+  )
 
   const handleHotkeyAction = (action: HotkeyAction): void => {
     void (async () => {
@@ -344,7 +394,7 @@ void app.whenReady().then(async () => {
             message: `Выбран сервер: ${displayName}`
           })
           if (singBox.getStatus().state === 'connected') {
-            await connectOrReload()
+            await hotSwitchOrReload('main', nextSrv.id)
           }
           return
         }
@@ -399,6 +449,15 @@ void app.whenReady().then(async () => {
       return nextCfg
     },
     connectOrReload: (forceTun) => connectOrReload(forceTun),
+    hotSwitchServer: async (role, serverId) => {
+      const cfg = store.getConfig()
+      const res = await singBox.hotSwitchServer(role, serverId, role === 'main' && !cfg.defaultGameServerId)
+      if (res.swapped && role === 'main') {
+        watchdog.bumpEpoch()
+        telemetry.onHotSwapped()
+      }
+      return res
+    },
     disconnect: async () => {
       watchdog.bumpEpoch()
       telemetry.stop()
@@ -421,6 +480,8 @@ void app.whenReady().then(async () => {
         })
     }
   )
+  processWatcherRef = processWatcher
+  const ruleProbe = new RuleProbeService(() => singBox.getStatus(), winHelper, diagnostics)
 
   // Handle wdsk-media://local/?path=... safely (block UNC, require local file, sandbox SVG)
   const ALLOWED_MEDIA_EXTS = new Set([
@@ -490,9 +551,12 @@ void app.whenReady().then(async () => {
     hotkeyManager,
     diagnostics,
     trayWindowManager,
+    ruleProbe,
+    processWatcher,
     getWindow: () => mainWindow,
     emit,
-    connectOrReload
+    connectOrReload,
+    hotSwitchOrReload
   })
 
   const startMinimized = process.argv.includes('--minimized')

@@ -259,17 +259,26 @@ export class RoutingSyncService {
         }
       })
 
-      server.once('error', (err) => {
-        reject(err)
-      })
-
-      server.listen(0, '127.0.0.1', () => {
+      server.once('listening', () => {
         const addr = server.address() as AddressInfo | null
         this.pacServer = server
         this.pacPort = addr?.port ?? 0
         server.unref()
         resolve(this.pacPort)
       })
+
+      const tryListen = (port: number): void => {
+        server.once('error', (err: NodeJS.ErrnoException) => {
+          if (port !== 0 && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+            tryListen(0)
+            return
+          }
+          reject(err)
+        })
+        server.listen(port, '127.0.0.1')
+      }
+
+      tryListen(12081)
     })
   }
 

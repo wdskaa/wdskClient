@@ -19,13 +19,15 @@ import {
   Siren,
   Gamepad2,
   ArrowRight,
-  X
+  X,
+  Loader2
 } from 'lucide-react'
 import type { WidgetInstance } from '../../shared/types/layout'
 import type { ServerGroup, ServerNode } from '../../shared/types/server'
 import type { AppRoutingAction, DomainAction, GameAppRule } from '../../shared/types/routing'
+import type { RuleProbeResult } from '../../shared/types/ipc'
 import type { GuardMode } from '../../shared/types/config'
-import { useAppStore } from '../store/useAppStore'
+import { getActiveProfile, useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
 import { TogglePill } from '../components/common/TogglePill'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
@@ -287,7 +289,17 @@ export const ServersListWidget: React.FC<{ widget: WidgetInstance }> = ({ widget
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
 
   const groups = config.serverGroups ?? []
-  const groupedIds = new Set(groups.flatMap((g) => g.serverIds))
+  const activeProfile = getActiveProfile(config)
+  const mountedGroupIds = new Set(
+    activeProfile.tabs.servers.widgets
+      .filter((w) => w.type === 'server-group' && w.props?.groupId)
+      .map((w) => w.props!.groupId as string)
+  )
+  // Exclude only servers belonging to groups that are actually mounted on the Servers tab,
+  // so servers can never vanish into an unmounted/orphaned group!
+  const groupedIds = new Set(
+    groups.filter((g) => mountedGroupIds.has(g.id)).flatMap((g) => g.serverIds)
+  )
   const ungroupedServers = servers.filter((s) => !groupedIds.has(s.id))
 
   if (servers.length === 0) {
@@ -511,10 +523,67 @@ export const RulesAddFormWidget: React.FC<{ widget: WidgetInstance }> = ({ widge
   )
 }
 
+const RuleProbeButton: React.FC<{
+  busy: boolean
+  result?: RuleProbeResult
+  title: string
+  onClick: () => void
+}> = ({ busy, result, title, onClick }) => {
+  const toneClass = busy
+    ? 'bg-white/10 text-slate-200 border-white/20'
+    : result
+      ? result.ok
+        ? (result.latencyMs ?? 0) > 250
+          ? 'bg-amber-500/15 text-amber-300 border-amber-400/35 hover:bg-amber-500/25'
+          : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35 hover:bg-emerald-500/25'
+        : 'bg-rose-500/15 text-rose-300 border-rose-400/35 hover:bg-rose-500/25'
+      : 'bg-white/[0.06] text-slate-300 border-white/12 hover:bg-white/14 hover:text-amber-300 hover:border-amber-400/35'
+
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={onClick}
+      title={result ? `${result.summary} (нажмите для повтора)` : title}
+      className={`h-5 px-1.5 rounded-md border font-mono text-[10px] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 ${toneClass}`}
+    >
+      {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Zap className="w-3 h-3" />}
+      {!busy && result && (
+        <span>{result.ok ? (result.latencyMs !== null ? `${result.latencyMs}ms` : 'OK') : 'ERR'}</span>
+      )}
+    </button>
+  )
+}
+
 export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }) => {
   const config = useAppStore((s) => s.config)
   const patchConfig = useAppStore((s) => s.patchConfig)
   const showNotice = useAppStore((s) => s.showNotice)
+  const [probingIds, setProbingIds] = useState<Record<string, boolean>>({})
+  const [probeResults, setProbeResults] = useState<Record<string, RuleProbeResult>>({})
+
+  const handleProbeDomain = async (rule: (typeof config.domainRules)[number]): Promise<void> => {
+    setProbingIds((prev) => ({ ...prev, [rule.id]: true }))
+    try {
+      const res = await window.wdsk.routing.probeDomain({
+        pattern: rule.pattern,
+        matchType: rule.matchType,
+        action: rule.action
+      })
+      setProbeResults((prev) => ({ ...prev, [rule.id]: res }))
+      const warnText = res.warnings?.length ? ` (${res.warnings.join('; ')})` : ''
+      showNotice(
+        res.ok ? `Пинг ${rule.pattern}: работает` : `Пинг ${rule.pattern}: нет ответа`,
+        `${res.summary}${warnText}`,
+        res.ok ? 'info' : 'warning'
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка проверки'
+      showNotice(`Пинг ${rule.pattern}: ошибка`, msg, 'warning')
+    } finally {
+      setProbingIds((prev) => ({ ...prev, [rule.id]: false }))
+    }
+  }
 
   const badgeMap: Record<DomainAction, string> = {
     vpn: 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35',
@@ -544,6 +613,12 @@ export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ w
               {r.note && <div className="text-[11px] text-slate-400 truncate">{r.note}</div>}
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              <RuleProbeButton
+                busy={Boolean(probingIds[r.id])}
+                result={probeResults[r.id]}
+                title={`Проверить доступность ${r.pattern}`}
+                onClick={() => void handleProbeDomain(r)}
+              />
               <span className={`text-[10px] px-1.5 py-0.5 rounded-md border font-mono ${badgeMap[r.action]}`}>
                 {r.action === 'direct_zapret' ? 'ZAPRET' : r.action.toUpperCase()}
               </span>
@@ -590,6 +665,30 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
   const [appExe, setAppExe] = useState('')
   const [appDisplay, setAppDisplay] = useState('')
   const [appAction, setAppAction] = useState<AppRoutingAction>('vpn')
+  const [probingApps, setProbingApps] = useState<Record<string, boolean>>({})
+  const [appProbeResults, setAppProbeResults] = useState<Record<string, RuleProbeResult>>({})
+
+  const handleProbeApp = async (app: (typeof config.appTunRules)[number]): Promise<void> => {
+    const action: AppRoutingAction = app.action ?? 'vpn'
+    setProbingApps((prev) => ({ ...prev, [app.id]: true }))
+    try {
+      const res = await window.wdsk.routing.probeApp({ processName: app.processName, action })
+      setAppProbeResults((prev) => ({ ...prev, [app.id]: res }))
+      const warnSuffix = res.warnings?.length ? ` · ${res.warnings.join(' · ')}` : ''
+      showNotice(
+        res.ok ? `Пинг ${app.displayName}: работает` : `Пинг ${app.displayName}: проблема`,
+        `${res.summary}${warnSuffix}`,
+        res.ok && !res.warnings?.some((w) => w.includes('TUN сейчас не активен') || w.includes('прав администратора'))
+          ? 'info'
+          : 'warning'
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка проверки'
+      showNotice(`Пинг ${app.displayName}: ошибка`, msg, 'warning')
+    } finally {
+      setProbingApps((prev) => ({ ...prev, [app.id]: false }))
+    }
+  }
 
   const handlePickExe = async (): Promise<void> => {
     const p = await window.wdsk.config.pickMediaFile('exe')
@@ -692,6 +791,12 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                <RuleProbeButton
+                  busy={Boolean(probingApps[app.id])}
+                  result={appProbeResults[app.id]}
+                  title={`Проверить доступность ${app.displayName} (${app.processName})`}
+                  onClick={() => void handleProbeApp(app)}
+                />
                 <button
                   type="button"
                   title="Нажмите, чтобы переключить VPN ↔ Напрямую / Zapret"
@@ -749,6 +854,27 @@ export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ wi
 
   const [gameExe, setGameExe] = useState('')
   const [gameDisplay, setGameDisplay] = useState('')
+  const [probingGames, setProbingGames] = useState<Record<string, boolean>>({})
+  const [gameProbeResults, setGameProbeResults] = useState<Record<string, RuleProbeResult>>({})
+
+  const handleProbeGame = async (game: GameAppRule): Promise<void> => {
+    setProbingGames((prev) => ({ ...prev, [game.id]: true }))
+    try {
+      const res = await window.wdsk.routing.probeApp({ processName: game.processName, action: 'vpn' })
+      setGameProbeResults((prev) => ({ ...prev, [game.id]: res }))
+      const warnSuffix = res.warnings?.length ? ` · ${res.warnings.join(' · ')}` : ''
+      showNotice(
+        res.ok ? `Пинг ${game.displayName}: работает` : `Пинг ${game.displayName}: проблема`,
+        `${res.summary}${warnSuffix}`,
+        res.ok ? 'info' : 'warning'
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка проверки'
+      showNotice(`Пинг ${game.displayName}: ошибка`, msg, 'warning')
+    } finally {
+      setProbingGames((prev) => ({ ...prev, [game.id]: false }))
+    }
+  }
 
   const gameRules = config.gameRules ?? []
   const gameServer = config.defaultGameServerId
@@ -983,6 +1109,12 @@ export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ wi
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  <RuleProbeButton
+                    busy={Boolean(probingGames[game.id])}
+                    result={gameProbeResults[game.id]}
+                    title={`Проверить доступность ${game.displayName}`}
+                    onClick={() => void handleProbeGame(game)}
+                  />
                   <span className="text-[10px] px-1.5 py-0.5 rounded-md border font-mono bg-purple-500/20 text-purple-200 border-purple-400/45">
                     GAME VPN
                   </span>

@@ -235,7 +235,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!appStoreListenersAttached) {
       appStoreListenersAttached = true
       window.wdsk.onEvent('core:state', (st) =>
-        set((s) => ({ coreStatus: st, exitIp: st.state === 'disconnected' ? null : s.exitIp }))
+        set((s) => ({
+          coreStatus: st,
+          exitIp:
+            st.state === 'disconnected' || st.state === 'connecting' || st.state === 'reloading'
+              ? null
+              : s.exitIp
+        }))
       )
       window.wdsk.onEvent('telemetry:ip', (ip) => set({ exitIp: ip }))
       window.wdsk.onEvent('config:updated', (nextRawCfg) => {
@@ -375,7 +381,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.wdsk.config.get(),
       window.wdsk.servers.list()
     ])
-    set({ config: normalizeConfig(config), servers })
+    const normalized = normalizeConfig(config)
+    set({ config: normalized, servers })
+    if (normalized.ungroupedServersCollapsed) {
+      await get().patchConfig({ ungroupedServersCollapsed: false })
+    }
   },
 
   upsertJsonServer: async (payload) => {
@@ -403,6 +413,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const servers = await window.wdsk.servers.upsertJsonServer(payload)
       const config = normalizeConfig(await window.wdsk.config.get())
       set({ config, servers })
+      if (!payload.id && config.ungroupedServersCollapsed) {
+        await get().patchConfig({ ungroupedServersCollapsed: false })
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       if (/уже добавлен/i.test(msg)) {

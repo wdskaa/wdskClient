@@ -190,10 +190,14 @@ const ActiveServerInfoWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }
 
   const custom = activeServer ? config.serverCustomizations?.[activeServer.id] : undefined
   const displayName = widget.customTitle || custom?.customName || activeServer?.name || 'Сервер не выбран'
+  const serverFlag =
+    activeServer?.countryCode && activeServer.countryCode !== 'UN'
+      ? activeServer.countryCode
+      : undefined
   const flagCode =
-    coreStatus.state === 'connected' && exitIp?.countryCode
-      ? exitIp.countryCode
-      : activeServer?.countryCode
+    config.mode === 'happ-bridge'
+      ? exitIp?.countryCode ?? 'UN'
+      : serverFlag ?? exitIp?.countryCode ?? 'UN'
 
   return (
     <GlassCard className="w-full h-full p-3.5 flex items-center gap-3 overflow-hidden">

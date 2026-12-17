@@ -195,10 +195,12 @@ export const TrayPopupApp: React.FC = () => {
   const isTransitioning =
     connectBusy || coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
   const routingMode: RoutingMode = config.network?.routingMode ?? 'hybrid'
+  const serverFlag =
+    activeSrv?.countryCode && activeSrv.countryCode !== 'UN' ? activeSrv.countryCode : undefined
   const displayFlagCode =
-    isConnected && exitIp?.countryCode && exitIp.countryCode !== 'UN'
-      ? exitIp.countryCode
-      : activeSrv?.countryCode ?? 'UN'
+    config.mode === 'happ-bridge'
+      ? exitIp?.countryCode ?? 'UN'
+      : serverFlag ?? (isConnected && exitIp?.countryCode ? exitIp.countryCode : 'UN')
 
   const handleToggleConnect = async (): Promise<void> => {
     if (isTransitioning) return

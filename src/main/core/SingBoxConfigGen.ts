@@ -2,10 +2,17 @@ import type { AppConfig } from '../../shared/types/config'
 import type { ServerNode } from '../../shared/types/server'
 import { expandWithCompanionDomains } from '../network/RoutingSyncService'
 
+export const MAX_HOT_SWAP_SERVERS = 64
+
+export function serverOutboundTag(serverId: string): string {
+  return `node-${serverId}`
+}
+
 export interface GeneratedSingBoxInput {
   config: AppConfig
   mainServer: ServerNode | null
   gameServer: ServerNode | null
+  allServers?: ServerNode[]
   tunActive: boolean
   clashSecret: string
   mixedPortOverride?: number
@@ -15,38 +22,88 @@ export interface GeneratedSingBoxInput {
 }
 
 export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<string, unknown> {
-  const { config, mainServer, gameServer, tunActive, clashSecret } = input
+  const { config, mainServer, gameServer, allServers, tunActive, clashSecret } = input
   const mixedPort = input.mixedPortOverride ?? config.network.mixedPort
   const clashApiPort = input.clashApiPortOverride ?? config.network.clashApiPort
 
-  const mainOutbound: Record<string, unknown> =
-    config.mode === 'happ-bridge'
-      ? {
-          type: 'socks',
-          tag: 'proxy-main',
-          server: '127.0.0.1',
-          server_port: config.network.happSocksPort,
-          version: '5',
-          udp_fragment: true
-        }
-      : {
-          ...(mainServer?.outboundSpec ?? { type: 'direct' }),
-          tag: 'proxy-main',
-          udp_fragment: true
-        }
+  const outbounds: Record<string, unknown>[] = []
+  let gameOutboundTag = 'proxy-main'
 
-  const hasSeparateGameOutbound = Boolean(
-    gameServer && config.mode === 'core' && gameServer.id !== mainServer?.id
-  )
-  const gameOutboundTag = hasSeparateGameOutbound ? 'proxy-game' : 'proxy-main'
+  if (config.mode === 'happ-bridge') {
+    outbounds.push({
+      type: 'socks',
+      tag: 'proxy-main',
+      server: '127.0.0.1',
+      server_port: config.network.happSocksPort,
+      version: '5',
+      udp_fragment: true
+    })
+  } else {
+    // Collect unique mountable servers: mainServer & gameServer first, then remaining nodes up to cap
+    const mountedNodes: ServerNode[] = []
+    const seenIds = new Set<string>()
+    const tryAddNode = (srv: ServerNode | null | undefined): void => {
+      if (!srv || !srv.id || seenIds.has(srv.id)) return
+      if (!srv.outboundSpec || typeof srv.outboundSpec !== 'object') return
+      const specType = (srv.outboundSpec as Record<string, unknown>).type
+      if (typeof specType !== 'string' || !specType) return
+      seenIds.add(srv.id)
+      mountedNodes.push(srv)
+    }
 
-  const outbounds: Record<string, unknown>[] = [
-    mainOutbound,
-    ...(hasSeparateGameOutbound && gameServer
-      ? [{ ...gameServer.outboundSpec, tag: 'proxy-game', udp_fragment: true }]
-      : []),
-    { type: 'direct', tag: 'direct', udp_fragment: true }
-  ]
+    tryAddNode(mainServer)
+    tryAddNode(gameServer)
+    if (Array.isArray(allServers)) {
+      for (const srv of allServers) {
+        if (mountedNodes.length >= MAX_HOT_SWAP_SERVERS) break
+        tryAddNode(srv)
+      }
+    }
+
+    if (mountedNodes.length > 0) {
+      const nodeTags: string[] = []
+      for (const srv of mountedNodes) {
+        const tag = serverOutboundTag(srv.id)
+        nodeTags.push(tag)
+        outbounds.push({
+          ...srv.outboundSpec,
+          tag,
+          udp_fragment: true
+        })
+      }
+
+      const defaultMainTag =
+        mainServer && seenIds.has(mainServer.id) ? serverOutboundTag(mainServer.id) : nodeTags[0]
+      const defaultGameTag =
+        gameServer && seenIds.has(gameServer.id) ? serverOutboundTag(gameServer.id) : defaultMainTag
+
+      outbounds.push({
+        type: 'selector',
+        tag: 'proxy-main',
+        outbounds: nodeTags,
+        default: defaultMainTag,
+        interrupt_exist_connections: true
+      })
+
+      outbounds.push({
+        type: 'selector',
+        tag: 'proxy-game',
+        outbounds: nodeTags,
+        default: defaultGameTag,
+        interrupt_exist_connections: true
+      })
+
+      gameOutboundTag = 'proxy-game'
+    } else {
+      outbounds.push({
+        type: 'direct',
+        tag: 'proxy-main',
+        udp_fragment: true
+      })
+    }
+  }
+
+  outbounds.push({ type: 'direct', tag: 'direct', udp_fragment: true })
 
   const inbounds: Record<string, unknown>[] = [
     {
@@ -83,7 +140,7 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
       type: 'tun',
       tag: 'tun-in',
       interface_name: 'wdsk-tun',
-      address: ['172.19.0.1/30'],
+      address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
       mtu: config.network.tunMtu,
       auto_route: true,
       strict_route: false,
@@ -153,6 +210,14 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
     return [name]
   }
 
+  const toWinProcessRegex = (name: string): string => {
+    const escaped = name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return `(?i)(?:^|[\\\\/])${escaped}$`
+  }
+
+  const uniqueRegexes = (names: string[]): string[] =>
+    Array.from(new Set(names.filter((n) => n.trim().length > 0).map((n) => toWinProcessRegex(n))))
+
   // Выделенные игры (список в блоке «Игровой сервер») -> идут через игровой сервер (proxy-game)
   const gameProcessNames = (config.gameRules ?? [])
     .filter((r) => r.enabled)
@@ -175,16 +240,14 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
       ? [
           {
             inbound: ['tun-in'],
-            process_name: Array.from(
-              new Set([
-                'Happ.exe',
-                'xray.exe',
-                'sing-box.exe',
-                'winws.exe',
-                'wdskClient.exe',
-                ...directProcessNames
-              ])
-            ),
+            process_path_regex: uniqueRegexes([
+              'Happ.exe',
+              'xray.exe',
+              'sing-box.exe',
+              'winws.exe',
+              'wdskClient.exe',
+              ...directProcessNames
+            ]),
             outbound: 'direct'
           }
         ]
@@ -201,14 +264,14 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   if (tunActive && gameProcessNames.length > 0) {
     rules.push({
       inbound: ['tun-in'],
-      process_name: Array.from(new Set(gameProcessNames)),
+      process_path_regex: uniqueRegexes(gameProcessNames),
       outbound: gameOutboundTag
     })
   }
   if (tunActive && appVpnProcessNames.length > 0) {
     rules.push({
       inbound: ['tun-in'],
-      process_name: Array.from(new Set(appVpnProcessNames)),
+      process_path_regex: uniqueRegexes(appVpnProcessNames),
       outbound: 'proxy-main'
     })
   }
@@ -237,7 +300,7 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   if (directSuffixes.length > 0) dnsRules.push({ domain_suffix: directSuffixes, server: 'dns-local' })
   if (directExact.length > 0) dnsRules.push({ domain: directExact, server: 'dns-local' })
   if (directProcessNames.length > 0) {
-    dnsRules.push({ process_name: Array.from(new Set(directProcessNames)), server: 'dns-local' })
+    dnsRules.push({ process_path_regex: uniqueRegexes(directProcessNames), server: 'dns-local' })
   }
   if (vpnSuffixes.length > 0) dnsRules.push({ domain_suffix: vpnSuffixes, server: 'dns-remote' })
   if (vpnExact.length > 0) dnsRules.push({ domain: vpnExact, server: 'dns-remote' })
@@ -245,7 +308,7 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   const allTunRemoteDnsProcesses = Array.from(new Set([...gameProcessNames, ...appVpnProcessNames]))
   if (tunActive && allTunRemoteDnsProcesses.length > 0) {
     dnsRules.push({
-      process_name: allTunRemoteDnsProcesses,
+      process_path_regex: uniqueRegexes(allTunRemoteDnsProcesses),
       server: 'dns-remote'
     })
   }

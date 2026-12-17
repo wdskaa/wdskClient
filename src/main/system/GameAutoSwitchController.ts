@@ -17,6 +17,7 @@ export interface GameAutoSwitchDeps {
   getStatus: () => CoreStatus
   setActiveMainServer: (serverId: string | null) => AppConfig
   connectOrReload: (forceTun?: boolean) => Promise<CoreStatus>
+  hotSwitchServer?: (role: 'main' | 'game', serverId: string) => Promise<{ swapped: boolean; status: CoreStatus }>
   disconnect: () => Promise<void>
   emitGameDetected: (ev: { processName: string; active: boolean; tunSwitched: boolean }) => void
   emitNotice: (notice: PushEventMap['app:notice']) => void
@@ -106,7 +107,14 @@ export class GameAutoSwitchController {
         })
 
         if (needsReconnect) {
-          await this.deps.connectOrReload(desiredTun)
+          let hotSwapped = false
+          if (isCurrentlyActive && st.tunActive === desiredTun && needsServerChange && this.deps.hotSwitchServer) {
+            const res = await this.deps.hotSwitchServer('main', gameSrv.id)
+            hotSwapped = res.swapped
+          }
+          if (!hotSwapped) {
+            await this.deps.connectOrReload(desiredTun)
+          }
         }
 
         this.deps.emitNotice({
@@ -149,7 +157,14 @@ export class GameAutoSwitchController {
       })
 
       if (snap.wasConnected) {
-        await this.deps.connectOrReload(normalTun)
+        let hotSwapped = false
+        if (st.state === 'connected' && st.tunActive === normalTun && restoreServerId && this.deps.hotSwitchServer) {
+          const res = await this.deps.hotSwitchServer('main', restoreServerId)
+          hotSwapped = res.swapped
+        }
+        if (!hotSwapped) {
+          await this.deps.connectOrReload(normalTun)
+        }
         this.deps.emitNotice({
           level: 'info',
           title: `Игра закрыта (${processName})`,

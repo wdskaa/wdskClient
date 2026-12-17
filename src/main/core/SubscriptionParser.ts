@@ -1,26 +1,53 @@
 import crypto from 'crypto'
-import type { ProxyProtocol, ServerNode, SubscriptionMeta, SubscriptionTraffic } from '../../shared/types/server'
+import http from 'http'
+import https from 'https'
+import tls from 'tls'
+import type { AppConfig } from '../../shared/types/config'
+import type { ProxyProtocol, ServerGroup, ServerNode, SubscriptionMeta, SubscriptionTraffic } from '../../shared/types/server'
 
 const COUNTRY_HINTS: Array<[RegExp, string]> = [
-  [/🇳🇱|нидерланд|netherland|\bnl\b|amsterdam/i, 'NL'],
-  [/🇩🇪|герман|german|\bde\b|frankfurt|nuremberg|munich/i, 'DE'],
-  [/🇵🇱|польш|poland|\bpl\b|warsaw|gdansk/i, 'PL'],
-  [/🇫🇮|финлянд|finland|\bfi\b|helsinki/i, 'FI'],
-  [/🇬🇧|британ|великобрит|\bgb\b|\buk\b|london|manchester/i, 'GB'],
-  [/🇺🇸|сша|америк|\bus\b|\busa\b|new york|kansas|dallas/i, 'US'],
-  [/🇷🇺|росси|russia|\bru\b|moscow/i, 'RU'],
-  [/🇫🇷|франц|france|\bfr\b|paris/i, 'FR'],
-  [/🇸🇪|швец|sweden|\bse\b|stockholm/i, 'SE'],
-  [/🇨🇭|швейцар|switzerland|\bch\b|zurich/i, 'CH'],
-  [/🇹🇷|турц|turkey|\btr\b|istanbul/i, 'TR'],
-  [/🇸🇬|сингапур|singapore|\bsg\b/i, 'SG'],
-  [/🇯🇵|япон|japan|\bjp\b|tokyo/i, 'JP']
+  [/🇳🇱|нидерланд|голланди|netherland|holland|amsterdam|(?:^|[^a-z])nl(?=$|[^a-z])/i, 'NL'],
+  [/🇩🇪|герман|german|frankfurt|nuremberg|munich|berlin|(?:^|[^a-z])de(?=$|[^a-z])/i, 'DE'],
+  [/🇵🇱|польш|poland|warsaw|gdansk|(?:^|[^a-z])pl(?=$|[^a-z])/i, 'PL'],
+  [/🇫🇮|финлянд|finland|helsinki|(?:^|[^a-z])fi(?=$|[^a-z])/i, 'FI'],
+  [/🇨🇿|чехи|czech|prague|(?:^|[^a-z])cz(?=$|[^a-z])/i, 'CZ'],
+  [/🇬🇧|британ|великобрит|england|london|manchester|(?:^|[^a-z])(?:gb|uk)(?=$|[^a-z])/i, 'GB'],
+  [/🇺🇸|сша|америк|united states|new york|kansas|dallas|ashburn|miami|seattle|los angeles|(?:^|[^a-z])(?:us|usa)(?=$|[^a-z])/i, 'US'],
+  [/🇷🇺|росси|russia|moscow|spb|(?:^|[^a-z])ru(?=$|[^a-z])/i, 'RU'],
+  [/🇫🇷|франц|france|paris|marseille|(?:^|[^a-z])fr(?=$|[^a-z])/i, 'FR'],
+  [/🇸🇪|швец|sweden|stockholm|(?:^|[^a-z])se(?=$|[^a-z])/i, 'SE'],
+  [/🇨🇭|швейцар|switzerland|zurich|geneva|(?:^|[^a-z])ch(?=$|[^a-z])/i, 'CH'],
+  [/🇹🇷|турц|turkey|istanbul|ankara|(?:^|[^a-z])tr(?=$|[^a-z])/i, 'TR'],
+  [/🇸🇬|сингапур|singapore|(?:^|[^a-z])sg(?=$|[^a-z])/i, 'SG'],
+  [/🇯🇵|япон|japan|tokyo|osaka|(?:^|[^a-z])jp(?=$|[^a-z])/i, 'JP'],
+  [/🇰🇿|казахстан|kazakhstan|almaty|astana|(?:^|[^a-z])kz(?=$|[^a-z])/i, 'KZ'],
+  [/🇺🇦|украин|ukraine|kyiv|kiev|(?:^|[^a-z])ua(?=$|[^a-z])/i, 'UA'],
+  [/🇦🇹|австри|austria|vienna|(?:^|[^a-z])at(?=$|[^a-z])/i, 'AT'],
+  [/🇮🇹|итали|italy|milan|rome|(?:^|[^a-z])it(?=$|[^a-z])/i, 'IT'],
+  [/🇪🇸|испан|spain|madrid|barcelona|(?:^|[^a-z])es(?=$|[^a-z])/i, 'ES'],
+  [/🇳🇴|норвег|norway|oslo|(?:^|[^a-z])no(?=$|[^a-z])/i, 'NO'],
+  [/🇨🇦|канад|canada|toronto|montreal|(?:^|[^a-z])ca(?=$|[^a-z])/i, 'CA'],
+  [/🇭🇰|гонконг|hong kong|(?:^|[^a-z])hk(?=$|[^a-z])/i, 'HK'],
+  [/🇰🇷|коре|korea|seoul|(?:^|[^a-z])kr(?=$|[^a-z])/i, 'KR'],
+  [/🇦🇪|оаэ|дубай|dubai|emirates|(?:^|[^a-z])ae(?=$|[^a-z])/i, 'AE'],
+  [/🇪🇪|эстон|estonia|tallinn|(?:^|[^a-z])ee(?=$|[^a-z])/i, 'EE'],
+  [/🇱🇻|латви|latvia|riga|(?:^|[^a-z])lv(?=$|[^a-z])/i, 'LV'],
+  [/🇱🇹|литв|lithuania|vilnius|(?:^|[^a-z])lt(?=$|[^a-z])/i, 'LT'],
+  [/🇧🇪|бельг|belgium|brussels|(?:^|[^a-z])be(?=$|[^a-z])/i, 'BE'],
+  [/🇩🇰|дани|denmark|copenhagen|(?:^|[^a-z])dk(?=$|[^a-z])/i, 'DK'],
+  [/🇧🇬|болгар|bulgaria|sofia|(?:^|[^a-z])bg(?=$|[^a-z])/i, 'BG'],
+  [/🇷🇴|румын|romania|bucharest|(?:^|[^a-z])ro(?=$|[^a-z])/i, 'RO'],
+  [/🇮🇪|ирланд|ireland|dublin|(?:^|[^a-z])ie(?=$|[^a-z])/i, 'IE'],
+  [/🇦🇺|австрал|australia|sydney|(?:^|[^a-z])au(?=$|[^a-z])/i, 'AU']
 ]
 
 export function detectCountryCode(name: string, address: string): string {
-  const hay = `${name} ${address}`
+  // Check server display name first so a relay hostname (e.g. de.provider.com) doesn't override "Нидерланды"
   for (const [regex, code] of COUNTRY_HINTS) {
-    if (regex.test(hay)) return code
+    if (regex.test(name)) return code
+  }
+  for (const [regex, code] of COUNTRY_HINTS) {
+    if (regex.test(address)) return code
   }
   const hostPrefix = address.split('.')[0]?.toUpperCase()
   if (hostPrefix && /^[A-Z]{2}$/.test(hostPrefix)) return hostPrefix
@@ -513,10 +540,201 @@ export function parseSubscriptionBody(body: string, subscriptionId: string): Ser
   return nodes
 }
 
+function fetchViaHttpProxy(
+  targetUrl: string,
+  proxyPort: number,
+  timeoutMs = 12000,
+  redirectsLeft = 3
+): Promise<{ status: number; headers: Record<string, string | undefined>; body: string }> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL
+    try {
+      parsed = new URL(targetUrl)
+    } catch {
+      reject(new Error('Некорректный URL подписки'))
+      return
+    }
+    const isHttps = parsed.protocol === 'https:'
+    const port = Number(parsed.port || (isHttps ? 443 : 80))
+    const reqPath = `${parsed.pathname || '/'}${parsed.search || ''}`
+    const baseHeaders: Record<string, string> = {
+      Host: parsed.host,
+      'User-Agent': 'v2rayN/7.10',
+      'Cache-Control': 'no-cache, no-store',
+      Pragma: 'no-cache',
+      Connection: 'close'
+    }
+
+    let settled = false
+    const done = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn()
+    }
+
+    const timer = setTimeout(() => {
+      done(() => reject(new Error('Таймаут загрузки подписки через VPN')))
+    }, timeoutMs)
+
+    const handleResponse = (res: http.IncomingMessage): void => {
+      const status = res.statusCode ?? 0
+      const loc = typeof res.headers.location === 'string' ? res.headers.location : undefined
+      if (status >= 300 && status < 400 && loc && redirectsLeft > 0) {
+        res.resume()
+        const nextUrl = new URL(loc, targetUrl).toString()
+        done(() => {
+          void fetchViaHttpProxy(nextUrl, proxyPort, timeoutMs, redirectsLeft - 1).then(resolve, reject)
+        })
+        return
+      }
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () => {
+        const hdrs: Record<string, string | undefined> = {}
+        for (const [k, v] of Object.entries(res.headers)) {
+          hdrs[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v
+        }
+        done(() => resolve({ status, headers: hdrs, body: Buffer.concat(chunks).toString('utf8') }))
+      })
+      res.on('error', (err) => done(() => reject(err)))
+    }
+
+    if (!isHttps) {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: proxyPort,
+          method: 'GET',
+          path: targetUrl,
+          headers: baseHeaders
+        },
+        handleResponse
+      )
+      req.on('error', (err) => done(() => reject(err)))
+      req.end()
+      return
+    }
+
+    const connectReq = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${parsed.hostname}:${port}`
+    })
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy()
+        done(() => reject(new Error(`Прокси отклонил CONNECT (${res.statusCode})`)))
+        return
+      }
+      const tlsSock = tls.connect({ socket, servername: parsed.hostname })
+      const req = https.request(
+        {
+          hostname: parsed.hostname,
+          port,
+          path: reqPath,
+          method: 'GET',
+          headers: baseHeaders,
+          createConnection: () => tlsSock
+        },
+        handleResponse
+      )
+      req.on('error', (err) => {
+        tlsSock.destroy()
+        done(() => reject(err))
+      })
+      tlsSock.on('error', (err) => done(() => reject(err)))
+      req.end()
+    })
+    connectReq.on('error', (err) => done(() => reject(err)))
+    connectReq.end()
+  })
+}
+
+export function reconcileConfigAfterServerRefresh(
+  cfg: AppConfig,
+  oldServers: ServerNode[],
+  newServers: ServerNode[],
+  refreshedSubIds: ReadonlySet<string>
+): {
+  serverGroups: ServerGroup[]
+  serverCustomizations: AppConfig['serverCustomizations']
+  activeMainServerId: string | null
+  defaultGameServerId: string | null
+} {
+  const validIds = new Set(newServers.map((s) => s.id))
+  const idRemap = new Map<string, string>()
+
+  for (const subId of refreshedSubIds) {
+    const oldSub = oldServers.filter((s) => s.subscriptionId === subId)
+    const newSub = newServers.filter((s) => s.subscriptionId === subId)
+    const newById = new Set(newSub.map((s) => s.id))
+
+    const newByName = new Map<string, ServerNode>()
+    const newByEndpoint = new Map<string, ServerNode>()
+    for (const ns of newSub) {
+      const nameKey = ns.name.trim().toLowerCase()
+      if (nameKey && !newByName.has(nameKey)) newByName.set(nameKey, ns)
+      const epKey = `${ns.protocol}:${ns.address.toLowerCase()}:${ns.port}`
+      if (!newByEndpoint.has(epKey)) newByEndpoint.set(epKey, ns)
+    }
+
+    for (const os of oldSub) {
+      if (newById.has(os.id)) continue
+      const byName = newByName.get(os.name.trim().toLowerCase())
+      if (byName) {
+        idRemap.set(os.id, byName.id)
+        continue
+      }
+      const byEp = newByEndpoint.get(`${os.protocol}:${os.address.toLowerCase()}:${os.port}`)
+      if (byEp) {
+        idRemap.set(os.id, byEp.id)
+      }
+    }
+  }
+
+  const remapId = (id: string): string => idRemap.get(id) ?? id
+
+  const serverGroups: ServerGroup[] = (cfg.serverGroups ?? []).map((g) => {
+    const seen = new Set<string>()
+    const nextIds: string[] = []
+    for (const sid of g.serverIds) {
+      const mapped = remapId(sid)
+      if (validIds.has(mapped) && !seen.has(mapped)) {
+        seen.add(mapped)
+        nextIds.push(mapped)
+      }
+    }
+    return { ...g, serverIds: nextIds }
+  })
+
+  const serverCustomizations: AppConfig['serverCustomizations'] = {}
+  for (const [k, v] of Object.entries(cfg.serverCustomizations ?? {})) {
+    const mapped = remapId(k)
+    if (validIds.has(mapped)) {
+      serverCustomizations[mapped] = v
+    }
+  }
+
+  const remappedMain = cfg.activeMainServerId ? remapId(cfg.activeMainServerId) : null
+  const activeMainServerId =
+    remappedMain && validIds.has(remappedMain) ? remappedMain : newServers[0]?.id ?? null
+
+  const remappedGame = cfg.defaultGameServerId ? remapId(cfg.defaultGameServerId) : null
+  const defaultGameServerId =
+    remappedGame && validIds.has(remappedGame)
+      ? remappedGame
+      : newServers.find((s) => s.udpGameSafe)?.id ?? null
+
+  return { serverGroups, serverCustomizations, activeMainServerId, defaultGameServerId }
+}
+
 export async function fetchSubscription(
   url: string,
   subscriptionId: string,
-  fallbackName: string
+  fallbackName: string,
+  proxyPort?: number
 ): Promise<{ meta: SubscriptionMeta; servers: ServerNode[] }> {
   const trimmed = url.trim()
 
@@ -543,6 +761,11 @@ export async function fetchSubscription(
   }
 
   const cleanUrl = trimmed.startsWith('happ://add/') ? trimmed.slice('happ://add/'.length) : trimmed
+  let body = ''
+  let profileTitleHdr: string | null | undefined
+  let userinfoHdr: string | null | undefined
+  let intervalHdr: string | null | undefined
+
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 12000)
 
@@ -551,36 +774,54 @@ export async function fetchSubscription(
       method: 'GET',
       headers: {
         // Use neutral v2ray-compatible User-Agent so providers return standard URI base64 lists
-        'User-Agent': 'v2rayN/7.10'
+        'User-Agent': 'v2rayN/7.10',
+        'Cache-Control': 'no-cache, no-store',
+        Pragma: 'no-cache'
       },
       signal: controller.signal
     })
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} при загрузке подписки`)
     }
-    const body = await res.text()
-    const servers = parseSubscriptionBody(body, subscriptionId)
-    if (servers.length === 0) {
-      throw new Error(
-        'Подписка не вернула поддерживаемых серверов (если это закрытая подписка вроде ZiP, используйте режим «Мост к Happ»)'
-      )
+    body = await res.text()
+    profileTitleHdr = res.headers.get('profile-title')
+    userinfoHdr = res.headers.get('subscription-userinfo')
+    intervalHdr = res.headers.get('profile-update-interval')
+  } catch (directErr) {
+    if (!proxyPort) {
+      throw directErr
     }
-    const title = decodeProfileTitle(res.headers.get('profile-title'), fallbackName)
-    const traffic = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'))
-    const updateHoursRaw = Number(res.headers.get('profile-update-interval'))
-    const autoUpdateHours =
-      Number.isFinite(updateHoursRaw) && updateHoursRaw > 0 ? updateHoursRaw : 6
-
-    const meta: SubscriptionMeta = {
-      id: subscriptionId,
-      name: title,
-      url: cleanUrl,
-      updatedAt: Date.now(),
-      autoUpdateHours,
-      traffic
+    const viaProxy = await fetchViaHttpProxy(cleanUrl, proxyPort, 12000)
+    if (viaProxy.status < 200 || viaProxy.status >= 300) {
+      throw new Error(`HTTP ${viaProxy.status} при загрузке подписки через VPN`)
     }
-    return { meta, servers }
+    body = viaProxy.body
+    profileTitleHdr = viaProxy.headers['profile-title']
+    userinfoHdr = viaProxy.headers['subscription-userinfo']
+    intervalHdr = viaProxy.headers['profile-update-interval']
   } finally {
     clearTimeout(timeout)
   }
+
+  const servers = parseSubscriptionBody(body, subscriptionId)
+  if (servers.length === 0) {
+    throw new Error(
+      'Подписка не вернула поддерживаемых серверов (если это закрытая подписка вроде ZiP, добавьте её через кнопку «JSON»)'
+    )
+  }
+  const title = decodeProfileTitle(profileTitleHdr, fallbackName)
+  const traffic = parseSubscriptionUserinfo(userinfoHdr)
+  const updateHoursRaw = Number(intervalHdr)
+  const autoUpdateHours =
+    Number.isFinite(updateHoursRaw) && updateHoursRaw > 0 ? updateHoursRaw : 6
+
+  const meta: SubscriptionMeta = {
+    id: subscriptionId,
+    name: title,
+    url: cleanUrl,
+    updatedAt: Date.now(),
+    autoUpdateHours,
+    traffic
+  }
+  return { meta, servers }
 }

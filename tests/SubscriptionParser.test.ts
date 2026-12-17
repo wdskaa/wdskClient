@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   decodeProfileTitle,
   parseSubscriptionBody,
-  parseSubscriptionUserinfo
+  parseSubscriptionUserinfo,
+  reconcileConfigAfterServerRefresh
 } from '../src/main/core/SubscriptionParser'
+import { DEFAULT_CONFIG } from '../src/shared/constants'
+import type { ServerNode } from '../src/shared/types/server'
 
 describe('SubscriptionParser', () => {
   it('parses base64 subscription with VLESS REALITY and Hysteria2', () => {
@@ -102,5 +105,56 @@ describe('SubscriptionParser', () => {
     expect(nodes[0].countryCode).toBe('DE')
     expect(nodes[0].udpGameSafe).toBe(true)
     expect(nodes[0].xrayOutbound).toBeDefined()
+  })
+
+  it('remaps group membership, customizations, and active server IDs when URI hashes change on refresh', () => {
+    const oldNl: ServerNode = {
+      id: 'old-nl-hash',
+      subscriptionId: 'sub-1',
+      name: 'NL Fast',
+      protocol: 'vless',
+      address: 'nl.example.com',
+      port: 443,
+      countryCode: 'NL',
+      udpGameSafe: true,
+      outboundSpec: { type: 'vless' }
+    }
+    const newNl: ServerNode = { ...oldNl, id: 'new-nl-hash' }
+    const addedDe: ServerNode = {
+      id: 'new-de-hash',
+      subscriptionId: 'sub-1',
+      name: 'DE New',
+      protocol: 'vless',
+      address: 'de.example.com',
+      port: 443,
+      countryCode: 'DE',
+      udpGameSafe: true,
+      outboundSpec: { type: 'vless' }
+    }
+
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      activeMainServerId: 'old-nl-hash',
+      defaultGameServerId: 'old-nl-hash',
+      serverCustomizations: { 'old-nl-hash': { customName: 'My NL' } },
+      serverGroups: [
+        {
+          id: 'g1',
+          name: 'Games',
+          color: '#22d3ee',
+          icon: 'gamepad' as const,
+          collapsed: false,
+          serverIds: ['old-nl-hash', 'dead-removed-id'],
+          order: 0
+        }
+      ]
+    }
+
+    const res = reconcileConfigAfterServerRefresh(cfg, [oldNl], [newNl, addedDe], new Set(['sub-1']))
+    expect(res.activeMainServerId).toBe('new-nl-hash')
+    expect(res.defaultGameServerId).toBe('new-nl-hash')
+    expect(res.serverGroups[0]?.serverIds).toEqual(['new-nl-hash'])
+    expect(res.serverCustomizations['new-nl-hash']).toEqual({ customName: 'My NL' })
+    expect(res.serverCustomizations['old-nl-hash']).toBeUndefined()
   })
 })

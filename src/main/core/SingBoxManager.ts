@@ -7,7 +7,11 @@ import { promisify } from 'util'
 import type { AppConfig } from '../../shared/types/config'
 import type { ServerNode } from '../../shared/types/server'
 import type { CoreStatus } from '../../shared/types/telemetry'
-import { generateSingBoxConfig } from './SingBoxConfigGen'
+import {
+  generateSingBoxConfig,
+  MAX_HOT_SWAP_SERVERS,
+  serverOutboundTag
+} from './SingBoxConfigGen'
 import { HappBridgeManager } from './HappBridgeManager'
 import { getBundledAssetDir, resolveCoreBinary } from './CoreBinaryResolver'
 import { DEFAULT_XRAY_PATH } from '../../shared/constants'
@@ -58,6 +62,7 @@ export class SingBoxManager {
   private clashSecret = ''
   private activeMixedPort = 12080
   private activeClashPort = 19090
+  private mountedServerIds: Set<string> = new Set()
   private logs: string[] = []
   private opQueue: Promise<unknown> = Promise.resolve()
   private status: CoreStatus
@@ -159,7 +164,8 @@ export class SingBoxManager {
     config: AppConfig,
     mainServer: ServerNode | null,
     gameServer: ServerNode | null,
-    forceTunActive?: boolean
+    forceTunActive?: boolean,
+    allServers?: ServerNode[]
   ): Promise<CoreStatus> {
     return this.enqueue(async () => {
       const tunActive =
@@ -182,6 +188,9 @@ export class SingBoxManager {
       }
 
       if (config.mode === 'happ-bridge') {
+        if (this.child && this.status.mode === 'core') {
+          await this.stopInternal()
+        }
         let alive = await this.happBridge.isPortAlive(config.network.happSocksPort)
         if (!alive && config.network.happAutoStartMinimized) {
           alive = await this.happBridge.launchHappMinimized(
@@ -212,37 +221,101 @@ export class SingBoxManager {
         : await findFreePort(config.network.clashApiPort, new Set([nextMixedPort]))
       const nextSecret = crypto.randomBytes(16).toString('hex')
 
-      const sbConfig = generateSingBoxConfig({
-        config,
-        mainServer,
-        gameServer,
-        tunActive,
-        clashSecret: nextSecret,
-        mixedPortOverride: nextMixedPort,
-        clashApiPortOverride: nextClashPort
-      })
+      // Build candidate pool for zero-downtime hot-swap (main & game first, then remaining servers up to cap)
+      const buildPool = (extras: ServerNode[] | undefined): ServerNode[] => {
+        const list: ServerNode[] = []
+        const seen = new Set<string>()
+        const push = (srv: ServerNode | null | undefined): void => {
+          if (!srv || !srv.id || seen.has(srv.id)) return
+          seen.add(srv.id)
+          list.push(srv)
+        }
+        push(mainServer)
+        push(gameServer)
+        if (extras) {
+          for (const srv of extras) {
+            if (list.length >= MAX_HOT_SWAP_SERVERS) break
+            push(srv)
+          }
+        }
+        return list
+      }
+
+      const withPlaceholderXray = (nodes: ServerNode[]): ServerNode[] =>
+        nodes.map((srv) =>
+          srv.protocol === 'xray-json' && srv.xrayOutbound
+            ? {
+                ...srv,
+                outboundSpec: {
+                  type: 'socks',
+                  server: '127.0.0.1',
+                  server_port: 12088,
+                  version: '5'
+                }
+              }
+            : srv
+        )
+
+      let activePool = config.mode === 'core' ? buildPool(allServers) : []
 
       fs.mkdirSync(this.dataDir, { recursive: true })
       const candidatePath = `${this.configPath}.candidate.json`
-      fs.writeFileSync(candidatePath, JSON.stringify(sbConfig, null, 2), 'utf8')
 
-      // Validate candidate config BEFORE stopping any running sing-box instance
-      try {
+      const validatePool = async (pool: ServerNode[]): Promise<void> => {
+        const placeholderPool = withPlaceholderXray(pool)
+        const candMain = placeholderPool.find((s) => s.id === mainServer?.id) ?? mainServer
+        const candGame = placeholderPool.find((s) => s.id === gameServer?.id) ?? gameServer
+        const sbConfig = generateSingBoxConfig({
+          config,
+          mainServer: candMain,
+          gameServer: candGame,
+          allServers: placeholderPool,
+          tunActive,
+          clashSecret: nextSecret,
+          mixedPortOverride: nextMixedPort,
+          clashApiPortOverride: nextClashPort
+        })
+        fs.writeFileSync(candidatePath, JSON.stringify(sbConfig, null, 2), 'utf8')
         await execFileAsync(binPath, ['check', '-c', candidatePath], {
           windowsHide: true,
           timeout: 5000
         })
-      } catch (err) {
-        try {
-          fs.unlinkSync(candidatePath)
-        } catch {
-          // ignore
+      }
+
+      // Validate candidate config BEFORE stopping any running sing-box instance;
+      // if a bad third-party node breaks full-pool validation, fall back cleanly to [mainServer, gameServer]
+      try {
+        await validatePool(activePool)
+      } catch (firstErr) {
+        if (config.mode === 'core' && activePool.length > 2) {
+          const minimalPool = buildPool(undefined)
+          try {
+            await validatePool(minimalPool)
+            activePool = minimalPool
+          } catch (minErr) {
+            try {
+              fs.unlinkSync(candidatePath)
+            } catch {
+              // ignore
+            }
+            const msg = minErr instanceof Error ? minErr.message : String(minErr)
+            return this.emitStatus({
+              state: this.child ? 'connected' : 'error',
+              error: `Ошибка валидации конфига sing-box: ${msg}`
+            })
+          }
+        } else {
+          try {
+            fs.unlinkSync(candidatePath)
+          } catch {
+            // ignore
+          }
+          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr)
+          return this.emitStatus({
+            state: this.child ? 'connected' : 'error',
+            error: `Ошибка валидации конфига sing-box: ${msg}`
+          })
         }
-        const msg = err instanceof Error ? err.message : String(err)
-        return this.emitStatus({
-          state: this.child ? 'connected' : 'error',
-          error: `Ошибка валидации конфига sing-box: ${msg}`
-        })
       }
 
       await this.stopInternal()
@@ -253,82 +326,62 @@ export class SingBoxManager {
       )
       this.clashSecret = nextSecret
 
-      // If selected server is an Xray JSON node (e.g. VLESS/XHTTP/REALITY), launch xray.exe sidecar
-      let resolvedMain = mainServer
-      let resolvedGame = gameServer
-      const needsXrayMain = config.mode === 'core' && mainServer?.protocol === 'xray-json' && Boolean(mainServer.xrayOutbound)
-      const needsXrayGame =
+      // Mount ALL xray-json nodes in the active pool inside a single xray.exe sidecar
+      // so hot-swapping between native sing-box nodes and Xray JSON nodes is instantaneous.
+      // Includes graceful fallback if a broken third-party xray-json node exists in the pool.
+      const xrayCandidates =
+        config.mode === 'core'
+          ? activePool.filter((s) => s.protocol === 'xray-json' && Boolean(s.xrayOutbound)).slice(0, 16)
+          : []
+      const xrayRequired =
         config.mode === 'core' &&
-        gameServer?.protocol === 'xray-json' &&
-        Boolean(gameServer.xrayOutbound) &&
-        gameServer.id !== mainServer?.id
+        (mainServer?.protocol === 'xray-json' || gameServer?.protocol === 'xray-json')
+      const xrayPortByServerId = new Map<string, number>()
 
-      if (needsXrayMain || needsXrayGame) {
-        const xrayBinPath = resolveCoreBinary('xray.exe', DEFAULT_XRAY_PATH)
-        if (!fs.existsSync(xrayBinPath)) {
-          return this.emitStatus({
-            state: 'error',
-            error: `xray.exe не найден для Xray JSON сервера: ${xrayBinPath}`
-          })
+      const launchXrayForNodes = async (
+        xrayBinPath: string,
+        nodes: ServerNode[]
+      ): Promise<boolean> => {
+        if (this.xrayChild && this.xrayChild.exitCode === null && !this.xrayChild.killed) {
+          try {
+            this.xrayChild.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+          this.xrayChild = null
         }
+        xrayPortByServerId.clear()
+        if (nodes.length === 0) return true
+
         const xrayInbounds: Array<Record<string, unknown>> = []
         const xrayOutbounds: Array<Record<string, unknown>> = []
         const xrayRules: Array<Record<string, unknown>> = []
-        let mainXrayPort = 0
-        let gameXrayPort = 0
-
         const reservedPorts = new Set<number>([
           this.activeMixedPort,
           this.activeClashPort,
           config.network.happSocksPort
         ])
 
-        if (needsXrayMain && mainServer?.xrayOutbound) {
-          mainXrayPort = await findFreePort(12088, reservedPorts)
-          reservedPorts.add(mainXrayPort)
-          xrayInbounds.push({
-            tag: 'in-main',
-            listen: '127.0.0.1',
-            port: mainXrayPort,
-            protocol: 'socks',
-            settings: { auth: 'noauth', udp: true }
-          })
-          xrayOutbounds.push({ ...mainServer.xrayOutbound, tag: 'out-main' })
-          xrayRules.push({ type: 'field', inboundTag: ['in-main'], outboundTag: 'out-main' })
-          resolvedMain = {
-            ...mainServer,
-            outboundSpec: {
-              type: 'socks',
-              server: '127.0.0.1',
-              server_port: mainXrayPort,
-              version: '5'
-            }
-          }
-        }
+        let nextPreferredXrayPort = 12088
+        for (let i = 0; i < nodes.length; i++) {
+          const srv = nodes[i]
+          if (!srv.xrayOutbound) continue
+          const port = await findFreePort(nextPreferredXrayPort, reservedPorts)
+          reservedPorts.add(port)
+          nextPreferredXrayPort = port + 1
+          xrayPortByServerId.set(srv.id, port)
 
-        if (needsXrayGame && gameServer?.xrayOutbound) {
-          gameXrayPort = await findFreePort(mainXrayPort ? mainXrayPort + 1 : 12089, reservedPorts)
-          reservedPorts.add(gameXrayPort)
+          const inTag = `in-${i}`
+          const outTag = `out-${i}`
           xrayInbounds.push({
-            tag: 'in-game',
+            tag: inTag,
             listen: '127.0.0.1',
-            port: gameXrayPort,
+            port,
             protocol: 'socks',
             settings: { auth: 'noauth', udp: true }
           })
-          xrayOutbounds.push({ ...gameServer.xrayOutbound, tag: 'out-game' })
-          xrayRules.push({ type: 'field', inboundTag: ['in-game'], outboundTag: 'out-game' })
-          resolvedGame = {
-            ...gameServer,
-            outboundSpec: {
-              type: 'socks',
-              server: '127.0.0.1',
-              server_port: gameXrayPort,
-              version: '5'
-            }
-          }
-        } else if (needsXrayMain && gameServer?.id === mainServer?.id && resolvedMain) {
-          resolvedGame = resolvedMain
+          xrayOutbounds.push({ ...srv.xrayOutbound, tag: outTag })
+          xrayRules.push({ type: 'field', inboundTag: [inTag], outboundTag: outTag })
         }
 
         xrayOutbounds.push({ protocol: 'freedom', tag: 'direct' })
@@ -352,21 +405,89 @@ export class SingBoxManager {
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe']
         })
-        xp.on('error', (err) => this.pushLog(`xray spawn error: ${err.message}`))
+        xp.on('error', (err) => {
+          this.pushLog(`xray spawn error: ${err.message}`)
+          if (this.xrayChild === xp) this.xrayChild = null
+        })
+        xp.once('exit', () => {
+          if (this.xrayChild === xp) this.xrayChild = null
+        })
         xp.stderr?.on('data', (d: Buffer) => this.pushLog(d.toString('utf8')))
         this.xrayChild = xp
 
-        const probePort = mainXrayPort || gameXrayPort
-        const xReady = await this.waitForAnyPort(probePort, 4000, () => Boolean(this.xrayChild))
-        if (!xReady) {
-          const tail = this.logs.slice(-3).join(' | ')
-          await this.stopInternal()
-          return this.emitStatus({
-            state: 'error',
-            error: `xray.exe не смог поднять порт ${probePort}. ${tail}`
-          })
+        const firstPort = xrayPortByServerId.values().next().value as number | undefined
+        if (!firstPort) return true
+        return this.waitForAnyPort(firstPort, 4000, () => Boolean(this.xrayChild))
+      }
+
+      if (xrayCandidates.length > 0) {
+        const xrayBinPath = resolveCoreBinary('xray.exe', DEFAULT_XRAY_PATH)
+        if (!fs.existsSync(xrayBinPath)) {
+          if (xrayRequired) {
+            return this.emitStatus({
+              state: 'error',
+              error: `xray.exe не найден для Xray JSON сервера: ${xrayBinPath}`
+            })
+          }
+          this.pushLog(`xray.exe не найден — сторонние xray-json серверы пропущены`)
+        } else {
+          let xReady = await launchXrayForNodes(xrayBinPath, xrayCandidates)
+          if (!xReady && xrayRequired) {
+            const minimalXray = [mainServer, gameServer].filter(
+              (s, idx, arr): s is ServerNode =>
+                Boolean(s && s.protocol === 'xray-json' && s.xrayOutbound) &&
+                arr.findIndex((a) => a?.id === s?.id) === idx
+            )
+            if (minimalXray.length > 0 && minimalXray.length < xrayCandidates.length) {
+              this.pushLog('xray full-pool failed — retrying minimal [main, game] xray nodes')
+              xReady = await launchXrayForNodes(xrayBinPath, minimalXray)
+            }
+          }
+          if (!xReady) {
+            if (xrayRequired) {
+              const tail = this.logs.slice(-3).join(' | ')
+              await this.stopInternal()
+              return this.emitStatus({
+                state: 'error',
+                error: `xray.exe не смог запуститься. ${tail}`
+              })
+            }
+            // Non-essential xray-json node in pool failed — skip xray nodes and continue with native sing-box!
+            this.pushLog('Сторонние xray-json серверы не поднялись — продолжаем на нативных нодах sing-box')
+            xrayPortByServerId.clear()
+            if (this.xrayChild) {
+              try {
+                this.xrayChild.kill('SIGKILL')
+              } catch {
+                // ignore
+              }
+              this.xrayChild = null
+            }
+          }
         }
       }
+
+      const resolvedPool: ServerNode[] = activePool
+        .map((srv) => {
+          if (srv.protocol === 'xray-json') {
+            const port = xrayPortByServerId.get(srv.id)
+            if (!port) return null
+            return {
+              ...srv,
+              outboundSpec: {
+                type: 'socks',
+                server: '127.0.0.1',
+                server_port: port,
+                version: '5'
+              }
+            }
+          }
+          return srv
+        })
+        .filter((s): s is ServerNode => s !== null)
+
+      const resolvedMain = resolvedPool.find((s) => s.id === mainServer?.id) ?? mainServer
+      const resolvedGame = resolvedPool.find((s) => s.id === gameServer?.id) ?? gameServer
 
       const compatSocksFree = await isTcpPortFree(10808)
       const compatHttpFree = await isTcpPortFree(10809)
@@ -375,6 +496,7 @@ export class SingBoxManager {
         config,
         mainServer: resolvedMain,
         gameServer: resolvedGame,
+        allServers: resolvedPool,
         tunActive,
         clashSecret: this.clashSecret,
         mixedPortOverride: this.activeMixedPort,
@@ -408,6 +530,7 @@ export class SingBoxManager {
       proc.once('exit', (code) => {
         if (this.child === proc) {
           this.child = null
+          this.mountedServerIds.clear()
           try {
             fs.unlinkSync(this.pidPath)
           } catch {
@@ -435,6 +558,7 @@ export class SingBoxManager {
         })
       }
 
+      this.mountedServerIds = new Set(resolvedPool.map((s) => s.id))
       const happAlive = await this.happBridge.isPortAlive(config.network.happSocksPort, 300)
       return this.emitStatus({
         state: 'connected',
@@ -451,6 +575,110 @@ export class SingBoxManager {
     })
   }
 
+  /**
+   * Zero-downtime hot-swap via sing-box Clash API selector outbounds.
+   * Keeps sing-box.exe and wdsk-tun alive so games (e.g. Rocket League) and apps never lose their network interface.
+   */
+  async hotSwitchServer(
+    role: 'main' | 'game',
+    serverId: string,
+    alsoSyncGameIfUnset = false
+  ): Promise<{ swapped: boolean; status: CoreStatus }> {
+    return this.enqueue(async () => {
+      if (
+        this.status.state !== 'connected' ||
+        !this.child ||
+        this.status.mode !== 'core' ||
+        !this.mountedServerIds.has(serverId)
+      ) {
+        return { swapped: false, status: this.getStatus() }
+      }
+
+      const targetTag = serverOutboundTag(serverId)
+      const selectorTags =
+        role === 'main'
+          ? alsoSyncGameIfUnset
+            ? ['proxy-main', 'proxy-game']
+            : ['proxy-main']
+          : ['proxy-game']
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.clashSecret}`,
+        'Content-Type': 'application/json'
+      }
+
+      for (const selector of selectorTags) {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 2500)
+        try {
+          const res = await fetch(
+            `http://127.0.0.1:${this.activeClashPort}/proxies/${encodeURIComponent(selector)}`,
+            {
+              method: 'PUT',
+              headers,
+              body: JSON.stringify({ name: targetTag }),
+              signal: controller.signal
+            }
+          )
+          if (!res.ok) {
+            return { swapped: false, status: this.getStatus() }
+          }
+        } catch {
+          return { swapped: false, status: this.getStatus() }
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+
+      // Selectively close stale connections on the swapped selector(s) while leaving direct/Zapret untouched
+      await this.closeConnectionsForSelectors(selectorTags)
+
+      const patch: Partial<CoreStatus> =
+        role === 'main'
+          ? alsoSyncGameIfUnset
+            ? { activeMainServerId: serverId, activeGameServerId: serverId }
+            : { activeMainServerId: serverId }
+          : { activeGameServerId: serverId }
+
+      return { swapped: true, status: this.emitStatus(patch) }
+    })
+  }
+
+  private async closeConnectionsForSelectors(selectorTags: string[]): Promise<void> {
+    const tagSet = new Set(selectorTags)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 2000)
+    try {
+      const res = await fetch(`http://127.0.0.1:${this.activeClashPort}/connections`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${this.clashSecret}` },
+        signal: controller.signal
+      })
+      if (!res.ok) return
+      const json = (await res.json()) as {
+        connections?: Array<{ id?: string; chains?: string[] }>
+      }
+      const conns = Array.isArray(json.connections) ? json.connections : []
+      const toClose = conns
+        .filter((c) => c.id && Array.isArray(c.chains) && c.chains.some((ch) => tagSet.has(ch)))
+        .map((c) => c.id as string)
+
+      await Promise.allSettled(
+        toClose.map((id) =>
+          fetch(`http://127.0.0.1:${this.activeClashPort}/connections/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${this.clashSecret}` },
+            signal: controller.signal
+          })
+        )
+      )
+    } catch {
+      // Best-effort flush; interrupt_exist_connections on selector already handles active sockets
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   async stop(): Promise<CoreStatus> {
     return this.enqueue(async () => {
       await this.stopInternal()
@@ -464,6 +692,7 @@ export class SingBoxManager {
   }
 
   private async stopInternal(): Promise<void> {
+    this.mountedServerIds.clear()
     const xProc = this.xrayChild
     this.xrayChild = null
     if (xProc && xProc.exitCode === null && !xProc.killed) {

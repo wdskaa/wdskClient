@@ -1,7 +1,7 @@
 import type { AppConfig, CoreMode, HotkeyAction, RoutingMode, ThemeConfig } from './config'
 import type { LayoutStateConfig } from './layout'
 import type { ServerNode, SubscriptionMeta } from './server'
-import type { DomainRule, AppTunRule } from './routing'
+import type { AppRoutingAction, DomainAction, DomainMatchType, DomainRule, AppTunRule } from './routing'
 import type {
   CoreStatus,
   TrafficTick,
@@ -23,6 +23,15 @@ export interface AppNoticePayload {
   level: 'info' | 'warn' | 'error' | 'success'
   title: string
   message: string
+}
+
+export interface RuleProbeResult {
+  ok: boolean
+  latencyMs: number | null
+  via: 'proxy' | 'direct' | 'tun'
+  target: string
+  summary: string
+  warnings?: string[]
 }
 
 export interface LiveConnectionItem {
@@ -73,7 +82,7 @@ export interface WdskThemePreset {
 export interface PushEventMap {
   'core:state': CoreStatus
   'telemetry:tick': TrafficTick
-  'telemetry:ip': IpGeoInfo
+  'telemetry:ip': IpGeoInfo | null
   'config:updated': AppConfig
   'servers:updated': ServerNode[]
   'ui:navigate': NavTabId
@@ -142,6 +151,12 @@ export interface WdskApi {
     deleteAppRule(id: string): Promise<AppTunRule[]>
     forceSyncAll(): Promise<{ pac: boolean; singBox: boolean; zapretList: boolean; chromePolicy: boolean }>
     getLiveConnections(): Promise<LiveConnectionItem[]>
+    probeDomain(payload: {
+      pattern: string
+      matchType?: DomainMatchType
+      action: DomainAction
+    }): Promise<RuleProbeResult>
+    probeApp(payload: { processName: string; action: AppRoutingAction }): Promise<RuleProbeResult>
   }
   speedtest: {
     runFull(options: { includeUdp: boolean }): Promise<SpeedtestResult>

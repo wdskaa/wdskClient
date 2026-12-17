@@ -38,6 +38,18 @@ export class ProcessWatcher {
     return this.activeGameProcess
   }
 
+  getActiveAppProcess(): string | null {
+    return this.activeAppProcess
+  }
+
+  isAppOrGameActive(): boolean {
+    return Boolean(this.activeGameProcess || this.activeAppProcess)
+  }
+
+  async forcePollNow(): Promise<void> {
+    await this.poll()
+  }
+
   private async poll(): Promise<void> {
     const cfg = this.getConfig()
     const isFullTun = cfg.network.routingMode === 'tun'

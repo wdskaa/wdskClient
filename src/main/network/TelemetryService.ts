@@ -21,10 +21,11 @@ export class TelemetryService {
   private lastIp: IpGeoInfo | null = null
   private recentPings: number[] = []
   private reconnectDelayMs = 300
+  private ipEpoch = 0
 
   constructor(
     private readonly onTick: (tick: TrafficTick) => void,
-    private readonly onIp: (info: IpGeoInfo) => void
+    private readonly onIp: (info: IpGeoInfo | null) => void
   ) {}
 
   getLastSnapshot(): { tick: TrafficTick | null; ip: IpGeoInfo | null } {
@@ -33,6 +34,7 @@ export class TelemetryService {
 
   start(mixedPort: number, clashPort: number, clashSecret: string): void {
     this.stop()
+    this.ipEpoch += 1
     this.active = true
     this.mixedPort = mixedPort
     this.clashPort = clashPort
@@ -45,6 +47,7 @@ export class TelemetryService {
     this.lastTick = null
     this.lastIp = null
     this.reconnectDelayMs = 300
+    this.onIp(null)
 
     this.connectWs()
     this.refreshIpAndPing()
@@ -62,9 +65,11 @@ export class TelemetryService {
   }
 
   stop(): void {
+    this.ipEpoch += 1
     this.active = false
     this.lastTick = null
     this.lastIp = null
+    this.onIp(null)
     if (this.pingTimer) {
       clearInterval(this.pingTimer)
       this.pingTimer = null
@@ -90,6 +95,22 @@ export class TelemetryService {
 
   refreshIpAndPing(): void {
     if (!this.active) return
+    void this.fetchExitIp()
+    void this.probePing()
+  }
+
+  /**
+   * Called after a zero-downtime hot-swap: keeps the live /traffic WebSocket intact,
+   * clears stale exit IP / ping samples, and probes the new server immediately.
+   */
+  onHotSwapped(): void {
+    if (!this.active) return
+    this.ipEpoch += 1
+    this.lastIp = null
+    this.recentPings = []
+    this.lastPingMs = null
+    this.lastJitterMs = null
+    this.onIp(null)
     void this.fetchExitIp()
     void this.probePing()
   }
@@ -166,6 +187,7 @@ export class TelemetryService {
   }
 
   private async fetchExitIp(): Promise<void> {
+    const ep = this.ipEpoch
     try {
       const body = await proxyHttpsRequest(
         this.mixedPort,
@@ -177,6 +199,7 @@ export class TelemetryService {
           Referer: 'https://speed.cloudflare.com/'
         }
       )
+      if (!this.active || ep !== this.ipEpoch) return
       const data = JSON.parse(body) as {
         clientIp?: string
         country?: string

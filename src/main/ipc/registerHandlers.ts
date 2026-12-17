@@ -16,7 +16,11 @@ import {
 } from '../../shared/schemas/configSchema'
 import { ConfigStore } from '../storage/ConfigStore'
 import { sanitizeThemeForExport, validateAndMergeThemePreset } from '../storage/ThemePresetIO'
-import { fetchSubscription, parseSubscriptionBody } from '../core/SubscriptionParser'
+import {
+  fetchSubscription,
+  parseSubscriptionBody,
+  reconcileConfigAfterServerRefresh
+} from '../core/SubscriptionParser'
 import { SingBoxManager } from '../core/SingBoxManager'
 import { getBundledAssetDir } from '../core/CoreBinaryResolver'
 import { HappBridgeManager } from '../core/HappBridgeManager'
@@ -28,7 +32,9 @@ import { SpeedtestService } from '../network/SpeedtestService'
 import { TunnelWatchdogService } from '../network/TunnelWatchdogService'
 import { PanicResetService } from '../network/PanicResetService'
 import { fetchLiveConnections } from '../network/LiveConnectionsClient'
+import { RuleProbeService } from '../network/RuleProbeService'
 import { WinHelperBridge } from '../system/WinHelperBridge'
+import { ProcessWatcher } from '../system/ProcessWatcher'
 import { AiLauncherService } from '../system/AiLauncherService'
 import { ZapretDoctorService } from '../system/ZapretDoctorService'
 import { HotkeyManager } from '../system/HotkeyManager'
@@ -53,9 +59,16 @@ export interface AppServices {
   hotkeyManager: HotkeyManager
   diagnostics: StartupDiagnosticsService
   trayWindowManager: TrayWindowManager
+  ruleProbe: RuleProbeService
+  processWatcher: ProcessWatcher
   getWindow: () => BrowserWindow | null
   emit: <K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]) => void
   connectOrReload: (forceTun?: boolean) => Promise<ReturnType<SingBoxManager['getStatus']>>
+  hotSwitchOrReload: (
+    role: 'main' | 'game',
+    serverId: string,
+    forceTun?: boolean
+  ) => Promise<ReturnType<SingBoxManager['getStatus']>>
 }
 
 export function registerIpcHandlers(svc: AppServices): void {
@@ -76,8 +89,11 @@ export function registerIpcHandlers(svc: AppServices): void {
     hotkeyManager,
     diagnostics,
     trayWindowManager,
+    ruleProbe,
+    processWatcher,
     emit,
-    connectOrReload
+    connectOrReload,
+    hotSwitchOrReload
   } = svc
 
   // --- Config ---
@@ -253,7 +269,7 @@ export function registerIpcHandlers(svc: AppServices): void {
         : store.patchConfig({ defaultGameServerId: serverId })
     emit('config:updated', nextCfg)
     if (singBox.getStatus().state === 'connected') {
-      return connectOrReload()
+      return hotSwitchOrReload(role, serverId)
     }
     return singBox.getStatus()
   })
@@ -277,7 +293,9 @@ export function registerIpcHandlers(svc: AppServices): void {
     }
 
     const id = `sub-${crypto.randomBytes(4).toString('hex')}`
-    const fetched = await fetchSubscription(url, id, customName || 'Новая подписка')
+    const st = singBox.getStatus()
+    const proxyPort = st.state === 'connected' ? st.mixedPort : undefined
+    const fetched = await fetchSubscription(url, id, customName || 'Новая подписка', proxyPort)
     if (customName) fetched.meta.name = customName
 
     const nextSubs = [...cfg.subscriptions, fetched.meta]
@@ -416,32 +434,58 @@ export function registerIpcHandlers(svc: AppServices): void {
     const cfg = store.getConfig()
     const subs = targetId ? cfg.subscriptions.filter((s) => s.id === targetId) : cfg.subscriptions
     const updatedSubs = [...cfg.subscriptions]
-    let servers = store.getServers()
+    const oldServers = store.getServers()
+    let servers = [...oldServers]
+    const st = singBox.getStatus()
+    const proxyPort = st.state === 'connected' ? st.mixedPort : undefined
+    const refreshedSubIds = new Set<string>()
+    const failed: Array<{ name: string; error: string }> = []
 
     for (const sub of subs) {
       if (sub.url.startsWith('manual://')) continue
       try {
-        const fetched = await fetchSubscription(sub.url, sub.id, sub.name)
+        const fetched = await fetchSubscription(sub.url, sub.id, sub.name, proxyPort)
         const idx = updatedSubs.findIndex((s) => s.id === sub.id)
         if (idx >= 0) updatedSubs[idx] = fetched.meta
         servers = [...servers.filter((n) => n.subscriptionId !== sub.id), ...fetched.servers]
-      } catch {
-        // Keep previously cached servers for failing subscription
+        refreshedSubIds.add(sub.id)
+      } catch (err) {
+        failed.push({
+          name: sub.name,
+          error: err instanceof Error ? err.message : 'ошибка сети'
+        })
       }
     }
 
     store.setServers(servers)
-    const patch: DeepPartial<AppConfig> = { subscriptions: updatedSubs }
-    if (!cfg.activeMainServerId && servers[0]) {
-      patch.activeMainServerId = servers[0].id
-    }
-    if (!cfg.defaultGameServerId) {
-      const gameSafe = servers.find((s) => s.udpGameSafe)
-      if (gameSafe) patch.defaultGameServerId = gameSafe.id
-    }
-    const nextCfg = store.patchConfig(patch)
+    const reconciled = reconcileConfigAfterServerRefresh(cfg, oldServers, servers, refreshedSubIds)
+    const nextCfg = store.patchConfig({
+      subscriptions: updatedSubs,
+      serverGroups: reconciled.serverGroups,
+      serverCustomizations: reconciled.serverCustomizations,
+      activeMainServerId: reconciled.activeMainServerId,
+      defaultGameServerId: reconciled.defaultGameServerId
+    })
     emit('servers:updated', servers)
     emit('config:updated', nextCfg)
+
+    if (failed.length > 0) {
+      emit('app:notice', {
+        level: 'warn',
+        title: 'Ошибка обновления подписки',
+        message: failed.map((f) => `${f.name}: ${f.error}`).join('; ')
+      })
+    } else if (refreshedSubIds.size > 0) {
+      const diff = servers.length - oldServers.length
+      emit('app:notice', {
+        level: 'info',
+        title: 'Подписки обновлены',
+        message:
+          diff > 0
+            ? `Добавлено новых серверов: +${diff} (всего ${servers.length})`
+            : `Список актуален (всего серверов: ${servers.length})`
+      })
+    }
     return servers
   })
 
@@ -509,7 +553,13 @@ export function registerIpcHandlers(svc: AppServices): void {
     const rules = [...cfg.appTunRules]
     const id = parsed.id ?? `app-${crypto.randomBytes(4).toString('hex')}`
     const idx = rules.findIndex((r) => r.id === id)
-    const nextRule = { ...parsed, id }
+    const nextAction = parsed.action ?? 'vpn'
+    const nextRule = {
+      ...parsed,
+      id,
+      action: nextAction,
+      autoActivateTun: nextAction === 'vpn' ? (parsed.autoActivateTun ?? true) : false
+    }
     if (idx >= 0) rules[idx] = nextRule
     else rules.unshift(nextRule)
 
@@ -518,6 +568,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     if (singBox.getStatus().state === 'connected') {
       await connectOrReload()
     }
+    void processWatcher.forcePollNow()
     return nextCfg.appTunRules
   })
 
@@ -529,6 +580,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     if (singBox.getStatus().state === 'connected') {
       await connectOrReload()
     }
+    void processWatcher.forcePollNow()
     return nextCfg.appTunRules
   })
 
@@ -556,6 +608,20 @@ export function registerIpcHandlers(svc: AppServices): void {
     if (st.state !== 'connected') return []
     return fetchLiveConnections(st.clashApiPort, singBox.getClashSecret())
   })
+
+  ipcMain.handle(
+    'routing:probeDomain',
+    async (_ev, payload: { pattern: string; matchType?: 'domain' | 'domain_suffix' | 'domain_keyword'; action: 'vpn' | 'direct_zapret' | 'direct' | 'block' }) => {
+      return ruleProbe.probeDomain(payload)
+    }
+  )
+
+  ipcMain.handle(
+    'routing:probeApp',
+    async (_ev, payload: { processName: string; action: 'vpn' | 'direct_zapret' }) => {
+      return ruleProbe.probeApp(payload)
+    }
+  )
 
   // --- Speedtest ---
   ipcMain.handle('speedtest:run', async (_ev, opts: { includeUdp: boolean }) => {
