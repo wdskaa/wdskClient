@@ -4,6 +4,14 @@ import type { LayoutStateConfig, ServerCustomization } from './layout'
 
 export type CoreMode = 'core' | 'happ-bridge'
 export type RoutingMode = 'hybrid' | 'system-proxy' | 'tun'
+export type GameHudCorner = 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left'
+
+export interface GameHudConfig {
+  enabled: boolean
+  syncAccentColor: boolean
+  corner: GameHudCorner
+  durationMs: number
+}
 export type HotkeyAction =
   | 'toggleConnect'
   | 'nextServer'
@@ -150,6 +158,7 @@ export interface AppConfig {
   activeMainServerId: string | null
   defaultGameServerId: string | null
   autoSwitchGameServer?: boolean
+  gameHud: GameHudConfig
   autoStartMinimized: boolean
   autoConnectOnLaunch: boolean
   minimizeToTrayOnClose: boolean

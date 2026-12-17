@@ -1,6 +1,13 @@
-import type { AppConfig, CursorEffectsConfig, HotkeysConfig } from './types/config'
+import type { AppConfig, CursorEffectsConfig, GameHudConfig, HotkeysConfig } from './types/config'
 import { DEFAULT_LAYOUT_CONFIG } from './layoutPresets'
 import { DEFAULT_ANIMATION_CONFIG } from './animationPresets'
+
+export const DEFAULT_GAME_HUD_CONFIG: GameHudConfig = {
+  enabled: true,
+  syncAccentColor: true,
+  corner: 'top-right',
+  durationMs: 4200
+}
 
 export const DEFAULT_CURSOR_EFFECTS: CursorEffectsConfig = {
   enabled: true,
@@ -43,6 +50,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   activeMainServerId: null,
   defaultGameServerId: null,
   autoSwitchGameServer: false,
+  gameHud: { ...DEFAULT_GAME_HUD_CONFIG },
   autoStartMinimized: false,
   autoConnectOnLaunch: false,
   minimizeToTrayOnClose: true,

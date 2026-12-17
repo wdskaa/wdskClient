@@ -5,7 +5,7 @@ import type { AppConfig } from '../../shared/types/config'
 import type { ServerNode } from '../../shared/types/server'
 import type { SpeedtestResult } from '../../shared/types/telemetry'
 import type { DeepPartial } from '../../shared/types/ipc'
-import { DEFAULT_CONFIG, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
+import { DEFAULT_CONFIG, DEFAULT_GAME_HUD_CONFIG, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
 import { CURRENT_LAYOUT_VERSION, migrateLayoutConfig } from '../../shared/layoutPresets'
 import { sanitizeBrokenMediaPaths } from '../system/StartupDiagnosticsService'
 
@@ -131,6 +131,10 @@ export class ConfigStore {
     // Ensure hotkeys config is always populated cleanly
     if (!merged.hotkeys || !merged.hotkeys.bindings) {
       merged.hotkeys = structuredClone(DEFAULT_HOTKEYS_CONFIG)
+      buttonMigrated = true
+    }
+    if (!merged.gameHud) {
+      merged.gameHud = { ...DEFAULT_GAME_HUD_CONFIG }
       buttonMigrated = true
     }
     // Existing configs created before onboardingCompleted existed should not auto-pop on upgrade;

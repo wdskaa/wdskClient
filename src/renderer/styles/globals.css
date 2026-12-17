@@ -333,17 +333,27 @@ input[type="range"] {
   accent-color: var(--acc);
 }
 
-/* Main window default dark background; transparent when running as #tray popup */
-html:not(.tray-mode),
-html:not(.tray-mode) body {
+/* Main window default dark background; transparent when running as #tray popup or #hud overlay */
+html:not(.tray-mode):not(.hud-mode),
+html:not(.tray-mode):not(.hud-mode) body {
   background-color: #070a12;
 }
 
 html.tray-mode,
 html.tray-mode body,
-html.tray-mode #root {
+html.tray-mode #root,
+html.hud-mode,
+html.hud-mode body,
+html.hud-mode #root {
   background: transparent !important;
   overflow: hidden;
+}
+
+html.hud-mode,
+html.hud-mode body,
+html.hud-mode #root {
+  pointer-events: none;
+  user-select: none;
 }
 
 .wdsk-tray-shell {
@@ -578,4 +588,101 @@ html.tray-mode #root {
 
 .wdsk-ob-primary-btn:active:not(:disabled) {
   transform: scale(0.975);
+}
+
+/* NVIDIA-style Game Auto-Swap HUD overlay animations */
+@keyframes wdskHudEnterRight {
+  0% {
+    opacity: 0;
+    transform: translate3d(42px, 0, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes wdskHudExitRight {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(42px, 0, 0) scale(0.96);
+  }
+}
+
+@keyframes wdskHudEnterLeft {
+  0% {
+    opacity: 0;
+    transform: translate3d(-42px, 0, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes wdskHudExitLeft {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-42px, 0, 0) scale(0.96);
+  }
+}
+
+@keyframes wdskHudCountdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes wdskHudDotPulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.38);
+    opacity: 0.55;
+  }
+}
+
+.wdsk-hud-enter-right {
+  animation: wdskHudEnterRight 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.wdsk-hud-exit-right {
+  animation: wdskHudExitRight 300ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.wdsk-hud-enter-left {
+  animation: wdskHudEnterLeft 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.wdsk-hud-exit-left {
+  animation: wdskHudExitLeft 300ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.wdsk-hud-countdown {
+  transform-origin: left center;
+  animation-name: wdskHudCountdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  will-change: transform;
+}
+
+.wdsk-hud-dot-pulse {
+  animation: wdskHudDotPulse 1.6s ease-in-out infinite;
 }

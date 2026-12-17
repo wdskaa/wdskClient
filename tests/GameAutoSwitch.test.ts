@@ -32,13 +32,30 @@ const GAME_SRV: ServerNode = {
 function makeHarness(
   initialConnected: boolean,
   autoSwitch: boolean,
-  gameServerId: string | null = GAME_SRV.id
+  gameServerId: string | null = GAME_SRV.id,
+  options?: {
+    activeMainServerId?: string | null
+    initialTunActive?: boolean
+    routingMode?: 'hybrid' | 'system-proxy' | 'tun'
+    initialMode?: 'core' | 'happ-bridge'
+  }
 ) {
+  const initialMainId = options?.activeMainServerId !== undefined ? options.activeMainServerId : MAIN_SRV.id
+  const initialTun = options?.initialTunActive ?? false
+  const initialMode = options?.initialMode ?? 'core'
+  const routingMode = options?.routingMode ?? (initialTun ? 'tun' : 'hybrid')
+
   let cfg: AppConfig = {
     ...structuredClone(DEFAULT_CONFIG),
-    activeMainServerId: MAIN_SRV.id,
+    mode: initialMode,
+    activeMainServerId: initialMainId,
     defaultGameServerId: gameServerId,
     autoSwitchGameServer: autoSwitch,
+    network: {
+      ...structuredClone(DEFAULT_CONFIG.network),
+      routingMode,
+      tunEnabled: routingMode === 'tun'
+    },
     appTunRules: [
       {
         id: 'app-tg',
@@ -61,19 +78,24 @@ function makeHarness(
   }
   let status: CoreStatus = {
     state: initialConnected ? 'connected' : 'disconnected',
-    mode: 'core',
-    activeMainServerId: MAIN_SRV.id,
+    mode: initialMode,
+    activeMainServerId: initialMainId,
     activeGameServerId: gameServerId,
-    tunActive: false,
-    happAlive: false,
+    tunActive: initialTun,
+    happAlive: initialMode === 'happ-bridge',
     mixedPort: 12080,
     clashApiPort: 19090,
     startedAt: initialConnected ? Date.now() : null
   }
 
+  const setActiveMainServer = vi.fn((id: string | null) => {
+    cfg = { ...cfg, activeMainServerId: id, mode: 'core' }
+    return cfg
+  })
   const connectOrReload = vi.fn(async (forceTun?: boolean): Promise<CoreStatus> => {
     status = {
       ...status,
+      mode: 'core',
       state: 'connected',
       activeMainServerId: cfg.activeMainServerId,
       tunActive: Boolean(forceTun)
@@ -85,29 +107,30 @@ function makeHarness(
   })
   const emitGameDetected = vi.fn()
   const emitNotice = vi.fn()
+  const emitGameHud = vi.fn()
 
   const controller = new GameAutoSwitchController({
     getConfig: () => cfg,
     getServers: () => [MAIN_SRV, GAME_SRV],
     getStatus: () => status,
-    setActiveMainServer: (id) => {
-      cfg = { ...cfg, activeMainServerId: id }
-      return cfg
-    },
+    setActiveMainServer,
     connectOrReload,
     disconnect,
     emitGameDetected,
-    emitNotice
+    emitNotice,
+    emitGameHud
   })
 
   return {
     controller,
     getCfg: () => cfg,
     getStatus: () => status,
+    setActiveMainServer,
     connectOrReload,
     disconnect,
     emitGameDetected,
-    emitNotice
+    emitNotice,
+    emitGameHud
   }
 }
 
@@ -123,6 +146,13 @@ describe('GameAutoSwitchController', () => {
     expect(h.getCfg().activeMainServerId).toBe(GAME_SRV.id)
     expect(h.connectOrReload).toHaveBeenCalledWith(true)
     expect(h.getStatus().state).toBe('connected')
+    expect(h.emitGameHud).toHaveBeenNthCalledWith(1, {
+      kind: 'enter',
+      gameName: 'Rocket League',
+      serverName: 'PL Game VLESS',
+      countryCode: 'PL',
+      latencyMs: null
+    })
 
     await h.controller.handleProcessStateChange({
       kind: 'game',
@@ -132,6 +162,14 @@ describe('GameAutoSwitchController', () => {
     expect(h.getCfg().activeMainServerId).toBe(MAIN_SRV.id)
     expect(h.disconnect).toHaveBeenCalledTimes(1)
     expect(h.getStatus().state).toBe('disconnected')
+    expect(h.emitGameHud).toHaveBeenNthCalledWith(2, {
+      kind: 'exit',
+      gameName: 'Rocket League',
+      serverName: 'DE Main',
+      countryCode: 'DE',
+      latencyMs: null,
+      wasConnected: false
+    })
   })
 
   it('switches to game server when VPN was ON, then restores original server and stays connected after game closes', async () => {
@@ -154,6 +192,21 @@ describe('GameAutoSwitchController', () => {
     expect(h.disconnect).not.toHaveBeenCalled()
     expect(h.connectOrReload).toHaveBeenLastCalledWith(false)
     expect(h.getStatus().state).toBe('connected')
+    expect(h.emitGameHud).toHaveBeenNthCalledWith(1, {
+      kind: 'enter',
+      gameName: 'Rocket League',
+      serverName: 'PL Game VLESS',
+      countryCode: 'PL',
+      latencyMs: null
+    })
+    expect(h.emitGameHud).toHaveBeenNthCalledWith(2, {
+      kind: 'exit',
+      gameName: 'Rocket League',
+      serverName: 'DE Main',
+      countryCode: 'DE',
+      latencyMs: null,
+      wasConnected: true
+    })
   })
 
   it('never switches to game server or auto-connects for regular apps (kind === app)', async () => {
@@ -202,5 +255,114 @@ describe('GameAutoSwitchController', () => {
     expect(h.getCfg().activeMainServerId).toBe(MAIN_SRV.id)
     expect(h.connectOrReload).toHaveBeenCalledWith(true)
     expect(h.controller.getSnapshot()).toBeNull()
+  })
+
+  it('shows already-active HUD with zero reloads and stays silent on exit when already connected on the same server (TUN)', async () => {
+    const h = makeHarness(true, true, GAME_SRV.id, {
+      activeMainServerId: GAME_SRV.id,
+      initialTunActive: true,
+      routingMode: 'tun'
+    })
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: true
+    })
+    expect(h.controller.getSnapshot()).toBeNull()
+    expect(h.setActiveMainServer).not.toHaveBeenCalled()
+    expect(h.connectOrReload).not.toHaveBeenCalled()
+    expect(h.emitGameHud).toHaveBeenCalledTimes(1)
+    expect(h.emitGameHud).toHaveBeenCalledWith({
+      kind: 'already-active',
+      gameName: 'Rocket League',
+      serverName: 'PL Game VLESS',
+      countryCode: 'PL',
+      latencyMs: null
+    })
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: false
+    })
+    expect(h.setActiveMainServer).not.toHaveBeenCalled()
+    expect(h.connectOrReload).not.toHaveBeenCalled()
+    expect(h.disconnect).not.toHaveBeenCalled()
+    expect(h.emitGameHud).toHaveBeenCalledTimes(1)
+    expect(h.emitNotice).toHaveBeenCalledTimes(1)
+  })
+
+  it('raises Per-App TUN in hybrid mode on same server with already-active HUD and silently lowers TUN on exit without exit HUD', async () => {
+    const h = makeHarness(true, true, GAME_SRV.id, {
+      activeMainServerId: GAME_SRV.id,
+      initialTunActive: false,
+      routingMode: 'hybrid'
+    })
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: true
+    })
+    expect(h.controller.getSnapshot()).toBeNull()
+    expect(h.setActiveMainServer).not.toHaveBeenCalled()
+    expect(h.connectOrReload).toHaveBeenCalledWith(true)
+    expect(h.emitGameHud).toHaveBeenCalledTimes(1)
+    expect(h.emitGameHud).toHaveBeenCalledWith(expect.objectContaining({ kind: 'already-active' }))
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: false
+    })
+    expect(h.connectOrReload).toHaveBeenLastCalledWith(false)
+    expect(h.disconnect).not.toHaveBeenCalled()
+    expect(h.emitGameHud).toHaveBeenCalledTimes(1)
+    expect(h.emitNotice).toHaveBeenCalledTimes(1)
+  })
+
+  it('still auto-connects and disconnects when same server is selected but VPN was OFF', async () => {
+    const h = makeHarness(false, true, GAME_SRV.id, {
+      activeMainServerId: GAME_SRV.id
+    })
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: true
+    })
+    expect(h.controller.getSnapshot()).not.toBeNull()
+    expect(h.connectOrReload).toHaveBeenCalledWith(true)
+    expect(h.emitGameHud).toHaveBeenNthCalledWith(1, expect.objectContaining({ kind: 'enter' }))
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: false
+    })
+    expect(h.disconnect).toHaveBeenCalledTimes(1)
+    expect(h.emitGameHud).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ kind: 'exit', wasConnected: false })
+    )
+  })
+
+  it('does not treat happ-bridge mode as already-active even if activeMainServerId matches game server', async () => {
+    const h = makeHarness(true, true, GAME_SRV.id, {
+      activeMainServerId: GAME_SRV.id,
+      initialMode: 'happ-bridge',
+      initialTunActive: false
+    })
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: true
+    })
+    expect(h.controller.getSnapshot()).not.toBeNull()
+    expect(h.setActiveMainServer).toHaveBeenCalledWith(GAME_SRV.id)
+    expect(h.connectOrReload).toHaveBeenCalledWith(true)
+    expect(h.emitGameHud).toHaveBeenCalledWith(expect.objectContaining({ kind: 'enter' }))
   })
 })

@@ -84,6 +84,13 @@ const api: WdskApi = {
     copyText: (text) => ipcRenderer.send('tray:copyText', text),
     getLastTelemetry: () => ipcRenderer.invoke('tray:getLastTelemetry')
   },
+  hud: {
+    test: (kind) => ipcRenderer.invoke('hud:test', kind),
+    ready: () => ipcRenderer.send('hud:ready')
+  },
+  theme: {
+    syncLiveAccent: (hex, rgb) => ipcRenderer.send('theme:syncLiveAccent', { hex, rgb })
+  },
   onEvent: <K extends keyof PushEventMap>(
     channel: K,
     cb: (payload: PushEventMap[K]) => void

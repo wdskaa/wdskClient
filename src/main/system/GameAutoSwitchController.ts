@@ -9,6 +9,16 @@ export interface GameSwitchSnapshot {
   wasConnected: boolean
   gameServerId: string
   processName: string
+  displayName: string
+}
+
+export interface GameHudTrigger {
+  kind: 'enter' | 'exit' | 'already-active'
+  gameName: string
+  serverName: string
+  countryCode: string
+  latencyMs: number | null
+  wasConnected?: boolean
 }
 
 export interface GameAutoSwitchDeps {
@@ -21,6 +31,7 @@ export interface GameAutoSwitchDeps {
   disconnect: () => Promise<void>
   emitGameDetected: (ev: { processName: string; active: boolean; tunSwitched: boolean }) => void
   emitNotice: (notice: PushEventMap['app:notice']) => void
+  emitGameHud?: (trigger: GameHudTrigger) => void
 }
 
 /**
@@ -83,18 +94,48 @@ export class GameAutoSwitchController {
       const desiredTun = true
 
       if (cfg.autoSwitchGameServer && gameSrv) {
+        const gameDisplayName = matchedGame?.displayName || processName.replace(/\.exe$/i, '')
+        const gameServerLabel = resolveName(gameSrv.id)
         const isCurrentlyActive =
           st.state === 'connected' || st.state === 'connecting' || st.state === 'reloading'
+        const needsServerChange = cfg.activeMainServerId !== gameSrv.id || st.mode !== 'core'
+        const alreadyOnGameServer = isCurrentlyActive && !needsServerChange && !this.snapshot
+
+        if (alreadyOnGameServer) {
+          const tunNeedsRaise = st.tunActive !== desiredTun
+          this.deps.emitGameDetected({
+            processName,
+            active: true,
+            tunSwitched: tunNeedsRaise
+          })
+          if (tunNeedsRaise) {
+            await this.deps.connectOrReload(desiredTun)
+          }
+          this.deps.emitNotice({
+            level: 'info',
+            title: `${gameDisplayName} · Актуальный сервер`,
+            message: `Уже активен игровой сервер «${gameServerLabel}»`
+          })
+          this.deps.emitGameHud?.({
+            kind: 'already-active',
+            gameName: gameDisplayName,
+            serverName: gameServerLabel,
+            countryCode: gameSrv.countryCode || 'UN',
+            latencyMs: typeof gameSrv.lastLatencyMs === 'number' ? gameSrv.lastLatencyMs : null
+          })
+          return
+        }
+
         if (!this.snapshot) {
           this.snapshot = {
             prevMainServerId: cfg.activeMainServerId,
             wasConnected: isCurrentlyActive,
             gameServerId: gameSrv.id,
-            processName
+            processName,
+            displayName: gameDisplayName
           }
         }
 
-        const needsServerChange = cfg.activeMainServerId !== gameSrv.id
         if (needsServerChange) {
           this.deps.setActiveMainServer(gameSrv.id)
         }
@@ -108,7 +149,13 @@ export class GameAutoSwitchController {
 
         if (needsReconnect) {
           let hotSwapped = false
-          if (isCurrentlyActive && st.tunActive === desiredTun && needsServerChange && this.deps.hotSwitchServer) {
+          if (
+            isCurrentlyActive &&
+            st.mode === 'core' &&
+            st.tunActive === desiredTun &&
+            needsServerChange &&
+            this.deps.hotSwitchServer
+          ) {
             const res = await this.deps.hotSwitchServer('main', gameSrv.id)
             hotSwapped = res.swapped
           }
@@ -119,8 +166,15 @@ export class GameAutoSwitchController {
 
         this.deps.emitNotice({
           level: 'info',
-          title: `Игровой режим: ${matchedGame?.displayName || processName}`,
-          message: `Активен игровой сервер «${resolveName(gameSrv.id)}»`
+          title: `Игровой режим: ${gameDisplayName}`,
+          message: `Активен игровой сервер «${gameServerLabel}»`
+        })
+        this.deps.emitGameHud?.({
+          kind: 'enter',
+          gameName: gameDisplayName,
+          serverName: gameServerLabel,
+          countryCode: gameSrv.countryCode || 'UN',
+          latencyMs: typeof gameSrv.lastLatencyMs === 'number' ? gameSrv.lastLatencyMs : null
         })
         return
       }
@@ -156,6 +210,12 @@ export class GameAutoSwitchController {
         tunSwitched: st.tunActive !== normalTun || !snap.wasConnected
       })
 
+      const restoredSrv = restoreServerId
+        ? servers.find((s) => s.id === restoreServerId) ?? null
+        : null
+      const restoredName = resolveName(restoreServerId)
+      const gameDisplayName = snap.displayName || processName
+
       if (snap.wasConnected) {
         let hotSwapped = false
         if (st.state === 'connected' && st.tunActive === normalTun && restoreServerId && this.deps.hotSwitchServer) {
@@ -167,15 +227,31 @@ export class GameAutoSwitchController {
         }
         this.deps.emitNotice({
           level: 'info',
-          title: `Игра закрыта (${processName})`,
-          message: `Возвращён прежний сервер «${resolveName(restoreServerId)}» — VPN активен.`
+          title: `Игра закрыта (${gameDisplayName})`,
+          message: `Возвращён прежний сервер «${restoredName}» — VPN активен.`
+        })
+        this.deps.emitGameHud?.({
+          kind: 'exit',
+          gameName: gameDisplayName,
+          serverName: restoredName,
+          countryCode: restoredSrv?.countryCode || 'UN',
+          latencyMs: typeof restoredSrv?.lastLatencyMs === 'number' ? restoredSrv.lastLatencyMs : null,
+          wasConnected: true
         })
       } else {
         await this.deps.disconnect()
         this.deps.emitNotice({
           level: 'info',
-          title: `Игра закрыта (${processName})`,
-          message: `Возвращён сервер «${resolveName(restoreServerId)}» — VPN отключён.`
+          title: `Игра закрыта (${gameDisplayName})`,
+          message: `Возвращён сервер «${restoredName}» — VPN отключён.`
+        })
+        this.deps.emitGameHud?.({
+          kind: 'exit',
+          gameName: gameDisplayName,
+          serverName: restoredName,
+          countryCode: restoredSrv?.countryCode || 'UN',
+          latencyMs: null,
+          wasConnected: false
         })
       }
       return

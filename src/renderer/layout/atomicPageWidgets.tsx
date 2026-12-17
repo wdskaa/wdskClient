@@ -20,13 +20,15 @@ import {
   Gamepad2,
   ArrowRight,
   X,
-  Loader2
+  Loader2,
+  Monitor,
+  Palette
 } from 'lucide-react'
 import type { WidgetInstance } from '../../shared/types/layout'
 import type { ServerGroup, ServerNode } from '../../shared/types/server'
 import type { AppRoutingAction, DomainAction, GameAppRule } from '../../shared/types/routing'
 import type { RuleProbeResult } from '../../shared/types/ipc'
-import type { GuardMode } from '../../shared/types/config'
+import type { GameHudCorner, GuardMode } from '../../shared/types/config'
 import { getActiveProfile, useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
 import { TogglePill } from '../components/common/TogglePill'
@@ -883,6 +885,19 @@ export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ wi
   const custom = gameServer ? config.serverCustomizations?.[gameServer.id] : undefined
   const gameServerName = custom?.customName || gameServer?.name || null
   const autoSwitchEnabled = Boolean(config.autoSwitchGameServer)
+  const hudEnabled = config.gameHud?.enabled !== false
+  const hudSyncColor = config.gameHud?.syncAccentColor !== false
+  const hudCorner: GameHudCorner = config.gameHud?.corner ?? 'top-right'
+  const patchHud = (patch: Partial<NonNullable<typeof config.gameHud>>): void => {
+    void patchConfig({ gameHud: patch })
+  }
+
+  const HUD_CORNERS: Array<{ id: GameHudCorner; label: string; dotClass: string }> = [
+    { id: 'top-left', label: 'Сверху слева', dotClass: 'top-1 left-1' },
+    { id: 'top-right', label: 'Сверху справа', dotClass: 'top-1 right-1' },
+    { id: 'bottom-left', label: 'Снизу слева', dotClass: 'bottom-1 left-1' },
+    { id: 'bottom-right', label: 'Снизу справа', dotClass: 'bottom-1 right-1' }
+  ]
 
   const handlePickGameExe = async (): Promise<void> => {
     const p = await window.wdsk.config.pickMediaFile('exe')
@@ -1040,6 +1055,144 @@ export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ wi
             checked={autoSwitchEnabled}
             onChange={(v) => void patchConfig({ autoSwitchGameServer: v })}
           />
+        </div>
+      </div>
+
+      {/* NVIDIA-style Game Auto-Swap HUD Overlay toggle + animated sub-settings */}
+      <div className="rounded-xl bg-white/[0.03] border border-white/8 overflow-hidden">
+        <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+          <div className="flex items-start gap-2.5 min-w-0 wdsk-readable">
+            <div
+              className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 border"
+              style={{
+                background: 'rgba(var(--acc-rgb), 0.14)',
+                borderColor: 'rgba(var(--acc-rgb), 0.34)',
+                color: 'var(--acc)'
+              }}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-white">HUD-плашка при автосвапе</div>
+              <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                Выезжающее уведомление поверх экрана в стиле NVIDIA при входе в игру и возврате на основной сервер.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {hudEnabled && (
+              <button
+                type="button"
+                onClick={() => void window.wdsk.hud.test('enter')}
+                title="Показать пример HUD-плашки"
+                className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white/8 hover:bg-white/15 border border-white/12 text-white cursor-pointer flex items-center gap-1 transition"
+              >
+                <Play className="w-3 h-3" />
+                <span>Тест</span>
+              </button>
+            )}
+            <TogglePill
+              checked={hudEnabled}
+              onChange={(v) => patchHud({ enabled: v })}
+            />
+          </div>
+        </div>
+
+        {/* Smoothly revealed nested HUD settings (color sync + screen corner) */}
+        <div
+          aria-hidden={!hudEnabled}
+          inert={!hudEnabled ? true : undefined}
+          className={`grid transition-[grid-template-rows,opacity] duration-300 ease-out ${
+            hudEnabled ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="overflow-hidden">
+            <div className="px-3 pb-3 pt-2 border-t border-white/8 space-y-2.5 bg-black/15">
+              {/* Auto color sync toggle */}
+              <div className="flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg bg-white/[0.025] border border-white/6">
+                <div className="flex items-start gap-2 min-w-0 wdsk-readable">
+                  <Palette className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--acc)' }} />
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] font-medium text-white">Автосинхрон цвета плашки</div>
+                    <div className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
+                      Адаптирует цвет и свечение под текущий Live Ambilight / акцент клиента; если выключено —
+                      фирменный фиолетово-синий градиент.
+                    </div>
+                  </div>
+                </div>
+                <div className="shrink-0">
+                  <TogglePill
+                    checked={hudSyncColor}
+                    onChange={(v) => patchHud({ syncAccentColor: v })}
+                  />
+                </div>
+              </div>
+
+              {/* Screen corner selector + Exit preview */}
+              <div className="px-2.5 py-2 rounded-lg bg-white/[0.025] border border-white/6 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-white wdsk-readable">Угол экрана</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void window.wdsk.hud.test('enter')}
+                      className="px-2 py-0.5 rounded-md text-[10.5px] bg-white/6 hover:bg-white/12 border border-white/10 text-slate-200 cursor-pointer transition"
+                    >
+                      Вход
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void window.wdsk.hud.test('already-active')}
+                      className="px-2 py-0.5 rounded-md text-[10.5px] bg-white/6 hover:bg-white/12 border border-white/10 text-slate-200 cursor-pointer transition"
+                    >
+                      Актуальный
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void window.wdsk.hud.test('exit')}
+                      className="px-2 py-0.5 rounded-md text-[10.5px] bg-white/6 hover:bg-white/12 border border-white/10 text-slate-200 cursor-pointer transition"
+                    >
+                      Выход
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {HUD_CORNERS.map((item) => {
+                    const active = hudCorner === item.id
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => patchHud({ corner: item.id })}
+                        className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition ${
+                          active
+                            ? 'text-white'
+                            : 'bg-black/30 border-white/8 text-slate-300 hover:bg-white/8 hover:text-white'
+                        }`}
+                        style={
+                          active
+                            ? {
+                                background: 'rgba(var(--acc-rgb), 0.18)',
+                                borderColor: 'rgba(var(--acc-rgb), 0.55)',
+                                boxShadow: '0 0 12px -4px rgba(var(--acc-rgb), 0.5)'
+                              }
+                            : undefined
+                        }
+                      >
+                        <span className="relative w-5 h-3.5 rounded-[3px] border border-white/25 bg-black/45 shrink-0">
+                          <span
+                            className={`absolute w-1.5 h-1 rounded-[1px] ${item.dotClass}`}
+                            style={{ backgroundColor: active ? 'var(--acc)' : 'rgba(255,255,255,0.5)' }}
+                          />
+                        </span>
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 

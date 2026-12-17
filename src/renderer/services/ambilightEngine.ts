@@ -15,15 +15,46 @@ export function hexToRgb(hex: string): [number, number, number] {
   ]
 }
 
-export function applyAccentVars(r: number, g: number, b: number): void {
+let lastSyncedAccent: { r: number; g: number; b: number; at: number } | null = null
+const ACCENT_SYNC_INTERVAL_MS = 1000
+const ACCENT_SYNC_DELTA_THRESHOLD = 18
+
+export function applyAccentVars(
+  r: number,
+  g: number,
+  b: number,
+  syncLiveToMain = false
+): void {
   const rr = Math.max(0, Math.min(255, Math.round(r)))
   const gg = Math.max(0, Math.min(255, Math.round(g)))
   const bb = Math.max(0, Math.min(255, Math.round(b)))
   const hex =
     '#' + [rr, gg, bb].map((x) => x.toString(16).padStart(2, '0')).join('')
+  const rgb = `${rr}, ${gg}, ${bb}`
   const root = document.documentElement.style
   root.setProperty('--acc', hex)
-  root.setProperty('--acc-rgb', `${rr}, ${gg}, ${bb}`)
+  root.setProperty('--acc-rgb', rgb)
+
+  if (!syncLiveToMain) return
+
+  const now = Date.now()
+  const delta = lastSyncedAccent
+    ? Math.abs(rr - lastSyncedAccent.r) +
+      Math.abs(gg - lastSyncedAccent.g) +
+      Math.abs(bb - lastSyncedAccent.b)
+    : Infinity
+  const shouldSync =
+    !lastSyncedAccent ||
+    (delta >= ACCENT_SYNC_DELTA_THRESHOLD && now - lastSyncedAccent.at >= ACCENT_SYNC_INTERVAL_MS)
+
+  if (shouldSync) {
+    lastSyncedAccent = { r: rr, g: gg, b: bb, at: now }
+    try {
+      window.wdsk?.theme?.syncLiveAccent(hex, rgb)
+    } catch {
+      // ignore if preload bridge unavailable (e.g. unit tests)
+    }
+  }
 }
 
 export class AmbilightEngine {
@@ -91,7 +122,7 @@ export class AmbilightEngine {
           this.smoothR += (targetR - this.smoothR) * alpha
           this.smoothG += (targetG - this.smoothG) * alpha
           this.smoothB += (targetB - this.smoothB) * alpha
-          applyAccentVars(this.smoothR, this.smoothG, this.smoothB)
+          applyAccentVars(this.smoothR, this.smoothG, this.smoothB, true)
         }
       } catch {
         // Ignore cross-origin or transient decode errors

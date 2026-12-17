@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { app, BrowserWindow, nativeImage, protocol, Tray, net as electronNet } from 'electron'
+import { app, BrowserWindow, nativeImage, protocol, screen, Tray, net as electronNet } from 'electron'
 import { pathToFileURL } from 'url'
 import type { PushEventMap } from '../shared/types/ipc'
 import { ConfigStore } from './storage/ConfigStore'
@@ -23,6 +23,12 @@ import { ZapretDoctorService } from './system/ZapretDoctorService'
 import { HotkeyManager } from './system/HotkeyManager'
 import { StartupDiagnosticsService } from './system/StartupDiagnosticsService'
 import { TrayWindowManager } from './tray/TrayWindowManager'
+import {
+  GameHudWindowManager,
+  resolveHudAccent,
+  type LiveAccentColor
+} from './hud/GameHudWindowManager'
+import { DEFAULT_GAME_HUD_CONFIG } from '../shared/constants'
 import { registerIpcHandlers } from './ipc/registerHandlers'
 import type { HotkeyAction, RoutingMode } from '../shared/types/config'
 
@@ -66,6 +72,8 @@ if (!gotLock) {
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let trayWindowManager: TrayWindowManager | null = null
+let gameHudManager: GameHudWindowManager | null = null
+let lastLiveAccent: LiveAccentColor | null = null
 let isQuitting = false
 
 function resolveResource(relPath: string): string {
@@ -465,7 +473,45 @@ void app.whenReady().then(async () => {
       await networkGuard.enforceOnce()
     },
     emitGameDetected: (ev) => emit('process:gameDetected', ev),
-    emitNotice: (notice) => emit('app:notice', notice)
+    emitNotice: (notice) => emit('app:notice', notice),
+    emitGameHud: (trigger) => {
+      const cfg = store.getConfig()
+      const hudCfg = cfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
+      if (!hudCfg.enabled) return
+      const accent = resolveHudAccent(cfg, lastLiveAccent)
+      const isExit = trigger.kind === 'exit'
+      const isAlreadyActive = trigger.kind === 'already-active'
+      const isDisconnected = isExit && trigger.wasConnected === false
+      const titleLine = isExit
+        ? `${trigger.gameName} · Игра закрыта`
+        : isAlreadyActive
+          ? `${trigger.gameName} · Актуальный сервер`
+          : `${trigger.gameName} · Игровой сервер`
+      const subtitlePrefix = isExit
+        ? isDisconnected
+          ? 'VPN выкл ·'
+          : 'Возврат:'
+        : isAlreadyActive
+          ? 'Уже активен:'
+          : undefined
+      gameHudManager?.show(
+        {
+          kind: trigger.kind,
+          corner: hudCfg.corner ?? 'top-right',
+          durationMs: hudCfg.durationMs ?? 4200,
+          titleLine,
+          subtitlePrefix,
+          serverName: trigger.serverName,
+          countryCode: trigger.countryCode,
+          latencyMs: trigger.latencyMs,
+          accentHex: accent.accentHex,
+          accentRgb: accent.accentRgb,
+          useBrandGradient: accent.useBrandGradient,
+          isDisconnected
+        },
+        screen.getPrimaryDisplay()
+      )
+    }
   })
 
   let gameSwitchChain: Promise<void> = Promise.resolve()
@@ -534,6 +580,12 @@ void app.whenReady().then(async () => {
     path.join(__dirname, '../renderer/index.html')
   )
 
+  gameHudManager = new GameHudWindowManager(
+    path.join(__dirname, '../preload/index.js'),
+    process.env.ELECTRON_RENDERER_URL,
+    path.join(__dirname, '../renderer/index.html')
+  )
+
   registerIpcHandlers({
     store,
     singBox,
@@ -551,6 +603,11 @@ void app.whenReady().then(async () => {
     hotkeyManager,
     diagnostics,
     trayWindowManager,
+    gameHudManager,
+    getLiveAccent: () => lastLiveAccent,
+    setLiveAccent: (color) => {
+      lastLiveAccent = color
+    },
     ruleProbe,
     processWatcher,
     getWindow: () => mainWindow,
@@ -630,6 +687,7 @@ void app.whenReady().then(async () => {
     isQuitting = true
     store.flushSync()
     trayWindowManager?.destroy()
+    gameHudManager?.destroy()
     hotkeyManager.dispose()
     watchdog.stop()
     subscriptionScheduler.stop()

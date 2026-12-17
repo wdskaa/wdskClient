@@ -1,11 +1,11 @@
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
-import { app, clipboard, dialog, ipcMain, shell, type BrowserWindow } from 'electron'
+import { app, clipboard, dialog, ipcMain, screen, shell, type BrowserWindow } from 'electron'
 import type { AppConfig, CoreMode, RoutingMode } from '../../shared/types/config'
-import type { DeepPartial, NavTabId, PushEventMap } from '../../shared/types/ipc'
+import type { DeepPartial, GameHudKind, NavTabId, PushEventMap } from '../../shared/types/ipc'
 import type { ServerNode } from '../../shared/types/server'
-import { DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
+import { DEFAULT_GAME_HUD_CONFIG, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
 import {
   aiProfileSchema,
   appTunRuleSchema,
@@ -41,6 +41,12 @@ import { HotkeyManager } from '../system/HotkeyManager'
 import { StartupDiagnosticsService } from '../system/StartupDiagnosticsService'
 import { TrayWindowManager } from '../tray/TrayWindowManager'
 import { importFromClipboard } from '../tray/ClipboardImporter'
+import {
+  GameHudWindowManager,
+  resolveHudAccent,
+  sanitizeLiveAccent,
+  type LiveAccentColor
+} from '../hud/GameHudWindowManager'
 
 export interface AppServices {
   store: ConfigStore
@@ -59,6 +65,9 @@ export interface AppServices {
   hotkeyManager: HotkeyManager
   diagnostics: StartupDiagnosticsService
   trayWindowManager: TrayWindowManager
+  gameHudManager: GameHudWindowManager
+  getLiveAccent: () => LiveAccentColor | null
+  setLiveAccent: (color: LiveAccentColor) => void
   ruleProbe: RuleProbeService
   processWatcher: ProcessWatcher
   getWindow: () => BrowserWindow | null
@@ -89,6 +98,9 @@ export function registerIpcHandlers(svc: AppServices): void {
     hotkeyManager,
     diagnostics,
     trayWindowManager,
+    gameHudManager,
+    getLiveAccent,
+    setLiveAccent,
     ruleProbe,
     processWatcher,
     emit,
@@ -109,6 +121,9 @@ export function registerIpcHandlers(svc: AppServices): void {
     }
     if (partial.gameRules !== undefined && singBox.getStatus().state === 'connected' && singBox.getStatus().tunActive) {
       void connectOrReload()
+    }
+    if (partial.gameHud?.enabled === false) {
+      gameHudManager.hideNow()
     }
     const mainWin = svc.getWindow()
     if (!mainWin || ev.sender !== mainWin.webContents) {
@@ -837,5 +852,80 @@ export function registerIpcHandlers(svc: AppServices): void {
       emit('config:updated', store.getConfig())
     }
     return res
+  })
+
+  // --- Game Auto-Swap HUD Overlay & Live Accent Sync ---
+  ipcMain.on('hud:ready', (ev) => {
+    gameHudManager.markReady(ev.sender)
+  })
+
+  ipcMain.on('theme:syncLiveAccent', (_ev, payload: { hex?: unknown; rgb?: unknown } | undefined) => {
+    const clean = sanitizeLiveAccent(payload?.hex, payload?.rgb)
+    if (clean) {
+      setLiveAccent(clean)
+    }
+  })
+
+  ipcMain.handle('hud:test', async (_ev, rawKind?: unknown) => {
+    const cfg = store.getConfig()
+    const servers = store.getServers()
+    const hudCfg = cfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
+    const kind: GameHudKind =
+      rawKind === 'exit' || rawKind === 'already-active' ? rawKind : 'enter'
+
+    const firstGame = (cfg.gameRules ?? []).find((r) => r.enabled) ?? (cfg.gameRules ?? [])[0]
+    const gameName = firstGame?.displayName || firstGame?.processName?.replace(/\.exe$/i, '') || 'Rocket League'
+
+    const targetServerId =
+      kind === 'exit'
+        ? cfg.activeMainServerId ?? cfg.defaultGameServerId
+        : cfg.defaultGameServerId ?? cfg.activeMainServerId
+    const srv = targetServerId ? servers.find((s) => s.id === targetServerId) ?? null : null
+    const serverName = srv
+      ? cfg.serverCustomizations?.[srv.id]?.customName || srv.name
+      : kind === 'exit'
+        ? 'NL Нидерланды'
+        : 'DE Германия'
+    const countryCode = srv?.countryCode || (kind === 'exit' ? 'NL' : 'DE')
+    const latencyMs =
+      srv && typeof srv.lastLatencyMs === 'number'
+        ? srv.lastLatencyMs
+        : kind === 'exit'
+          ? 58
+          : 42
+
+    const accent = resolveHudAccent(cfg, getLiveAccent())
+    const mainWin = svc.getWindow()
+    const display =
+      mainWin && !mainWin.isDestroyed()
+        ? screen.getDisplayMatching(mainWin.getBounds())
+        : screen.getPrimaryDisplay()
+
+    const titleLine =
+      kind === 'exit'
+        ? `${gameName} · Игра закрыта`
+        : kind === 'already-active'
+          ? `${gameName} · Актуальный сервер`
+          : `${gameName} · Игровой сервер`
+    const subtitlePrefix =
+      kind === 'exit' ? 'Возврат:' : kind === 'already-active' ? 'Уже активен:' : undefined
+
+    gameHudManager.show(
+      {
+        kind,
+        corner: hudCfg.corner ?? 'top-right',
+        durationMs: hudCfg.durationMs ?? 4200,
+        titleLine,
+        subtitlePrefix,
+        serverName,
+        countryCode,
+        latencyMs,
+        accentHex: accent.accentHex,
+        accentRgb: accent.accentRgb,
+        useBrandGradient: accent.useBrandGradient,
+        isDisconnected: false
+      },
+      display
+    )
   })
 }

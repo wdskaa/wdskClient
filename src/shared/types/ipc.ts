@@ -1,4 +1,4 @@
-import type { AppConfig, CoreMode, HotkeyAction, RoutingMode, ThemeConfig } from './config'
+import type { AppConfig, CoreMode, GameHudCorner, HotkeyAction, RoutingMode, ThemeConfig } from './config'
 import type { LayoutStateConfig } from './layout'
 import type { ServerNode, SubscriptionMeta } from './server'
 import type { AppRoutingAction, DomainAction, DomainMatchType, DomainRule, AppTunRule } from './routing'
@@ -79,6 +79,24 @@ export interface WdskThemePreset {
   layout: LayoutStateConfig
 }
 
+export type GameHudKind = 'enter' | 'exit' | 'already-active'
+
+export interface GameHudPayload {
+  id: number
+  kind: GameHudKind
+  corner: GameHudCorner
+  durationMs: number
+  titleLine: string
+  subtitlePrefix?: string
+  serverName: string
+  countryCode: string
+  latencyMs?: number | null
+  accentHex: string
+  accentRgb: string
+  useBrandGradient: boolean
+  isDisconnected?: boolean
+}
+
 export interface PushEventMap {
   'core:state': CoreStatus
   'telemetry:tick': TrafficTick
@@ -111,6 +129,8 @@ export interface PushEventMap {
     active: boolean
     tunSwitched: boolean
   }
+  'hud:show': GameHudPayload
+  'hud:hide': { id: number }
 }
 
 export interface WdskApi {
@@ -199,6 +219,13 @@ export interface WdskApi {
     importClipboard(): Promise<ClipboardImportResult>
     copyText(text: string): void
     getLastTelemetry(): Promise<{ tick: TrafficTick | null; ip: IpGeoInfo | null }>
+  }
+  hud: {
+    test(kind?: GameHudKind): Promise<void>
+    ready(): void
+  }
+  theme: {
+    syncLiveAccent(hex: string, rgb: string): void
   }
   onEvent: <K extends keyof PushEventMap>(
     channel: K,
