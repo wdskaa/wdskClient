@@ -4,7 +4,7 @@ import path from 'path'
 import http from 'http'
 import https from 'https'
 import tls from 'tls'
-import { spawn } from 'child_process'
+import { execFileSync } from 'child_process'
 import { app, shell } from 'electron'
 import type { UpdateReleaseInfo, UpdateState } from '../../shared/types/ipc'
 import { formatDisplayVersion } from '../../shared/changelog'
@@ -27,34 +27,61 @@ const DOWNLOAD_STALL_TIMEOUT_MS = 30_000
 const PROGRESS_EMIT_INTERVAL_MS = 150
 const STALE_TEMP_AGE_MS = 10 * 60 * 1000
 
-const APPLY_UPDATE_PS1 = `param(
-  [int]$ParentPid,
-  [string]$InstallerPath,
-  [string]$InstallDir,
-  [string]$ExePath
-)
-$ErrorActionPreference = 'SilentlyContinue'
+const APPLY_UPDATE_PS1 = `$ErrorActionPreference = 'SilentlyContinue'
+$cfgPath = Join-Path $PSScriptRoot 'update-config.json'
+$logPath = Join-Path $PSScriptRoot 'last-update.log'
+function Write-Log([string]$msg) {
+  try {
+    $ts = (Get-Date).ToString('HH:mm:ss.fff')
+    [System.IO.File]::AppendAllText($logPath, "[$ts] $msg\`r\`n", [System.Text.UTF8Encoding]::new($false))
+  } catch {}
+}
+$InstallerPath = $null
 try {
-  for ($i = 0; $i -lt 60; $i++) {
+  [System.IO.File]::WriteAllText($logPath, '', [System.Text.UTF8Encoding]::new($false))
+  if (-not (Test-Path -LiteralPath $cfgPath)) {
+    Write-Log 'ERROR: update-config.json missing'
+    exit 1
+  }
+  $raw = [System.IO.File]::ReadAllText($cfgPath, [System.Text.UTF8Encoding]::new($false))
+  $cfg = $raw | ConvertFrom-Json
+  $ParentPid = [int]$cfg.parentPid
+  $InstallerPath = [string]$cfg.installerPath
+  $InstallDir = [string]$cfg.installDir
+  $ExePath = [string]$cfg.exePath
+  Write-Log "Start update: pid=$ParentPid dir=$InstallDir"
+
+  for ($i = 0; $i -lt 80; $i++) {
     $parentAlive = $null -ne (Get-Process -Id $ParentPid)
     $siblings = @(Get-Process -Name 'wdskClient' | Where-Object { $_.Path -eq $ExePath })
     if (-not $parentAlive -and $siblings.Count -eq 0) { break }
     Start-Sleep -Milliseconds 250
   }
   Start-Sleep -Milliseconds 600
+  Write-Log "Parent exited, running NSIS silent install..."
+
   # NSIS requires /D=... as the final argument with NO quotes around the path
   $p = Start-Process -FilePath $InstallerPath -ArgumentList "/S /D=$InstallDir" -PassThru
   if ($p) {
     $null = $p.Handle
     $p.WaitForExit()
+    Write-Log "NSIS exit code=$($p.ExitCode)"
     if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $ExePath)) {
-      Start-Sleep -Milliseconds 1000
+      Start-Sleep -Milliseconds 900
+      Write-Log "Relaunching $ExePath"
       Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
     }
+  } else {
+    Write-Log 'ERROR: Failed to start NSIS process'
   }
+} catch {
+  Write-Log ("EXCEPTION: " + $_.Exception.Message)
 } finally {
   if ($InstallerPath -and (Test-Path -LiteralPath $InstallerPath)) {
     Remove-Item -LiteralPath $InstallerPath -Force
+  }
+  if (Test-Path -LiteralPath $cfgPath) {
+    Remove-Item -LiteralPath $cfgPath -Force
   }
   if ($MyInvocation.MyCommand.Path -and (Test-Path -LiteralPath $MyInvocation.MyCommand.Path)) {
     Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force
@@ -408,44 +435,77 @@ export class AppUpdaterService {
     this.stop()
     await this.deps.prepareBeforeInstall()
 
+    const psExe = path.join(
+      process.env.SystemRoot || 'C:\\Windows',
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe'
+    )
+
     if (this.isInstalledCopy) {
       const exePath = app.getPath('exe')
       const installDir = path.dirname(exePath)
+      const cfgPath = path.join(this.tempDir, 'update-config.json')
       const psPath = path.join(this.tempDir, 'apply-update.ps1')
+
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          parentPid: process.pid,
+          installerPath,
+          installDir,
+          exePath
+        }),
+        { encoding: 'utf8' }
+      )
       fs.writeFileSync(psPath, APPLY_UPDATE_PS1, { encoding: 'utf8' })
 
-      const child = spawn(
-        'powershell.exe',
+      // Synchronous Start-Process guarantees Windows creates the detached hidden updater BEFORE app.exit(0)
+      execFileSync(
+        psExe,
         [
           '-NoProfile',
+          '-NonInteractive',
           '-ExecutionPolicy',
           'Bypass',
           '-WindowStyle',
           'Hidden',
-          '-File',
-          psPath,
-          '-ParentPid',
-          String(process.pid),
-          '-InstallerPath',
-          installerPath,
-          '-InstallDir',
-          installDir,
-          '-ExePath',
-          exePath
+          '-Command',
+          "Start-Process -FilePath $env:WDSK_PS_EXE -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + $env:WDSK_PS_SCRIPT + '\"') -WindowStyle Hidden"
         ],
         {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true
+          windowsHide: true,
+          timeout: 8_000,
+          env: {
+            ...process.env,
+            WDSK_PS_EXE: psExe,
+            WDSK_PS_SCRIPT: psPath
+          }
         }
       )
-      child.unref()
     } else {
-      const child = spawn(installerPath, [], {
-        detached: true,
-        stdio: 'ignore'
-      })
-      child.unref()
+      execFileSync(
+        psExe,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          'Start-Process -FilePath $env:WDSK_INSTALLER'
+        ],
+        {
+          windowsHide: true,
+          timeout: 8_000,
+          env: {
+            ...process.env,
+            WDSK_INSTALLER: installerPath
+          }
+        }
+      )
     }
 
     this.deps.quitForInstall()
