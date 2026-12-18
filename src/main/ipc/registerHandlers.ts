@@ -76,7 +76,8 @@ export interface AppServices {
   ruleProbe: RuleProbeService
   processWatcher: ProcessWatcher
   logger: AppLogger
-  syncAppWatcherBeforeReload: () => Promise<ProcessPollSnapshot>
+  syncAppWatcherBeforeReload: (opts?: { silentAll?: boolean }) => Promise<ProcessPollSnapshot>
+  connectWithInitialWatcherSync: () => Promise<ReturnType<SingBoxManager['getStatus']>>
   waitForGameSwitchChain: () => Promise<void>
   getWindow: () => BrowserWindow | null
   emit: <K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]) => void
@@ -114,6 +115,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     processWatcher,
     logger,
     syncAppWatcherBeforeReload,
+    connectWithInitialWatcherSync,
     waitForGameSwitchChain,
     emit,
     connectOrReload,
@@ -267,8 +269,7 @@ export function registerIpcHandlers(svc: AppServices): void {
   })
 
   ipcMain.handle('core:connect', async () => {
-    await syncAppWatcherBeforeReload()
-    return connectOrReload()
+    return connectWithInitialWatcherSync()
   })
 
   ipcMain.handle('core:disconnect', async () => {
@@ -959,7 +960,7 @@ export function registerIpcHandlers(svc: AppServices): void {
           durationMs: Math.max(hudCfg.durationMs ?? 4200, 5200),
           titleLine: 'wdskClient · Доступно обновление',
           subtitlePrefix: 'Вышла версия',
-          serverName: latest?.displayVersion ?? 'v2.4.1',
+          serverName: latest?.displayVersion ?? 'v2.5',
           countryCode: 'UN',
           accentHex: accent.accentHex,
           accentRgb: accent.accentRgb,

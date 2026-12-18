@@ -401,4 +401,75 @@ describe('GameAutoSwitchController', () => {
     // Now all VPN apps closed -> lower TUN
     expect(h.connectOrReload).toHaveBeenCalledWith(false)
   })
+
+  it('uses zero-downtime hotSwitchServer on both game enter and exit when TUN stays active (e.g. TUN mode or Telegram open)', async () => {
+    const h = makeHarness(true, true, GAME_SRV.id, {
+      activeMainServerId: MAIN_SRV.id,
+      initialTunActive: true,
+      routingMode: 'tun'
+    })
+    const hotSwitchServer = vi.fn(async (_role: 'main' | 'game', serverId: string) => ({
+      swapped: true,
+      status: { ...h.getStatus(), activeMainServerId: serverId }
+    }))
+
+    const controller = new GameAutoSwitchController({
+      getConfig: h.getCfg,
+      getServers: () => [MAIN_SRV, GAME_SRV],
+      getStatus: h.getStatus,
+      setActiveMainServer: h.setActiveMainServer,
+      connectOrReload: h.connectOrReload,
+      hotSwitchServer,
+      disconnect: h.disconnect,
+      emitGameDetected: h.emitGameDetected,
+      emitNotice: h.emitNotice,
+      emitGameHud: h.emitGameHud
+    })
+
+    await controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: true
+    })
+    expect(hotSwitchServer).toHaveBeenNthCalledWith(1, 'main', GAME_SRV.id)
+    expect(h.connectOrReload).not.toHaveBeenCalled()
+    expect(h.disconnect).not.toHaveBeenCalled()
+
+    await controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: false
+    })
+    expect(hotSwitchServer).toHaveBeenNthCalledWith(2, 'main', MAIN_SRV.id)
+    expect(h.connectOrReload).not.toHaveBeenCalled()
+    expect(h.disconnect).not.toHaveBeenCalled()
+  })
+
+  it('markUserConnected() prevents disconnecting VPN on game exit if user connected while game was running', async () => {
+    const h = makeHarness(false, true, GAME_SRV.id, {
+      activeMainServerId: MAIN_SRV.id,
+      initialTunActive: false,
+      routingMode: 'hybrid'
+    })
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: true
+    })
+    expect(h.controller.getSnapshot()?.wasConnected).toBe(false)
+
+    // User explicitly connects / confirms VPN should stay ON
+    h.controller.markUserConnected()
+    expect(h.controller.getSnapshot()?.wasConnected).toBe(true)
+
+    await h.controller.handleProcessStateChange({
+      kind: 'game',
+      processName: 'RocketLeague.exe',
+      active: false
+    })
+    expect(h.disconnect).not.toHaveBeenCalled()
+    expect(h.getCfg().activeMainServerId).toBe(MAIN_SRV.id)
+    expect(h.getStatus().state).toBe('connected')
+  })
 })

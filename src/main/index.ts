@@ -482,8 +482,7 @@ void app.whenReady().then(async () => {
               message: 'Туннель остановлен'
             })
           } else {
-            await syncAppWatcherBeforeReload().catch(() => undefined)
-            const next = await connectOrReload()
+            const next = await connectWithInitialWatcherSync()
             emit('app:notice', {
               level: next.state === 'connected' ? 'success' : 'warn',
               title: next.state === 'connected' ? 'Хоткей: VPN подключён' : 'Хоткей: ошибка VPN',
@@ -580,6 +579,7 @@ void app.whenReady().then(async () => {
     },
     emitGameDetected: (ev) => emit('process:gameDetected', ev),
     emitNotice: (notice) => emit('app:notice', notice),
+    logger,
     emitGameHud: (trigger) => {
       const cfg = store.getConfig()
       const hudCfg = cfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
@@ -664,10 +664,43 @@ void app.whenReady().then(async () => {
   )
   processWatcherRef = processWatcher
 
-  const syncAppWatcherBeforeReload = async (): Promise<ProcessPollSnapshot> => {
-    const snap = await processWatcher.syncNow({ silentApps: true })
+  const syncAppWatcherBeforeReload = async (opts?: { silentAll?: boolean }): Promise<ProcessPollSnapshot> => {
+    const snap = await processWatcher.syncNow(opts?.silentAll ? { silent: true } : { silentApps: true })
     gameAutoSwitch.syncActiveApps(snap.activeApps)
     return snap
+  }
+
+  /**
+   * Connects VPN cleanly when previously disconnected (startup auto-connect, manual Connect, or hotkey):
+   * 1) Polls running apps/games SILENTLY first so `connectOrReload()` brings up TUN in 1 single start
+   *    without firing a premature `kind: 'game'` event while `state === 'disconnected'` (which would
+   *    record `wasConnected: false` and wrongly disconnect VPN when the game later closes).
+   * 2) Once connected, if a game is already running, notifies `GameAutoSwitchController` while
+   *    `state === 'connected'` so it either shows "Актуальный сервер" (0 reloads) or hot-swaps to the
+   *    game server with `wasConnected: true`.
+   */
+  const connectWithInitialWatcherSync = async () => {
+    const snap = await syncAppWatcherBeforeReload({ silentAll: true }).catch(
+      (): ProcessPollSnapshot => ({ activeGame: null, activeApps: [] })
+    )
+    gameAutoSwitch.markUserConnected()
+    const st = await connectOrReload()
+    if (st.state === 'connected' && snap.activeGame) {
+      const gameName = snap.activeGame
+      gameSwitchChain = gameSwitchChain
+        .then(() =>
+          gameAutoSwitch.handleProcessStateChange({
+            kind: 'game',
+            processName: gameName,
+            active: true
+          })
+        )
+        .catch(() => {
+          // ignore transient switch error
+        })
+      await gameSwitchChain
+    }
+    return singBox.getStatus()
   }
   const ruleProbe = new RuleProbeService(() => singBox.getStatus(), winHelper, diagnostics)
 
@@ -851,6 +884,7 @@ void app.whenReady().then(async () => {
     processWatcher,
     logger,
     syncAppWatcherBeforeReload,
+    connectWithInitialWatcherSync,
     waitForGameSwitchChain: () => gameSwitchChain,
     getWindow: () => getLiveMainWindow(),
     emit,
@@ -939,9 +973,7 @@ void app.whenReady().then(async () => {
   if (store.getConfig().autoConnectOnLaunch) {
     setTimeout(() => {
       if (singBox.getStatus().state === 'disconnected') {
-        void syncAppWatcherBeforeReload()
-          .catch(() => undefined)
-          .then(() => connectOrReload())
+        void connectWithInitialWatcherSync()
           .then((st) => {
             if (startupAutoConnectHudShown || st.state !== 'connected') return
             startupAutoConnectHudShown = true

@@ -3,6 +3,7 @@ import type { ServerNode } from '../../shared/types/server'
 import type { CoreStatus } from '../../shared/types/telemetry'
 import type { PushEventMap } from '../../shared/types/ipc'
 import { processNameKey } from '../../shared/processUtils'
+import type { AppLogger } from './AppLogger'
 import type { ProcessStateEvent } from './ProcessWatcher'
 
 export interface GameSwitchSnapshot {
@@ -33,6 +34,7 @@ export interface GameAutoSwitchDeps {
   emitGameDetected: (ev: { processName: string; active: boolean; tunSwitched: boolean }) => void
   emitNotice: (notice: PushEventMap['app:notice']) => void
   emitGameHud?: (trigger: GameHudTrigger) => void
+  logger?: AppLogger
 }
 
 /**
@@ -57,6 +59,16 @@ export class GameAutoSwitchController {
 
   syncActiveApps(apps: string[]): void {
     this.activeAppProcesses = new Set(apps.map((a) => processNameKey(a)).filter(Boolean))
+  }
+
+  /**
+   * Called when VPN is explicitly connected (manual connect or autoConnectOnLaunch)
+   * so closing an already-running game will restore the main server instead of disconnecting VPN.
+   */
+  markUserConnected(): void {
+    if (this.snapshot) {
+      this.snapshot.wasConnected = true
+    }
   }
 
   async handleProcessStateChange(ev: ProcessStateEvent): Promise<void> {
@@ -173,6 +185,10 @@ export class GameAutoSwitchController {
           if (!hotSwapped) {
             await this.deps.connectOrReload(desiredTun)
           }
+          this.deps.logger?.info(
+            'game',
+            `enter ${gameDisplayName} -> server=${gameServerLabel} wasConnected=${isCurrentlyActive} hotSwapped=${hotSwapped}`
+          )
         }
 
         this.deps.emitNotice({
@@ -228,14 +244,23 @@ export class GameAutoSwitchController {
       const gameDisplayName = snap.displayName || processName
 
       if (snap.wasConnected) {
+        const sameServer = restoreServerId === snap.gameServerId
         let hotSwapped = false
-        if (st.state === 'connected' && st.tunActive === normalTun && restoreServerId && this.deps.hotSwitchServer) {
-          const res = await this.deps.hotSwitchServer('main', restoreServerId)
-          hotSwapped = res.swapped
+        if (st.state === 'connected' && st.tunActive === normalTun) {
+          if (sameServer) {
+            hotSwapped = true
+          } else if (restoreServerId && this.deps.hotSwitchServer) {
+            const res = await this.deps.hotSwitchServer('main', restoreServerId)
+            hotSwapped = res.swapped
+          }
         }
         if (!hotSwapped) {
           await this.deps.connectOrReload(normalTun)
         }
+        this.deps.logger?.info(
+          'game',
+          `exit ${gameDisplayName} -> restore=${restoredName} wasConnected=true hotSwapped=${hotSwapped} tun=${st.tunActive}->${normalTun}`
+        )
         this.deps.emitNotice({
           level: 'info',
           title: `Игра закрыта (${gameDisplayName})`,
@@ -250,6 +275,7 @@ export class GameAutoSwitchController {
           wasConnected: true
         })
       } else {
+        this.deps.logger?.info('game', `exit ${gameDisplayName} -> wasConnected=false, disconnecting VPN`)
         await this.deps.disconnect()
         this.deps.emitNotice({
           level: 'info',
