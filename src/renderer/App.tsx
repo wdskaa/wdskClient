@@ -31,6 +31,7 @@ import { DiagnosticsBanner } from './components/layout/DiagnosticsBanner'
 import { OnboardingModal } from './components/onboarding/OnboardingModal'
 import { WhatsNewModal } from './components/modals/WhatsNewModal'
 import { UpdateModal } from './components/modals/UpdateModal'
+import { SaveConfigModal } from './components/modals/SaveConfigModal'
 import { ServerSelectedToast } from './components/common/ServerSelectedToast'
 import { JsonServerModal } from './components/servers/JsonServerModal'
 import { SettingsPage } from './pages/SettingsPage'
@@ -62,6 +63,8 @@ export const App: React.FC = () => {
   const updateSidebarLayout = useAppStore((s) => s.updateSidebarLayout)
   const globalJsonModalOpen = useAppStore((s) => s.globalJsonModalOpen)
   const closeGlobalJsonModal = useAppStore((s) => s.closeGlobalJsonModal)
+  const saveConfigModalOpen = useAppStore((s) => s.saveConfigModalOpen)
+  const closeSaveConfigModal = useAppStore((s) => s.closeSaveConfigModal)
   const upsertJsonServer = useAppStore((s) => s.upsertJsonServer)
   const diagnostics = useAppStore((s) => s.diagnostics)
   const refreshDiagnostics = useAppStore((s) => s.refreshDiagnostics)
@@ -166,7 +169,7 @@ export const App: React.FC = () => {
     }
   }, [coreStatus.state, resetTelemetry])
 
-  // Global Escape handler: 1) close UpdateModal, 2) close WhatsNew, 3) close Inspector, 4) cancel Layout Editor
+  // Global Escape handler: 1) UpdateModal, 2) SaveConfigModal, 3) WhatsNew, 4) Inspector, 5) Layout Editor
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
@@ -175,6 +178,11 @@ export const App: React.FC = () => {
           e.preventDefault()
           setUpdateModalOpen(false)
         }
+        return
+      }
+      if (saveConfigModalOpen) {
+        e.preventDefault()
+        closeSaveConfigModal()
         return
       }
       if (whatsNewOpen) {
@@ -198,6 +206,8 @@ export const App: React.FC = () => {
     updateModalOpen,
     updateState?.phase,
     setUpdateModalOpen,
+    saveConfigModalOpen,
+    closeSaveConfigModal,
     whatsNewOpen,
     handleCloseWhatsNew,
     inspectorTarget,
@@ -655,6 +665,9 @@ export const App: React.FC = () => {
       {updateModalOpen && updateState?.latest && (
         <UpdateModal state={updateState} onClose={() => setUpdateModalOpen(false)} />
       )}
+
+      {/* Save Layout & Style Config Modal (opened from Settings or Layout Editor) */}
+      {saveConfigModalOpen && <SaveConfigModal onClose={closeSaveConfigModal} />}
     </div>
   )
 }

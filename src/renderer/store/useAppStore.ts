@@ -15,12 +15,16 @@ import type { DeepPartial, StartupDiagnosticsReport, UpdateState } from '../../s
 import { DEFAULT_CONFIG } from '../../shared/constants'
 import {
   BUILTIN_LAYOUT_PROFILES,
-  createDefaultTabWidgets,
+  buildDeleteLayoutProfileUpdate,
+  buildResetTabState,
+  buildSavedLayoutProfileUpdate,
+  buildSwitchLayoutProfileUpdate,
   migrateLayoutConfig,
   REF_VIEWPORT_H,
   REF_VIEWPORT_W,
   round5
 } from '../../shared/layoutPresets'
+import { computeSaveConfigSummary } from '../../shared/saveConfigSummary'
 
 export type NavTab = 'dashboard' | 'servers' | 'rules' | 'speed' | 'extras' | 'settings'
 
@@ -83,6 +87,7 @@ interface AppState {
   subUrlBusy: boolean
   subUrlError: string | null
   globalJsonModalOpen: boolean
+  saveConfigModalOpen: boolean
   onboardingOpen: boolean
   updateState: UpdateState | null
   updateModalOpen: boolean
@@ -121,6 +126,8 @@ interface AppState {
   submitSubUrl: () => Promise<void>
   openGlobalJsonModal: () => void
   closeGlobalJsonModal: () => void
+  openSaveConfigModal: () => void
+  closeSaveConfigModal: () => void
 
   // Inspector Popover
   openInspector: (target: InspectorTarget) => void
@@ -191,6 +198,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   subUrlBusy: false,
   subUrlError: null,
   globalJsonModalOpen: false,
+  saveConfigModalOpen: false,
   onboardingOpen: false,
   updateState: null,
   updateModalOpen: false,
@@ -506,6 +514,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   openGlobalJsonModal: () => set({ globalJsonModalOpen: true, inspectorTarget: null }),
   closeGlobalJsonModal: () => set({ globalJsonModalOpen: false }),
+  openSaveConfigModal: () => set({ saveConfigModalOpen: true, inspectorTarget: null }),
+  closeSaveConfigModal: () => set({ saveConfigModalOpen: false }),
 
   // --- Inspector Popover ---
   openInspector: (target) => set({ inspectorTarget: target }),
@@ -780,101 +790,82 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   saveLayoutAsProfile: async (name) => {
-    const trimmed = name.trim()
-    if (!trimmed) return
     const cfg = get().config
     const active = getActiveProfile(cfg)
-    const existingIdx = cfg.layout.profiles.findIndex(
-      (p) => p.name.trim().toLowerCase() === trimmed.toLowerCase()
-    )
-    const existing = existingIdx >= 0 ? cfg.layout.profiles[existingIdx] : null
-
-    if (existing?.builtin) {
+    const res = buildSavedLayoutProfileUpdate(cfg.layout, active, cfg.theme, cfg.uiScale ?? 1, name)
+    if (res.status === 'empty') return
+    if (res.status === 'builtin-conflict') {
       get().showNotice(
         'Встроенный пресет нельзя перезаписать',
-        `Выберите другое имя вместо «${trimmed}».`,
+        `Выберите другое имя вместо «${res.name}».`,
         'warning'
       )
       return
     }
 
-    const targetId = existing ? existing.id : `profile-${Date.now().toString(36)}`
-    const snapshot: LayoutProfile = {
-      ...structuredClone(active),
-      id: targetId,
-      name: trimmed,
-      builtin: false,
-      themeSnapshot: structuredClone(cfg.theme),
-      uiScale: cfg.uiScale ?? 1
-    }
-
-    const nextProfiles =
-      existingIdx >= 0
-        ? cfg.layout.profiles.map((p, i) => (i === existingIdx ? snapshot : p))
-        : [...cfg.layout.profiles, snapshot]
+    const existingTarget = res.existed
+      ? cfg.layout.profiles.find((p) => p.id === res.targetId) ?? null
+      : null
+    const diffSummary = computeSaveConfigSummary({
+      activeProfile: active,
+      theme: cfg.theme,
+      uiScale: cfg.uiScale ?? 1,
+      overwriteTarget: existingTarget
+    })
+    const summaryText =
+      diffSummary.items.length > 0
+        ? `${res.existed ? 'Обновлено' : 'Сохранено'}: ${diffSummary.items.map((i) => i.label).join(', ')}.`
+        : res.existed
+          ? 'Конфиг актуален — без новых изменений.'
+          : 'Сохранены текущие раскладка и оформление.'
 
     if (get().layoutEditMode) {
-      set({ layoutEditDirty: false, layoutEditSnapshot: null })
+      set({ layoutEditDirty: false, layoutEditSnapshot: structuredClone(res.nextLayout) })
     }
-    await get().patchConfig({
-      layout: {
-        ...cfg.layout,
-        activeProfileId: targetId,
-        profiles: nextProfiles
-      }
-    })
+    await get().patchConfig({ layout: res.nextLayout })
     get().showNotice(
-      existing ? `Конфиг «${trimmed}» обновлён` : `Конфиг «${trimmed}» сохранён`,
-      'Сохранены раскладка, обои, цвета, анимации, эффекты и масштаб.',
+      res.existed ? `Конфиг «${res.name}» обновлён` : `Конфиг «${res.name}» сохранён`,
+      summaryText,
       'info'
     )
   },
 
   switchLayoutProfile: async (id) => {
     const cfg = get().config
-    const target = cfg.layout.profiles.find((p) => p.id === id)
-    if (!target) return
+    const res = buildSwitchLayoutProfileUpdate(cfg.layout, id)
+    if (!res) return
+
     const patch: DeepPartial<AppConfig> = {
-      layout: { ...cfg.layout, activeProfileId: id }
+      layout: res.nextLayout
     }
-    if (target.themeSnapshot) {
-      patch.theme = structuredClone(target.themeSnapshot)
+    if (res.theme) {
+      patch.theme = res.theme
     }
-    if (typeof target.uiScale === 'number' && Number.isFinite(target.uiScale)) {
-      patch.uiScale = target.uiScale
+    if (res.uiScale !== undefined) {
+      patch.uiScale = res.uiScale
     }
     await get().patchConfig(patch)
     get().showNotice(
-      `Конфиг «${target.name}» применён`,
-      target.themeSnapshot
-        ? 'Применены раскладка, обои, цвета и эффекты профиля.'
-        : 'Применена раскладка профиля.',
+      `Конфиг «${res.target.name}» применён`,
+      res.target.builtin
+        ? 'Применена встроенная раскладка — обои, цвета и эффекты сохранены.'
+        : res.target.themeSnapshot
+          ? 'Применены раскладка, обои, цвета и эффекты профиля.'
+          : 'Применена раскладка профиля.',
       'info'
     )
   },
 
   deleteLayoutProfile: async (id) => {
     const cfg = get().config
-    const target = cfg.layout.profiles.find((p) => p.id === id)
-    if (!target || target.builtin) return
-    const remaining = cfg.layout.profiles.filter((p) => p.id !== id)
-    const nextActive =
-      cfg.layout.activeProfileId === id ? remaining[0]?.id ?? 'builtin-default' : cfg.layout.activeProfileId
-    await get().patchConfig({
-      layout: {
-        ...cfg.layout,
-        activeProfileId: nextActive,
-        profiles: remaining
-      }
-    })
+    const nextLayout = buildDeleteLayoutProfileUpdate(cfg.layout, id)
+    if (!nextLayout) return
+    await get().patchConfig({ layout: nextLayout })
   },
 
   resetTabLayout: async (tabId) => {
     await get().updateActiveProfile((p) => {
-      p.tabs[tabId] = {
-        mode: p.id === 'builtin-default' ? 'flow' : 'freeform',
-        widgets: createDefaultTabWidgets(tabId)
-      }
+      p.tabs[tabId] = buildResetTabState(p, tabId)
       return p
     })
   },
@@ -1060,6 +1051,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteServerGroup: async (id) => {
     const cfg = get().config
     const nextProfiles = cfg.layout.profiles.map((p) => {
+      if (p.builtin && p.id !== cfg.layout.activeProfileId) return p
       const nextP = structuredClone(p)
       for (const tabKey of Object.keys(nextP.tabs) as EditableTabId[]) {
         nextP.tabs[tabKey].widgets = nextP.tabs[tabKey].widgets.filter(

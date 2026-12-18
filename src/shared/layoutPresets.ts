@@ -1,3 +1,4 @@
+import type { ThemeConfig } from './types/config'
 import type {
   EditableTabId,
   LayoutProfile,
@@ -184,6 +185,235 @@ export const DEFAULT_LAYOUT_CONFIG: LayoutStateConfig = {
   profiles: structuredClone(BUILTIN_LAYOUT_PROFILES)
 }
 
+const BUILTIN_PROFILE_MAP: ReadonlyMap<string, LayoutProfile> = new Map(
+  BUILTIN_LAYOUT_PROFILES.map((p) => [p.id, p])
+)
+
+/**
+ * Возвращает чистую заводскую копию встроенного пресета (без themeSnapshot и uiScale).
+ */
+export function getFreshBuiltinProfile(id: string): LayoutProfile | null {
+  const tpl = BUILTIN_PROFILE_MAP.get(id)
+  return tpl ? structuredClone(tpl) : null
+}
+
+export function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return (
+      '[' +
+      value.map((item) => (item === undefined ? 'null' : stableStringify(item))).join(',') +
+      ']'
+    )
+  }
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort()
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify(obj[k])).join(',') + '}'
+}
+
+const BUILTIN_FACTORY_SIGNATURES: ReadonlyMap<string, string> = new Map(
+  BUILTIN_LAYOUT_PROFILES.map((p) => [p.id, stableStringify({ sidebar: p.sidebar, tabs: p.tabs })])
+)
+
+/**
+ * Проверяет, отличается ли раскладка встроенного пресета (сайдбар или виджеты вкладок)
+ * от его чистого заводского состояния.
+ */
+export function isBuiltinProfileModified(profile: LayoutProfile): boolean {
+  if (!profile.builtin) return false
+  const factorySig = BUILTIN_FACTORY_SIGNATURES.get(profile.id)
+  if (factorySig === undefined) return false
+  return stableStringify({ sidebar: profile.sidebar, tabs: profile.tabs }) !== factorySig
+}
+
+/**
+ * Восстанавливает встроенные пресеты раскладки к их чистым заводским значениям.
+ * Если передан `preserveActiveId`, активный встроенный пресет сохраняет свои текущие
+ * несохранённые правки (чтобы они не пропали при рестарте), при этом все неактивные
+ * встроенные пресеты очищаются до заводских.
+ */
+export function restoreBuiltinProfiles(
+  profiles: LayoutProfile[],
+  opts?: { preserveActiveId?: string }
+): { profiles: LayoutProfile[]; changed: boolean } {
+  let changed = false
+  const preserveId = opts?.preserveActiveId
+
+  const next = profiles.map((p) => {
+    const factory = BUILTIN_PROFILE_MAP.get(p.id)
+    if (!factory) return p
+
+    if (preserveId && p.id === preserveId) {
+      if (p.themeSnapshot !== undefined || p.uiScale !== undefined || !p.builtin) {
+        changed = true
+        const cleaned = structuredClone(p)
+        cleaned.builtin = true
+        delete cleaned.themeSnapshot
+        delete cleaned.uiScale
+        return cleaned
+      }
+      return p
+    }
+
+    const dirty =
+      !p.builtin ||
+      p.name !== factory.name ||
+      p.themeSnapshot !== undefined ||
+      p.uiScale !== undefined ||
+      isBuiltinProfileModified(p)
+    if (!dirty) return p
+
+    changed = true
+    return structuredClone(factory)
+  })
+
+  return { profiles: changed ? next : profiles, changed }
+}
+
+export type SaveLayoutProfileResult =
+  | { status: 'empty' }
+  | { status: 'builtin-conflict'; name: string }
+  | { status: 'ok'; existed: boolean; name: string; targetId: string; nextLayout: LayoutStateConfig }
+
+/**
+ * Сохраняет текущую раскладку + оформление как пользовательский конфиг, переключает его
+ * в активные и возвращает все встроенные пресеты в чистое заводское состояние.
+ */
+export function buildSavedLayoutProfileUpdate(
+  layout: LayoutStateConfig,
+  active: LayoutProfile,
+  theme: ThemeConfig,
+  uiScale: number,
+  rawName: string,
+  now = Date.now()
+): SaveLayoutProfileResult {
+  const trimmed = rawName.trim()
+  if (!trimmed) return { status: 'empty' }
+
+  const existingIdx = layout.profiles.findIndex(
+    (p) => p.name.trim().toLowerCase() === trimmed.toLowerCase()
+  )
+  const existing = existingIdx >= 0 ? layout.profiles[existingIdx] : null
+
+  if (existing?.builtin) {
+    return { status: 'builtin-conflict', name: trimmed }
+  }
+
+  const targetId = existing ? existing.id : `profile-${now.toString(36)}`
+  const snapshot: LayoutProfile = {
+    ...structuredClone(active),
+    id: targetId,
+    name: trimmed,
+    builtin: false,
+    themeSnapshot: structuredClone(theme),
+    uiScale: uiScale ?? 1
+  }
+
+  const mergedProfiles =
+    existingIdx >= 0
+      ? layout.profiles.map((p, i) => (i === existingIdx ? snapshot : p))
+      : [...layout.profiles, snapshot]
+
+  const { profiles: nextProfiles } = restoreBuiltinProfiles(mergedProfiles)
+
+  return {
+    status: 'ok',
+    existed: Boolean(existing),
+    name: trimmed,
+    targetId,
+    nextLayout: {
+      ...layout,
+      activeProfileId: targetId,
+      profiles: nextProfiles
+    }
+  }
+}
+
+export interface SwitchLayoutProfileResult {
+  target: LayoutProfile
+  nextLayout: LayoutStateConfig
+  theme?: ThemeConfig
+  uiScale?: number
+}
+
+/**
+ * Переключает активный профиль раскладки.
+ * - Повторный клик по уже активному встроенному пресету игнорируется (не стирает несохранённые правки).
+ * - При переключении все встроенные пресеты возвращаются к заводским значениям.
+ * - Встроенные пресеты никогда не возвращают theme/uiScale (сбрасывается только раскладка и виджеты).
+ */
+export function buildSwitchLayoutProfileUpdate(
+  layout: LayoutStateConfig,
+  id: string
+): SwitchLayoutProfileResult | null {
+  const target = layout.profiles.find((p) => p.id === id)
+  if (!target) return null
+  if (id === layout.activeProfileId && target.builtin) return null
+
+  const { profiles: nextProfiles } = restoreBuiltinProfiles(layout.profiles)
+  const resolvedTarget = nextProfiles.find((p) => p.id === id) ?? target
+
+  const result: SwitchLayoutProfileResult = {
+    target: resolvedTarget,
+    nextLayout: {
+      ...layout,
+      activeProfileId: id,
+      profiles: nextProfiles
+    }
+  }
+
+  if (!resolvedTarget.builtin) {
+    if (resolvedTarget.themeSnapshot) {
+      result.theme = structuredClone(resolvedTarget.themeSnapshot)
+    }
+    if (typeof resolvedTarget.uiScale === 'number' && Number.isFinite(resolvedTarget.uiScale)) {
+      result.uiScale = resolvedTarget.uiScale
+    }
+  }
+
+  return result
+}
+
+/**
+ * Удаляет пользовательский профиль, не затрагивая несохранённые правки на активном встроенном пресете.
+ */
+export function buildDeleteLayoutProfileUpdate(
+  layout: LayoutStateConfig,
+  id: string
+): LayoutStateConfig | null {
+  const target = layout.profiles.find((p) => p.id === id)
+  if (!target || target.builtin) return null
+  const remaining = layout.profiles.filter((p) => p.id !== id)
+  const nextActive =
+    layout.activeProfileId === id ? remaining[0]?.id ?? 'builtin-default' : layout.activeProfileId
+  const { profiles: cleanedRemaining } = restoreBuiltinProfiles(remaining, {
+    preserveActiveId: layout.activeProfileId === id ? undefined : nextActive
+  })
+  return {
+    ...layout,
+    activeProfileId: nextActive,
+    profiles: cleanedRemaining
+  }
+}
+
+/**
+ * Возвращает сброшенное состояние конкретной вкладки (для встроенных — их заводской шаблон).
+ */
+export function buildResetTabState(profile: LayoutProfile, tabId: EditableTabId): TabLayoutState {
+  const freshBuiltin = profile.builtin ? getFreshBuiltinProfile(profile.id) : null
+  if (freshBuiltin) {
+    return freshBuiltin.tabs[tabId]
+  }
+  return {
+    mode: 'freeform',
+    widgets: createDefaultTabWidgets(tabId)
+  }
+}
+
 const LEGACY_MONOLITH_TYPES: ReadonlySet<WidgetType> = new Set([
   'servers-page-block',
   'rules-page-block',
@@ -299,7 +529,17 @@ export function migrateLayoutConfig(raw: Partial<LayoutStateConfig> | undefined 
     return { layout: structuredClone(DEFAULT_LAYOUT_CONFIG), migrated: true }
   }
   if (raw.layoutVersion === CURRENT_LAYOUT_VERSION) {
-    return { layout: raw as LayoutStateConfig, migrated: false }
+    const typed = raw as LayoutStateConfig
+    const { profiles: cleanedProfiles, changed } = restoreBuiltinProfiles(typed.profiles, {
+      preserveActiveId: typed.activeProfileId
+    })
+    if (!changed) {
+      return { layout: typed, migrated: false }
+    }
+    return {
+      layout: { ...typed, profiles: cleanedProfiles },
+      migrated: true
+    }
   }
 
   const injectV5Enhancements = (prof: LayoutProfile): void => {
@@ -429,13 +669,18 @@ export function migrateLayoutConfig(raw: Partial<LayoutStateConfig> | undefined 
     return cloned
   })
 
+  const activeProfileId = raw.activeProfileId || 'builtin-default'
+  const { profiles: cleanedProfiles } = restoreBuiltinProfiles(nextProfiles, {
+    preserveActiveId: activeProfileId
+  })
+
   return {
     layout: {
       layoutVersion: CURRENT_LAYOUT_VERSION,
-      activeProfileId: raw.activeProfileId || 'builtin-default',
+      activeProfileId,
       snapToGrid: raw.snapToGrid ?? true,
       gridSize: raw.gridSize ?? 16,
-      profiles: nextProfiles
+      profiles: cleanedProfiles
     },
     migrated: true
   }

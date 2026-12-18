@@ -20,23 +20,14 @@ export const LayoutEditorToolbar: React.FC = () => {
   const exitLayoutEditMode = useAppStore((s) => s.exitLayoutEditMode)
   const cancelLayoutEditMode = useAppStore((s) => s.cancelLayoutEditMode)
   const patchConfig = useAppStore((s) => s.patchConfig)
-  const saveLayoutAsProfile = useAppStore((s) => s.saveLayoutAsProfile)
+  const openSaveConfigModal = useAppStore((s) => s.openSaveConfigModal)
   const resetTabLayout = useAppStore((s) => s.resetTabLayout)
 
   const [catalogOpen, setCatalogOpen] = useState(false)
-  const [saveOpen, setSaveOpen] = useState(false)
-  const [profileName, setProfileName] = useState('')
 
   const currentTab: EditableTabId = activeTab === 'settings' ? 'dashboard' : activeTab
   const profile = getActiveProfile(config)
   const snap = config.layout.snapToGrid
-
-  const handleSaveAs = async (): Promise<void> => {
-    if (!profileName.trim()) return
-    await saveLayoutAsProfile(profileName.trim())
-    setProfileName('')
-    setSaveOpen(false)
-  }
 
   return (
     <>
@@ -90,43 +81,14 @@ export const LayoutEditorToolbar: React.FC = () => {
             <Grid3X3 className="w-3.5 h-3.5" /> Сетка: {snap ? 'ВКЛ' : 'ВЫКЛ'}
           </button>
 
-          {saveOpen ? (
-            <div className="flex items-center gap-1 bg-black/45 border border-white/20 rounded-xl px-2 py-1">
-              <input
-                autoFocus
-                value={profileName}
-                onChange={(e) => setProfileName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleSaveAs()
-                  if (e.key === 'Escape') {
-                    e.stopPropagation()
-                    setSaveOpen(false)
-                  }
-                }}
-                placeholder="Имя конфига (напр. Аниме)"
-                className="w-40 bg-transparent text-xs text-white placeholder-slate-400 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => void handleSaveAs()}
-                className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
-              >
-                <Check className="w-4 h-4" />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setProfileName(profile.builtin ? '' : profile.name)
-                setSaveOpen(true)
-              }}
-              title="Сохранить полный конфиг (раскладка + обои, цвета, эффекты). Совпадающее имя перезапишет профиль."
-              className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center gap-1"
-            >
-              <Save className="w-3.5 h-3.5" /> Сохранить конфиг
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={openSaveConfigModal}
+            title="Сохранить полный конфиг (раскладка + обои, цвета, эффекты)"
+            className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center gap-1 transition"
+          >
+            <Save className="w-3.5 h-3.5 accent-text" /> Сохранить конфиг
+          </button>
 
           <button
             type="button"

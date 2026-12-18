@@ -24,10 +24,12 @@ import {
   Zap,
   RefreshCw,
   Loader2,
-  ArrowUpCircle
+  ArrowUpCircle,
+  AlertTriangle
 } from 'lucide-react'
 import { ANIMATION_PRESETS, DEFAULT_ANIMATION_CONFIG } from '../../shared/animationPresets'
 import { DEFAULT_CONFIG, DEFAULT_CURSOR_EFFECTS, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
+import { isBuiltinProfileModified } from '../../shared/layoutPresets'
 import type {
   AnimationConfig,
   AnimationPresetId,
@@ -126,7 +128,7 @@ export const SettingsPage: React.FC = () => {
   const config = useAppStore((s) => s.config)
   const patchConfig = useAppStore((s) => s.patchConfig)
   const enterLayoutEditMode = useAppStore((s) => s.enterLayoutEditMode)
-  const saveLayoutAsProfile = useAppStore((s) => s.saveLayoutAsProfile)
+  const openSaveConfigModal = useAppStore((s) => s.openSaveConfigModal)
   const switchLayoutProfile = useAppStore((s) => s.switchLayoutProfile)
   const deleteLayoutProfile = useAppStore((s) => s.deleteLayoutProfile)
   const showNotice = useAppStore((s) => s.showNotice)
@@ -136,7 +138,6 @@ export const SettingsPage: React.FC = () => {
   const checkForUpdates = useAppStore((s) => s.checkForUpdates)
   const [advancedNetOpen, setAdvancedNetOpen] = useState(false)
   const [hotkeysModalOpen, setHotkeysModalOpen] = useState(false)
-  const [profileNameDraft, setProfileNameDraft] = useState('')
 
   const { theme } = config
   const anim = theme.animations ?? DEFAULT_ANIMATION_CONFIG
@@ -467,42 +468,22 @@ export const SettingsPage: React.FC = () => {
                 Сохранённые конфиги (раскладка + обои, цвета, эффекты)
               </div>
               <div className="text-[11px] text-slate-400">
-                Сохраняйте готовые стили («Аниме», «Машины») и переключайтесь в 1 клик; совпадающее имя перезапишет
-                профиль
+                Сохраняйте готовые стили и переключайтесь между ними в 1 клик
               </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={profileNameDraft}
-                onChange={(e) => setProfileNameDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && profileNameDraft.trim()) {
-                    void saveLayoutAsProfile(profileNameDraft.trim())
-                    setProfileNameDraft('')
-                  }
-                }}
-                placeholder="Имя (напр. Аниме)"
-                className="w-40 bg-black/45 border border-white/12 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-white/30"
-              />
-              <button
-                type="button"
-                disabled={!profileNameDraft.trim()}
-                onClick={() => {
-                  if (!profileNameDraft.trim()) return
-                  void saveLayoutAsProfile(profileNameDraft.trim())
-                  setProfileNameDraft('')
-                }}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center gap-1.5 disabled:opacity-40 transition"
-              >
-                <Save className="w-3.5 h-3.5 accent-text" /> Сохранить
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={openSaveConfigModal}
+              className="px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-white/10 hover:bg-white/18 border border-white/15 hover:border-[rgba(var(--acc-rgb),0.5)] text-white cursor-pointer flex items-center gap-1.5 transition shrink-0"
+            >
+              <Save className="w-3.5 h-3.5 accent-text" /> Сохранить конфиг
+            </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {config.layout.profiles.map((prof) => {
               const active = prof.id === config.layout.activeProfileId
+              const builtinDirty = active && prof.builtin && isBuiltinProfileModified(prof)
               return (
                 <div
                   key={prof.id}
@@ -518,11 +499,15 @@ export const SettingsPage: React.FC = () => {
                     className="flex-1 text-left min-w-0 cursor-pointer"
                   >
                     <div className="text-xs font-semibold text-white truncate">{prof.name}</div>
-                    <div className="text-[10px] font-mono text-slate-400">
+                    <div className={`text-[10px] font-mono ${builtinDirty ? 'text-amber-300' : 'text-slate-400'}`}>
                       {active
-                        ? prof.themeSnapshot
-                          ? '● Активен · Стиль + Раскладка'
-                          : '● Активен'
+                        ? builtinDirty
+                          ? '● Активен · не сохранён'
+                          : prof.themeSnapshot
+                            ? '● Активен · Стиль + Раскладка'
+                            : prof.builtin
+                              ? '● Активен · Встроенный'
+                              : '● Активен · Раскладка'
                         : prof.builtin
                           ? 'Встроенный'
                           : prof.themeSnapshot
@@ -543,6 +528,18 @@ export const SettingsPage: React.FC = () => {
                 </div>
               )
             })}
+          </div>
+
+          <div className="flex items-start gap-2.5 px-3 py-2.5 rounded-xl border border-amber-400/35 bg-amber-500/10 text-[11px] leading-relaxed text-amber-100/90">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold text-amber-300">Важно: сохраняйте свой стиль.</span>{' '}
+              Встроенные пресеты (<span className="text-white/95">По умолчанию</span>,{' '}
+              <span className="text-white/95">Минимал</span>, <span className="text-white/95">Подробно</span>) всегда
+              остаются заводскими — если настроить раскладку на одном из них и переключиться на другой профиль без
+              сохранения, изменения пропадут. При смене встроенного пресета сбрасываются только расположение и виджеты —{' '}
+              <span className="text-white/95">обои, цвета, эффекты и масштаб сохраняются</span>.
+            </div>
           </div>
         </div>
 
