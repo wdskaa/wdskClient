@@ -24,6 +24,7 @@ export class TrayWindowManager {
   private currentHeight = DEFAULT_HEIGHT
   private loaded = false
   private pendingShow = false
+  private disposed = false
   private idleReapTimer: NodeJS.Timeout | null = null
   private revealFallbackTimer: NodeJS.Timeout | null = null
 
@@ -106,7 +107,7 @@ export class TrayWindowManager {
         this.clearRevealFallback()
         this.revealFallbackTimer = setTimeout(() => {
           this.revealFallbackTimer = null
-          if (this.pendingShow && !win.isDestroyed()) {
+          if (!this.disposed && this.pendingShow && !win.isDestroyed()) {
             this.pendingShow = false
             this.reveal(win)
           }
@@ -132,9 +133,9 @@ export class TrayWindowManager {
       }
     })
 
-    // Prevent Alt+F4 or accidental close from destroying pre-warmed tray window
+    // Prevent Alt+F4 or accidental close from destroying pre-warmed tray window (unless shutting down)
     win.on('close', (e) => {
-      if (!win.isDestroyed()) {
+      if (!this.disposed && !win.isDestroyed()) {
         e.preventDefault()
         win.hide()
       }
@@ -160,6 +161,7 @@ export class TrayWindowManager {
   }
 
   public toggle(tray: Tray): void {
+    if (this.disposed) return
     this.clearReapTimer()
     const existing = this.getWindow()
 
@@ -188,6 +190,7 @@ export class TrayWindowManager {
   }
 
   private reveal(win: BrowserWindow): void {
+    if (this.disposed || win.isDestroyed()) return
     this.clearReapTimer()
     this.ignoreBlurUntil = Date.now() + 220
     win.setAlwaysOnTop(true, 'pop-up-menu')
@@ -213,6 +216,7 @@ export class TrayWindowManager {
    * For bottom taskbar, anchorY stays locked near the taskbar so the popup grows upward cleanly.
    */
   public resize(rawHeight: number): void {
+    if (this.disposed) return
     if (typeof rawHeight !== 'number' || !Number.isFinite(rawHeight)) return
     const win = this.getWindow()
     if (!win) return
@@ -237,6 +241,7 @@ export class TrayWindowManager {
   }
 
   public destroy(): void {
+    this.disposed = true
     this.clearReapTimer()
     this.clearRevealFallback()
     this.pendingShow = false

@@ -72,11 +72,16 @@ if (!gotLock) {
 }
 
 let mainWindow: BrowserWindow | null = null
+let recreateMainWindow: (() => BrowserWindow) | null = null
 let tray: Tray | null = null
 let trayWindowManager: TrayWindowManager | null = null
 let gameHudManager: GameHudWindowManager | null = null
 let lastLiveAccent: LiveAccentColor | null = null
 let isQuitting = false
+
+function getLiveMainWindow(): BrowserWindow | null {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+}
 
 function resolveResource(relPath: string): string {
   if (app.isPackaged) {
@@ -158,7 +163,22 @@ function createWindow(
   win.on('minimize', () => handleVisibility(true))
   win.on('show', () => handleVisibility(false))
   win.on('restore', () => handleVisibility(false))
-  win.on('closed', () => clearHideTrim())
+  win.on('closed', () => {
+    clearHideTrim()
+    if (mainWindow === win) {
+      mainWindow = null
+    }
+  })
+
+  let rendererReloadTimestamps: number[] = []
+  win.webContents.on('render-process-gone', (_ev, details) => {
+    if (isQuitting || details.reason === 'clean-exit' || win.isDestroyed()) return
+    const now = Date.now()
+    rendererReloadTimestamps = rendererReloadTimestamps.filter((ts) => now - ts < 60_000)
+    if (rendererReloadTimestamps.length >= 3) return
+    rendererReloadTimestamps.push(now)
+    win.reload()
+  })
 
   win.on('close', (e) => {
     if (!isQuitting && shouldHideOnClose()) {
@@ -189,7 +209,7 @@ function createWindow(
 }
 
 function updateTrayIcon(state: string, mode: string, serverName?: string): void {
-  if (!tray) return
+  if (!tray || tray.isDestroyed()) return
   const file =
     state === 'connected'
       ? mode === 'happ-bridge'
@@ -211,11 +231,12 @@ function updateTrayIcon(state: string, mode: string, serverName?: string): void 
 }
 
 app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.show()
-    mainWindow.focus()
-  }
+  if (isQuitting) return
+  const win = getLiveMainWindow() ?? recreateMainWindow?.() ?? null
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
 })
 
 void app.whenReady().then(async () => {
@@ -661,10 +682,23 @@ void app.whenReady().then(async () => {
     telemetry.stop()
     zapretDoctor.cancel()
     try {
-      await singBox.stop()
-      await networkGuard.enforceOnce(true)
+      await Promise.race([
+        (async () => {
+          await singBox.stop()
+          await networkGuard.enforceOnce(true)
+        })(),
+        new Promise<void>((resolve) => setTimeout(resolve, 4500))
+      ])
+    } catch {
+      // Never block shutdown on cleanup failure
     } finally {
       routingSync.stopPacServer()
+      const liveMain = getLiveMainWindow()
+      if (liveMain) {
+        liveMain.removeAllListeners('close')
+        liveMain.destroy()
+        mainWindow = null
+      }
       quitCleanupDone = true
     }
   }
@@ -744,26 +778,37 @@ void app.whenReady().then(async () => {
     },
     ruleProbe,
     processWatcher,
-    getWindow: () => mainWindow,
+    getWindow: () => getLiveMainWindow(),
     emit,
     connectOrReload,
     hotSwitchOrReload
   })
 
-  const startMinimized = process.argv.includes('--minimized')
-  mainWindow = createWindow(
-    startMinimized,
-    () => store.getConfig().minimizeToTrayOnClose !== false,
-    (hidden) => {
-      if (!hidden && mainWindow && !mainWindow.isDestroyed()) {
-        const { tick } = telemetry.getLastSnapshot()
-        if (tick) {
-          mainWindow.webContents.send('telemetry:tick', tick)
+  const buildMainWindow = (minimized: boolean): BrowserWindow =>
+    createWindow(
+      minimized,
+      () => store.getConfig().minimizeToTrayOnClose !== false,
+      (hidden) => {
+        const win = getLiveMainWindow()
+        if (!hidden && win) {
+          const { tick } = telemetry.getLastSnapshot()
+          if (tick) {
+            win.webContents.send('telemetry:tick', tick)
+          }
+          appUpdater.checkIfStale()
         }
-        appUpdater.checkIfStale()
       }
-    }
-  )
+    )
+
+  recreateMainWindow = () => {
+    const existing = getLiveMainWindow()
+    if (existing) return existing
+    mainWindow = buildMainWindow(false)
+    return mainWindow
+  }
+
+  const startMinimized = process.argv.includes('--minimized')
+  mainWindow = buildMainWindow(startMinimized)
   // Tray popup window is now created lazily on first right-click and reaped after 35s idle (saves ~90 MB RAM)
 
   // Setup System Tray with custom violet-blue glass popup menu on right-click
@@ -774,21 +819,28 @@ void app.whenReady().then(async () => {
   tray.setToolTip('wdskClient — Отключено')
 
   tray.on('click', () => {
+    if (isQuitting) return
     trayWindowManager?.hide()
-    if (!mainWindow) return
-    if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
-      mainWindow.hide()
+    const existing = getLiveMainWindow()
+    if (!existing) {
+      const recreated = recreateMainWindow?.() ?? null
+      if (!recreated || recreated.isDestroyed()) return
+      recreated.show()
+      recreated.focus()
+      return
+    }
+    if (existing.isVisible() && !existing.isMinimized()) {
+      existing.hide()
     } else {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
+      if (existing.isMinimized()) existing.restore()
+      existing.show()
+      existing.focus()
     }
   })
 
   tray.on('right-click', () => {
-    if (tray) {
-      trayWindowManager?.toggle(tray)
-    }
+    if (isQuitting || !tray || tray.isDestroyed()) return
+    trayWindowManager?.toggle(tray)
   })
 
   networkGuard.start()
@@ -848,12 +900,20 @@ void app.whenReady().then(async () => {
     }, 1200)
   }
 
+  app.on('window-all-closed', () => {
+    if (!isQuitting && store.getConfig().minimizeToTrayOnClose !== false && tray && !tray.isDestroyed()) {
+      return
+    }
+    app.quit()
+  })
+
   app.on('before-quit', (e) => {
     if (quitCleanupDone) return
     e.preventDefault()
     if (quitCleanupStarted) return
     void runGracefulShutdown().finally(() => {
-      app.quit()
+      // Force-exit once graceful cleanup completes so no hidden popup/HUD close handler can veto exit
+      app.exit(0)
     })
   })
 

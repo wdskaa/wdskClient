@@ -10,6 +10,7 @@ vi.mock('electron', () => ({
 import { DEFAULT_CONFIG } from '../src/shared/constants'
 import {
   BRAND_HUD_ACCENT,
+  GameHudWindowManager,
   HUD_EDGE_OFFSET,
   HUD_HEIGHT,
   HUD_WIDTH,
@@ -130,5 +131,22 @@ describe('GameHudWindowManager pure helpers', () => {
     const boosted = resolveHudAccent(darkCfg, null)
     const [r, g, b] = boosted.accentRgb.split(',').map((v) => Number(v.trim()))
     expect(Math.max(r, g, b)).toBeGreaterThanOrEqual(150)
+  })
+
+  it('ignores show() after destroy() so shutdown can never spawn a zombie HUD window', () => {
+    const mgr = new GameHudWindowManager('preload.js', undefined, 'index.html')
+    mgr.destroy()
+    const id = mgr.show({
+      kind: 'update-available',
+      corner: 'top-right',
+      durationMs: 4200,
+      titleLine: 'wdskClient · Доступно обновление',
+      serverName: 'v2.2',
+      countryCode: 'UN',
+      accentHex: '#7c5cff',
+      accentRgb: '124, 92, 255',
+      useBrandGradient: true
+    })
+    expect(id).toBe(0)
   })
 })

@@ -118,6 +118,7 @@ export class GameHudWindowManager {
   private win: BrowserWindow | null = null
   private loaded = false
   private rendererReady = false
+  private disposed = false
   private seqId = 0
   private pendingPayload: GameHudPayload | null = null
   private pendingDisplay: Display | null = null
@@ -255,7 +256,7 @@ export class GameHudWindowManager {
     })
 
     win.on('close', (e) => {
-      if (!win.isDestroyed()) {
+      if (!this.disposed && !win.isDestroyed()) {
         e.preventDefault()
         win.hide()
       }
@@ -288,9 +289,29 @@ export class GameHudWindowManager {
     this.revealFallbackTimer = setTimeout(() => {
       this.revealFallbackTimer = null
       if (this.win !== win || this.rendererReady) return
-      // Renderer failed to mount hud:ready in time — tear down so next show() starts clean
-      this.destroy()
+      // Renderer failed to mount hud:ready in time — tear down window without permanently disposing manager
+      this.tearDownWindow()
     }, LOAD_WATCHDOG_MS)
+  }
+
+  private tearDownWindow(): void {
+    this.seqId++
+    this.pendingPayload = null
+    this.pendingDisplay = null
+    this.clearLifecycleTimers()
+    this.loaded = false
+    this.rendererReady = false
+    try {
+      this.lastScaleFactor = screen.getPrimaryDisplay().scaleFactor
+    } catch {
+      this.lastScaleFactor = null
+    }
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.removeAllListeners('close')
+      this.win.removeAllListeners('closed')
+      this.win.destroy()
+    }
+    this.win = null
   }
 
   private applyPosition(win: BrowserWindow, corner: GameHudCorner, display: Display): void {
@@ -353,6 +374,7 @@ export class GameHudWindowManager {
    * Called by renderer IPC `hud:ready` as soon as GameHudOverlayApp subscribes to `hud:show`.
    */
   public markReady(sender?: Electron.WebContents): void {
+    if (this.disposed) return
     const win = this.getWindow()
     if (!win) return
     if (sender && win.webContents !== sender) return
@@ -367,6 +389,7 @@ export class GameHudWindowManager {
   }
 
   public show(input: Omit<GameHudPayload, 'id'>, targetDisplay?: Display): number {
+    if (this.disposed) return 0
     const id = ++this.seqId
     const durationMs = Math.max(1500, Math.min(10_000, Math.round(input.durationMs || 4200)))
     const payload: GameHudPayload = {
@@ -411,18 +434,7 @@ export class GameHudWindowManager {
   }
 
   public destroy(): void {
-    this.seqId++
-    this.pendingPayload = null
-    this.pendingDisplay = null
-    this.clearLifecycleTimers()
-    this.loaded = false
-    this.rendererReady = false
-    this.lastScaleFactor = screen.getPrimaryDisplay().scaleFactor
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.removeAllListeners('close')
-      this.win.removeAllListeners('closed')
-      this.win.destroy()
-    }
-    this.win = null
+    this.disposed = true
+    this.tearDownWindow()
   }
 }
