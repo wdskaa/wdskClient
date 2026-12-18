@@ -23,7 +23,6 @@ import { ZapretDoctorService } from './system/ZapretDoctorService'
 import { HotkeyManager } from './system/HotkeyManager'
 import { StartupDiagnosticsService } from './system/StartupDiagnosticsService'
 import { AppUpdaterService } from './system/AppUpdaterService'
-import { formatBytesCompact } from '../shared/updaterUtils'
 import { TrayWindowManager } from './tray/TrayWindowManager'
 import {
   GameHudWindowManager,
@@ -703,7 +702,6 @@ void app.whenReady().then(async () => {
           subtitlePrefix: 'Вышла версия',
           serverName: latest.displayVersion,
           countryCode: 'UN',
-          badgeText: latest.assetSize > 0 ? formatBytesCompact(latest.assetSize) : 'Update',
           accentHex: accent.accentHex,
           accentRgb: accent.accentRgb,
           useBrandGradient: accent.useBrandGradient,

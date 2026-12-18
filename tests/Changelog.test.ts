@@ -42,18 +42,14 @@ describe('Changelog & display version helpers', () => {
     expect(shouldShowWhatsNew({ ...base, lastSeenVersion: '1.7.0' })).toBe(false)
   })
 
-  it('has valid v2.0, v1.9, v1.8, and v1.7 release entries ready for display', () => {
-    const v20 = CHANGELOG_RELEASES.find((r) => r.version === 'v2.0')
-    const v19 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.9')
-    const v18 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.8')
-    const v17 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.7')
-    expect(v20).toBeDefined()
-    expect(v19).toBeDefined()
-    expect(v18).toBeDefined()
-    expect(v17).toBeDefined()
-    expect((v20?.added?.length ?? 0) + (v20?.changed?.length ?? 0)).toBeGreaterThan(0)
-    expect((v19?.added?.length ?? 0) + (v19?.changed?.length ?? 0)).toBeGreaterThan(0)
-    expect((v18?.added?.length ?? 0) + (v18?.changed?.length ?? 0)).toBeGreaterThan(0)
-    expect((v17?.added?.length ?? 0) + (v17?.changed?.length ?? 0)).toBeGreaterThan(0)
+  it('keeps complete unique release history from v2.1 back to v1.0', () => {
+    const versions = CHANGELOG_RELEASES.map((r) => r.version)
+    expect(new Set(versions).size).toBe(versions.length)
+    expect(versions[0]).toBe('v2.1')
+    expect(versions[versions.length - 1]).toBe('v1.0')
+    for (const rel of CHANGELOG_RELEASES) {
+      const count = (rel.added?.length ?? 0) + (rel.changed?.length ?? 0) + (rel.fixed?.length ?? 0)
+      expect(count).toBeGreaterThan(0)
+    }
   })
 })

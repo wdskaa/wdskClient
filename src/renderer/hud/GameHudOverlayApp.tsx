@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowUpCircle, CheckCircle2, Gamepad2, PowerOff, RotateCcw, ShieldCheck } from 'lucide-react'
+import { CheckCircle2, Gamepad2, PowerOff, RotateCcw, ShieldCheck } from 'lucide-react'
 import type { GameHudPayload } from '../../shared/types/ipc'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
 
@@ -120,7 +120,15 @@ export const GameHudOverlayApp: React.FC = () => {
           ) : isAutoConnect ? (
             <ShieldCheck className="w-5 h-5" style={{ color: accentHex }} />
           ) : isUpdateAvailable ? (
-            <ArrowUpCircle className="w-5 h-5" style={{ color: accentHex }} />
+            <span
+              className="text-[11px] font-extrabold tracking-wider leading-none"
+              style={{
+                color: accentHex,
+                textShadow: `0 0 10px rgba(${accentRgb}, 0.75)`
+              }}
+            >
+              NEW
+            </span>
           ) : (
             <Gamepad2 className="w-5 h-5" style={{ color: accentHex }} />
           )}
@@ -138,13 +146,15 @@ export const GameHudOverlayApp: React.FC = () => {
         {/* Two-line NVIDIA-style info stack */}
         <div className="min-w-0 flex-1 flex flex-col justify-center">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span
-              className="w-1.5 h-1.5 rounded-full shrink-0"
-              style={{
-                backgroundColor: isDisconnected ? '#94a3b8' : accentHex,
-                boxShadow: isDisconnected ? 'none' : `0 0 8px ${accentHex}`
-              }}
-            />
+            {!isUpdateAvailable && (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{
+                  backgroundColor: isDisconnected ? '#94a3b8' : accentHex,
+                  boxShadow: isDisconnected ? 'none' : `0 0 8px ${accentHex}`
+                }}
+              />
+            )}
             <span className="text-[11px] font-medium tracking-wide text-slate-300 truncate">
               {payload.titleLine}
             </span>

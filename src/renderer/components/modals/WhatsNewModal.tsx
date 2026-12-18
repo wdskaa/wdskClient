@@ -107,7 +107,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({ currentVersion, on
           </div>
 
           {CHANGELOG_RELEASES.length > 1 && (
-            <div className="flex items-center gap-1.5 mt-3">
+            <div className="flex items-center flex-wrap gap-1.5 mt-3">
               {CHANGELOG_RELEASES.map((item) => {
                 const active = item.version === release.version
                 return (
@@ -115,7 +115,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({ currentVersion, on
                     key={item.version}
                     type="button"
                     onClick={() => setSelectedVersion(item.version)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition ${
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition shrink-0 ${
                       active
                         ? 'text-white'
                         : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-white hover:bg-white/10'
