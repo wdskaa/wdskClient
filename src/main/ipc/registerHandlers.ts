@@ -6,6 +6,7 @@ import type { AppConfig, CoreMode, RoutingMode } from '../../shared/types/config
 import type { DeepPartial, GameHudKind, NavTabId, PushEventMap } from '../../shared/types/ipc'
 import type { ServerNode } from '../../shared/types/server'
 import { DEFAULT_GAME_HUD_CONFIG, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
+import { GITHUB_REPO_URL } from '../../shared/updaterUtils'
 import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 import {
   aiProfileSchema,
@@ -35,6 +36,7 @@ import { PanicResetService } from '../network/PanicResetService'
 import { fetchLiveConnections } from '../network/LiveConnectionsClient'
 import { RuleProbeService } from '../network/RuleProbeService'
 import { WinHelperBridge } from '../system/WinHelperBridge'
+import { AppLogger } from '../system/AppLogger'
 import { ProcessWatcher, type ProcessPollSnapshot } from '../system/ProcessWatcher'
 import { AiLauncherService } from '../system/AiLauncherService'
 import { ZapretDoctorService } from '../system/ZapretDoctorService'
@@ -73,6 +75,7 @@ export interface AppServices {
   setLiveAccent: (color: LiveAccentColor) => void
   ruleProbe: RuleProbeService
   processWatcher: ProcessWatcher
+  logger: AppLogger
   syncAppWatcherBeforeReload: () => Promise<ProcessPollSnapshot>
   waitForGameSwitchChain: () => Promise<void>
   getWindow: () => BrowserWindow | null
@@ -109,6 +112,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     setLiveAccent,
     ruleProbe,
     processWatcher,
+    logger,
     syncAppWatcherBeforeReload,
     waitForGameSwitchChain,
     emit,
@@ -842,6 +846,11 @@ export function registerIpcHandlers(svc: AppServices): void {
     await shell.openPath(getBundledAssetDir())
   })
 
+  ipcMain.handle('diagnostics:openLogs', async () => {
+    const logPath = logger.ensureLogFile()
+    shell.showItemInFolder(logPath)
+  })
+
   ipcMain.handle('extras:launchAi', async (_ev, rawProfile: unknown) => {
     const profile = aiProfileSchema.parse(rawProfile)
     const st = singBox.getStatus()
@@ -950,7 +959,7 @@ export function registerIpcHandlers(svc: AppServices): void {
           durationMs: Math.max(hudCfg.durationMs ?? 4200, 5200),
           titleLine: 'wdskClient · Доступно обновление',
           subtitlePrefix: 'Вышла версия',
-          serverName: latest?.displayVersion ?? 'v2.3',
+          serverName: latest?.displayVersion ?? 'v2.4',
           countryCode: 'UN',
           accentHex: accent.accentHex,
           accentRgb: accent.accentRgb,
@@ -1028,4 +1037,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     appUpdater.cancel()
   })
   ipcMain.handle('updater:openReleasePage', () => appUpdater.openReleasePage())
+  ipcMain.handle('updater:openRepoPage', async () => {
+    await shell.openExternal(GITHUB_REPO_URL)
+  })
 }

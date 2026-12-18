@@ -68,7 +68,8 @@ const api: WdskApi = {
   diagnostics: {
     getReport: () => ipcRenderer.invoke('diagnostics:getReport'),
     runCheck: () => ipcRenderer.invoke('diagnostics:runCheck'),
-    openBinDir: () => ipcRenderer.invoke('diagnostics:openBinDir')
+    openBinDir: () => ipcRenderer.invoke('diagnostics:openBinDir'),
+    openLogs: () => ipcRenderer.invoke('diagnostics:openLogs')
   },
   window: {
     minimize: () => ipcRenderer.send('window:minimize'),
@@ -96,7 +97,8 @@ const api: WdskApi = {
     check: (manual) => ipcRenderer.invoke('updater:check', manual),
     downloadAndInstall: () => ipcRenderer.invoke('updater:downloadAndInstall'),
     cancel: () => ipcRenderer.invoke('updater:cancel'),
-    openReleasePage: () => ipcRenderer.invoke('updater:openReleasePage')
+    openReleasePage: () => ipcRenderer.invoke('updater:openReleasePage'),
+    openRepoPage: () => ipcRenderer.invoke('updater:openRepoPage')
   },
   onEvent: <K extends keyof PushEventMap>(
     channel: K,

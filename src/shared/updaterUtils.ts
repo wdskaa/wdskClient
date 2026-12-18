@@ -6,7 +6,8 @@ export interface GithubReleaseAsset {
 
 export const GITHUB_REPO_OWNER = 'wdskaa'
 export const GITHUB_REPO_NAME = 'wdskClient'
-export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases`
+export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`
+export const GITHUB_RELEASES_PAGE_URL = `${GITHUB_REPO_URL}/releases`
 export const GITHUB_LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`
 
 export const ALLOWED_UPDATE_HOSTS: ReadonlySet<string> = new Set([

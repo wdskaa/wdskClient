@@ -578,42 +578,77 @@ export const App: React.FC = () => {
           {/* User Custom Quick Buttons in Sidebar */}
           <SidebarCustomSection isIconOnly={isIconOnly} />
 
-          {!isIconOnly && (
-            <div className="mt-2 p-3 rounded-xl bg-black/35 border border-white/10 space-y-1.5 text-[11px] shrink-0">
-              <div className="flex justify-between text-slate-400">
-                <span>Статус</span>
-                <span
-                  className={
-                    coreStatus.state === 'connected'
-                      ? 'accent-text font-mono'
+          {/* Bottom Dock: GitHub button (glides to bottom & shrinks to icon-only when sidebar collapses) + Status Card */}
+          <div className="mt-2 shrink-0 flex flex-col">
+            <button
+              type="button"
+              title="GitHub · wdskaa/wdskClient"
+              onClick={() => void window.wdsk.updater.openRepoPage()}
+              className={`w-full flex items-center rounded-xl border border-transparent text-slate-400 hover:text-white hover:bg-white/6 hover:border-white/10 py-2.5 text-xs font-medium cursor-pointer transition-all duration-300 ease-out ${
+                isIconOnly ? 'justify-center px-2' : 'justify-start px-3'
+              }`}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                aria-hidden="true"
+                className="w-4 h-4 shrink-0"
+              >
+                <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+              </svg>
+              <span
+                className={`truncate whitespace-nowrap overflow-hidden transition-all duration-300 ease-out ${
+                  isIconOnly ? 'max-w-0 opacity-0 ml-0' : 'max-w-[120px] opacity-100 ml-2.5'
+                }`}
+              >
+                GitHub
+              </span>
+            </button>
+
+            <div
+              aria-hidden={isIconOnly}
+              className={`overflow-hidden transition-all duration-300 ease-out ${
+                isIconOnly
+                  ? 'max-h-0 opacity-0 mt-0 pointer-events-none'
+                  : 'max-h-36 opacity-100 mt-2'
+              }`}
+            >
+              <div className="p-3 rounded-xl bg-black/35 border border-white/10 space-y-1.5 text-[11px]">
+                <div className="flex justify-between text-slate-400">
+                  <span>Статус</span>
+                  <span
+                    className={
+                      coreStatus.state === 'connected'
+                        ? 'accent-text font-mono'
+                        : coreStatus.state === 'error'
+                          ? 'text-rose-400 font-mono'
+                          : coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
+                            ? 'text-amber-300 font-mono'
+                            : 'text-slate-400 font-mono'
+                    }
+                  >
+                    {coreStatus.state === 'connected'
+                      ? 'ONLINE'
                       : coreStatus.state === 'error'
-                        ? 'text-rose-400 font-mono'
+                        ? 'ERROR'
                         : coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
-                          ? 'text-amber-300 font-mono'
-                          : 'text-slate-400 font-mono'
-                  }
-                >
-                  {coreStatus.state === 'connected'
-                    ? 'ONLINE'
-                    : coreStatus.state === 'error'
-                      ? 'ERROR'
-                      : coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
-                        ? 'SYNC...'
-                        : 'IDLE'}
-                </span>
-              </div>
-              <div className="flex justify-between text-slate-400">
-                <span>Guard</span>
-                <span className="text-emerald-400 font-mono">{config.network.guardMode}</span>
-              </div>
-              <div className="flex justify-between text-slate-400">
-                <span>RL TUN</span>
-                <span className={coreStatus.tunActive ? 'text-purple-300 font-mono' : 'text-slate-400 font-mono'}>
-                  {coreStatus.tunActive ? 'ACTIVE' : 'AUTO'}
-                </span>
+                          ? 'SYNC...'
+                          : 'IDLE'}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Guard</span>
+                  <span className="text-emerald-400 font-mono">{config.network.guardMode}</span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>RL TUN</span>
+                  <span className={coreStatus.tunActive ? 'text-purple-300 font-mono' : 'text-slate-400 font-mono'}>
+                    {coreStatus.tunActive ? 'ACTIVE' : 'AUTO'}
+                  </span>
+                </div>
               </div>
             </div>
-          )}
+          </div>
 
           {/* Sidebar Drag-Resize Handle in Edit Mode */}
           {layoutEditMode && (

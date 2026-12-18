@@ -15,6 +15,7 @@ import {
 import { HappBridgeManager } from './HappBridgeManager'
 import { getBundledAssetDir, resolveCoreBinary } from './CoreBinaryResolver'
 import { DEFAULT_XRAY_PATH } from '../../shared/constants'
+import type { AppLogger } from '../system/AppLogger'
 
 const execFileAsync = promisify(execFile)
 
@@ -78,11 +79,13 @@ export class SingBoxManager {
   private opQueue: Promise<unknown> = Promise.resolve()
   private status: CoreStatus
   private readonly onStatusChange: (status: CoreStatus) => void
+  private readonly logger?: AppLogger
 
   constructor(
     dataDir: string,
     happBridge: HappBridgeManager,
-    onStatusChange: (status: CoreStatus) => void
+    onStatusChange: (status: CoreStatus) => void,
+    logger?: AppLogger
   ) {
     this.dataDir = dataDir
     this.configPath = path.join(dataDir, 'runtime-singbox.json')
@@ -90,6 +93,7 @@ export class SingBoxManager {
     this.pidPath = path.join(dataDir, 'singbox.pid')
     this.happBridge = happBridge
     this.onStatusChange = onStatusChange
+    this.logger = logger
     this.status = {
       state: 'disconnected',
       mode: 'core',
@@ -262,6 +266,10 @@ export class SingBoxManager {
       this.logs = []
       const tunActive =
         forceTunActive ?? (config.network.routingMode === 'tun' || config.network.tunEnabled)
+      this.logger?.info(
+        'core',
+        `start mode=${config.mode} routing=${config.network.routingMode} tun=${tunActive} stack=${options?.tunStackOverride ?? config.network.tunStack} recovery=${Boolean(options?.isRecovery)} main=${mainServer?.name ?? 'none'}(${mainServer?.protocol ?? '-'})`
+      )
       this.lastStartContext = { config, mainServer, gameServer, tunActive, allServers }
       this.emitStatus({
         state: this.child ? 'reloading' : 'connecting',
@@ -585,13 +593,15 @@ export class SingBoxManager {
       const tryLaunchSingBox = async (
         tunStackOverride?: 'mixed' | 'system' | 'gvisor',
         tunInterfaceName?: string
-      ): Promise<boolean> => {
+      ): Promise<{ ok: boolean; detail: string }> => {
         if (tunActive) {
           await this.cleanupGhostWintunAdapters()
         }
         // Re-check compat ports on every attempt to avoid transient bind races
         const compatSocksFree = await isTcpPortFree(10808)
         const compatHttpFree = await isTcpPortFree(10809)
+        const activeStack = tunStackOverride ?? config.network.tunStack
+        const activeTunIf = tunInterfaceName || 'wdsk-tun'
 
         const finalConfig = generateSingBoxConfig({
           config,
@@ -641,13 +651,22 @@ export class SingBoxManager {
               // ignore
             }
             if (this.status.state === 'connected' && !this.isStopping) {
+              const reason = this.extractFatalReason()
               this.dumpLastLog(`unexpected exit code=${code ?? 'unknown'}`)
+              this.logger?.error(
+                'core',
+                `sing-box unexpected exit code=${code ?? 'unknown'} tun=${tunActive} stack=${activeStack} if=${activeTunIf}${reason ? ` reason=${reason}` : ''}`
+              )
               const now = Date.now()
               this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < 60_000)
               const ctx = this.lastStartContext
               if (this.crashTimestamps.length < 2 && ctx) {
                 const attempt = this.crashTimestamps.length + 1
                 this.crashTimestamps.push(now)
+                this.logger?.warn(
+                  'core',
+                  `scheduling crash recovery attempt=${attempt}/2 nextStack=${attempt >= 2 ? 'gvisor' : ctx.config.network.tunStack}`
+                )
                 this.emitStatus({
                   state: 'reloading',
                   error: undefined
@@ -669,7 +688,6 @@ export class SingBoxManager {
                 return
               }
 
-              const reason = this.extractFatalReason()
               this.emitStatus({
                 state: 'error',
                 startedAt: null,
@@ -682,18 +700,39 @@ export class SingBoxManager {
         })
 
         // 3-step readiness gate: mixedPort -> Clash API /version -> 350ms survival check
-        const portOk = await this.waitForPort(this.activeMixedPort, tunActive ? 6000 : 4000)
-        if (!portOk) return false
+        const portTimeout = tunActive ? 6000 : 4000
+        const portOk = await this.waitForPort(this.activeMixedPort, portTimeout)
+        if (!portOk) {
+          return {
+            ok: false,
+            detail: `mixedPort ${this.activeMixedPort} not ready in ${portTimeout}ms (exitCode=${proc.exitCode ?? 'alive'}, stack=${activeStack}, if=${activeTunIf})`
+          }
+        }
         const clashOk = await this.waitForClashReady(this.activeClashPort, this.clashSecret, 2500)
-        if (!clashOk) return false
+        if (!clashOk) {
+          return {
+            ok: false,
+            detail: `clashApi ${this.activeClashPort} not ready in 2500ms (exitCode=${proc.exitCode ?? 'alive'}, stack=${activeStack}, if=${activeTunIf})`
+          }
+        }
         await new Promise((r) => setTimeout(r, 350))
-        return this.child === proc && proc.exitCode === null
+        const alive = this.child === proc && proc.exitCode === null
+        return {
+          ok: alive,
+          detail: alive
+            ? `ready (pid=${proc.pid ?? 0}, stack=${activeStack}, if=${activeTunIf})`
+            : `exited during 350ms survival check (exitCode=${proc.exitCode ?? 'unknown'}, stack=${activeStack}, if=${activeTunIf})`
+        }
       }
 
-      let ready = await tryLaunchSingBox(options?.tunStackOverride)
-      if (!ready && tunActive) {
-        this.dumpLastLog('initial TUN launch failed, retrying with fresh interface name + gvisor')
-        this.pushLog('[wdsk] TUN startup failed — retrying with fresh Wintun interface + gvisor...')
+      let launch = await tryLaunchSingBox(options?.tunStackOverride)
+      if (!launch.ok && tunActive) {
+        this.pushLog(`[wdsk] Initial TUN launch failed: ${launch.detail}`)
+        this.dumpLastLog(`initial TUN launch failed (${launch.detail}), retrying with fresh interface name + gvisor`)
+        this.logger?.warn(
+          'core',
+          `initial TUN launch failed (${launch.detail})${this.extractFatalReason() ? ` fatal=${this.extractFatalReason()}` : ''} -> retrying with fresh Wintun interface + gvisor`
+        )
         if (this.child && this.child.exitCode === null && !this.child.killed) {
           try {
             this.child.kill('SIGKILL')
@@ -704,12 +743,17 @@ export class SingBoxManager {
         this.child = null
         await new Promise((r) => setTimeout(r, 500))
         const freshTunName = `wdsk-tun-${crypto.randomBytes(2).toString('hex')}`
-        ready = await tryLaunchSingBox('gvisor', freshTunName)
+        launch = await tryLaunchSingBox('gvisor', freshTunName)
+        if (launch.ok) {
+          this.logger?.info('core', `TUN gvisor retry succeeded (${launch.detail})`)
+        }
       }
 
-      if (!ready) {
-        this.dumpLastLog('startup failed')
+      if (!launch.ok) {
+        this.pushLog(`[wdsk] Startup failed: ${launch.detail}`)
+        this.dumpLastLog(`startup failed (${launch.detail})`)
         const tail = this.extractFatalReason()
+        this.logger?.error('core', `startup failed: ${launch.detail}${tail ? ` | ${tail}` : ''}`)
         await this.stopInternal()
         return this.emitStatus({
           state: 'error',
@@ -717,6 +761,8 @@ export class SingBoxManager {
           error: `sing-box не поднял порт ${this.activeMixedPort}. ${tail}`
         })
       }
+
+      this.logger?.info('core', `connected (${launch.detail})`)
 
       this.mountedServerIds = new Set(resolvedPool.map((s) => s.id))
       const happAlive = await this.happBridge.isPortAlive(config.network.happSocksPort, 300)

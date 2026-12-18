@@ -4,6 +4,7 @@ import type { AppConfig } from '../../shared/types/config'
 import type { AppNoticePayload } from '../../shared/types/ipc'
 import type { ServerNode } from '../../shared/types/server'
 import type { CoreStatus } from '../../shared/types/telemetry'
+import type { AppLogger } from '../system/AppLogger'
 
 const CHECK_INTERVAL_MS = 20_000
 const PROBE_TIMEOUT_MS = 5_000
@@ -19,6 +20,7 @@ export interface WatchdogDeps {
   reconnectCurrent: () => Promise<CoreStatus>
   emitNotice: (notice: AppNoticePayload) => void
   probeFn?: (mixedPort: number) => Promise<boolean>
+  logger?: AppLogger
 }
 
 export function defaultProxyProbe(mixedPort: number): Promise<boolean> {
@@ -160,6 +162,7 @@ export class TunnelWatchdogService {
       const ok = await this.probe(st.mixedPort)
       if (resumeEpoch !== this.epoch || this.sleeping || this.suppressedReasons.size > 0) return
       if (!ok) {
+        this.deps.logger?.warn('watchdog', 'Windows resume probe failed -> reconnecting current server')
         this.deps.emitNotice({
           level: 'info',
           title: 'Восстановление после сна',
@@ -201,6 +204,10 @@ export class TunnelWatchdogService {
       }
 
       this.consecutiveFailures += 1
+      this.deps.logger?.warn(
+        'watchdog',
+        `proxy probe failed (${this.consecutiveFailures}/${FAILURE_THRESHOLD}) on port ${st.mixedPort}`
+      )
       if (this.consecutiveFailures < FAILURE_THRESHOLD) return
 
       this.consecutiveFailures = 0
@@ -208,6 +215,7 @@ export class TunnelWatchdogService {
       // First try a soft reconnect on the same server
       if (!this.retriedSameServer) {
         this.retriedSameServer = true
+        this.deps.logger?.warn('watchdog', 'threshold reached -> soft reconnecting current server')
         this.deps.emitNotice({
           level: 'warn',
           title: 'Туннель не отвечает',
@@ -256,6 +264,7 @@ export class TunnelWatchdogService {
 
       this.retriedSameServer = false
       const name = cfg.serverCustomizations?.[fallback.id]?.customName || fallback.name
+      this.deps.logger?.warn('watchdog', `auto-failover switching to backup server: ${name}`)
       this.deps.emitNotice({
         level: 'info',
         title: 'Авто-фэйловер сервера',

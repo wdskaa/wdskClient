@@ -244,6 +244,7 @@ export interface WdskApi {
     getReport(): Promise<StartupDiagnosticsReport>
     runCheck(): Promise<StartupDiagnosticsReport>
     openBinDir(): Promise<void>
+    openLogs(): Promise<void>
   }
   window: {
     minimize(): void
@@ -272,6 +273,7 @@ export interface WdskApi {
     downloadAndInstall(): Promise<void>
     cancel(): Promise<void>
     openReleasePage(): Promise<void>
+    openRepoPage(): Promise<void>
   }
   onEvent: <K extends keyof PushEventMap>(
     channel: K,

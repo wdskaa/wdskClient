@@ -853,7 +853,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   switchLayoutProfile: async (id) => {
     const cfg = get().config
-    const res = buildSwitchLayoutProfileUpdate(cfg.layout, id)
+    const res = buildSwitchLayoutProfileUpdate(cfg.layout, id, cfg.theme)
     if (!res) return
 
     const patch: DeepPartial<AppConfig> = {

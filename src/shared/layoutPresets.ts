@@ -1,4 +1,4 @@
-import type { ThemeConfig } from './types/config'
+import type { MediaHistoryItem, ThemeConfig, WallpaperType } from './types/config'
 import type {
   EditableTabId,
   LayoutProfile,
@@ -333,6 +333,104 @@ export function buildSavedLayoutProfileUpdate(
   }
 }
 
+const MAX_PRESERVED_MEDIA_HISTORY = 10
+
+function sameMediaPath(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false
+  return a.trim().toLowerCase() === b.trim().toLowerCase()
+}
+
+function mergeWallpaperHistoryLists(
+  currentActive: { path: string | null | undefined; type: WallpaperType | undefined },
+  currentHistory: ReadonlyArray<MediaHistoryItem> | undefined,
+  nextHistory: ReadonlyArray<MediaHistoryItem> | undefined,
+  nextActivePath: string | null | undefined,
+  now: number
+): MediaHistoryItem[] {
+  const out: MediaHistoryItem[] = []
+  const push = (item: MediaHistoryItem): void => {
+    if (!item.path || sameMediaPath(item.path, nextActivePath)) return
+    if (out.some((x) => sameMediaPath(x.path, item.path))) return
+    out.push(item)
+  }
+
+  if (currentActive.path && currentActive.type && currentActive.type !== 'none') {
+    push({ path: currentActive.path, type: currentActive.type, addedAt: now })
+  }
+  for (const item of currentHistory ?? []) push(item)
+  for (const item of nextHistory ?? []) push(item)
+  return out.slice(0, MAX_PRESERVED_MEDIA_HISTORY)
+}
+
+function mergeImageHistoryLists(
+  currentActivePath: string | null | undefined,
+  currentHistory: ReadonlyArray<string> | undefined,
+  nextHistory: ReadonlyArray<string> | undefined,
+  nextActivePath: string | null | undefined
+): string[] {
+  const out: string[] = []
+  const push = (p: string | null | undefined): void => {
+    if (!p || sameMediaPath(p, nextActivePath)) return
+    if (out.some((x) => sameMediaPath(x, p))) return
+    out.push(p)
+  }
+
+  push(currentActivePath)
+  for (const p of currentHistory ?? []) push(p)
+  for (const p of nextHistory ?? []) push(p)
+  return out.slice(0, MAX_PRESERVED_MEDIA_HISTORY)
+}
+
+/**
+ * Сохраняет глобальную историю загруженных обоев и иконок кнопки при смене конфиг-профиля
+ * или сбросе оформления: предыдущие активные медиа добавляются в начало истории, а новые
+ * записи из текущей сессии никогда не затираются старым снапшотом профиля.
+ */
+export function mergeThemeMediaHistories(
+  currentTheme: ThemeConfig,
+  nextTheme: ThemeConfig,
+  now = Date.now()
+): ThemeConfig {
+  const merged = structuredClone(nextTheme)
+  const curWp = currentTheme.wallpaper
+  const nxtWp = merged.wallpaper
+  if (curWp && nxtWp) {
+    nxtWp.history = mergeWallpaperHistoryLists(
+      { path: curWp.localPath, type: curWp.type },
+      curWp.history,
+      nxtWp.history,
+      nxtWp.localPath,
+      now
+    )
+    nxtWp.connectedHistory = mergeWallpaperHistoryLists(
+      { path: curWp.connectedLocalPath, type: curWp.connectedType },
+      curWp.connectedHistory,
+      nxtWp.connectedHistory,
+      nxtWp.connectedLocalPath,
+      now
+    )
+  }
+
+  const curBtn = currentTheme.connectButton
+  const nxtBtn = merged.connectButton
+  if (curBtn && nxtBtn) {
+    nxtBtn.history = mergeImageHistoryLists(
+      curBtn.customImagePath,
+      curBtn.history,
+      nxtBtn.history,
+      nxtBtn.customImagePath
+    )
+    nxtBtn.connectedHistory = mergeImageHistoryLists(
+      curBtn.connectedImagePath,
+      curBtn.connectedHistory,
+      nxtBtn.connectedHistory,
+      nxtBtn.connectedImagePath
+    )
+  }
+
+  return merged
+}
+
 export interface SwitchLayoutProfileResult {
   target: LayoutProfile
   nextLayout: LayoutStateConfig
@@ -345,10 +443,13 @@ export interface SwitchLayoutProfileResult {
  * - Повторный клик по уже активному встроенному пресету игнорируется (не стирает несохранённые правки).
  * - При переключении все встроенные пресеты возвращаются к заводским значениям.
  * - Встроенные пресеты никогда не возвращают theme/uiScale (сбрасывается только раскладка и виджеты).
+ * - При применении сохранённого профиля глобальная история обоев и иконок бережно сохраняется.
  */
 export function buildSwitchLayoutProfileUpdate(
   layout: LayoutStateConfig,
-  id: string
+  id: string,
+  currentTheme?: ThemeConfig,
+  now = Date.now()
 ): SwitchLayoutProfileResult | null {
   const target = layout.profiles.find((p) => p.id === id)
   if (!target) return null
@@ -368,7 +469,9 @@ export function buildSwitchLayoutProfileUpdate(
 
   if (!resolvedTarget.builtin) {
     if (resolvedTarget.themeSnapshot) {
-      result.theme = structuredClone(resolvedTarget.themeSnapshot)
+      result.theme = currentTheme
+        ? mergeThemeMediaHistories(currentTheme, resolvedTarget.themeSnapshot, now)
+        : structuredClone(resolvedTarget.themeSnapshot)
     }
     if (typeof resolvedTarget.uiScale === 'number' && Number.isFinite(resolvedTarget.uiScale)) {
       result.uiScale = resolvedTarget.uiScale

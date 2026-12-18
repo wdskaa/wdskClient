@@ -16,6 +16,7 @@ import { PanicResetService } from './network/PanicResetService'
 import { RuleProbeService } from './network/RuleProbeService'
 import { SubscriptionScheduler } from './core/SubscriptionScheduler'
 import { WinHelperBridge } from './system/WinHelperBridge'
+import { AppLogger } from './system/AppLogger'
 import { ProcessWatcher, type ProcessPollSnapshot } from './system/ProcessWatcher'
 import { GameAutoSwitchController } from './system/GameAutoSwitchController'
 import { AiLauncherService } from './system/AiLauncherService'
@@ -77,6 +78,7 @@ let tray: Tray | null = null
 let trayWindowManager: TrayWindowManager | null = null
 let gameHudManager: GameHudWindowManager | null = null
 let lastLiveAccent: LiveAccentColor | null = null
+let appLogger: AppLogger | null = null
 let isQuitting = false
 
 function getLiveMainWindow(): BrowserWindow | null {
@@ -91,6 +93,16 @@ function resolveResource(relPath: string): string {
 }
 
 function emit<K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]): void {
+  if (channel === 'app:notice') {
+    const n = payload as PushEventMap['app:notice']
+    if (n.level === 'error') {
+      appLogger?.error('notice', `${n.title}: ${n.message}`)
+    } else if (n.level === 'warn') {
+      appLogger?.warn('notice', `${n.title}: ${n.message}`)
+    } else {
+      appLogger?.info('notice', `${n.title}: ${n.message}`)
+    }
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     const skipMainTick =
       channel === 'telemetry:tick' && (!mainWindow.isVisible() || mainWindow.isMinimized())
@@ -173,6 +185,10 @@ function createWindow(
   let rendererReloadTimestamps: number[] = []
   win.webContents.on('render-process-gone', (_ev, details) => {
     if (isQuitting || details.reason === 'clean-exit' || win.isDestroyed()) return
+    appLogger?.error(
+      'renderer',
+      `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`
+    )
     const now = Date.now()
     rendererReloadTimestamps = rendererReloadTimestamps.filter((ts) => now - ts < 60_000)
     if (rendererReloadTimestamps.length >= 3) return
@@ -241,6 +257,17 @@ app.on('second-instance', () => {
 
 void app.whenReady().then(async () => {
   const store = new ConfigStore()
+  const logger = new AppLogger(store.getDataDir())
+  appLogger = logger
+  logger.info(
+    'app',
+    `startup version=${app.getVersion()} packaged=${app.isPackaged} minimized=${process.argv.includes('--minimized')}`
+  )
+
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? `${reason.message} ${reason.stack ?? ''}` : String(reason)
+    logger.error('main', `unhandledRejection: ${msg}`)
+  })
   const initialAccent = parseHexToRgb(store.getConfig().theme?.ambilight?.lastLiveAccentHex)
   if (initialAccent) {
     lastLiveAccent = initialAccent
@@ -294,19 +321,24 @@ void app.whenReady().then(async () => {
     (ip) => emit('telemetry:ip', ip)
   )
 
-  const singBox = new SingBoxManager(store.getDataDir(), happBridge, (status) => {
-    emit('core:state', status)
-    watchdogRef?.onStatusChanged(status)
-    const cfg = store.getConfig()
-    const servers = store.getServers()
-    const activeSrv =
-      servers.find((s) => s.id === cfg.activeMainServerId) ??
-      servers.find((s) => s.id === status.activeMainServerId)
-    const srvName = activeSrv
-      ? cfg.serverCustomizations?.[activeSrv.id]?.customName || activeSrv.name
-      : undefined
-    updateTrayIcon(status.state, status.mode, srvName)
-  })
+  const singBox = new SingBoxManager(
+    store.getDataDir(),
+    happBridge,
+    (status) => {
+      emit('core:state', status)
+      watchdogRef?.onStatusChanged(status)
+      const cfg = store.getConfig()
+      const servers = store.getServers()
+      const activeSrv =
+        servers.find((s) => s.id === cfg.activeMainServerId) ??
+        servers.find((s) => s.id === status.activeMainServerId)
+      const srvName = activeSrv
+        ? cfg.serverCustomizations?.[activeSrv.id]?.customName || activeSrv.name
+        : undefined
+      updateTrayIcon(status.state, status.mode, srvName)
+    },
+    logger
+  )
 
   await singBox.cleanupOrphanProcess()
   await routingSync.startPacServer().catch(() => 0)
@@ -396,7 +428,8 @@ void app.whenReady().then(async () => {
       emit('config:updated', nextCfg)
       return hotSwitchOrReload('main', serverId)
     },
-    emitNotice: (notice) => emit('app:notice', notice)
+    emitNotice: (notice) => emit('app:notice', notice),
+    logger
   })
   watchdogRef = watchdog
 
@@ -618,6 +651,7 @@ void app.whenReady().then(async () => {
               freshCfg.network.tunEnabled ||
               processWatcher.isAppOrGameActive()
             if (freshSt.tunActive !== freshDesired) {
+              logger.warn('watcher', `TUN drift detected (${freshSt.tunActive} -> ${freshDesired}), reconciling`)
               gameAutoSwitch.syncActiveApps(processWatcher.getActiveAppProcesses())
               await connectOrReload(freshDesired)
             }
@@ -815,6 +849,7 @@ void app.whenReady().then(async () => {
     },
     ruleProbe,
     processWatcher,
+    logger,
     syncAppWatcherBeforeReload,
     waitForGameSwitchChain: () => gameSwitchChain,
     getWindow: () => getLiveMainWindow(),
@@ -892,6 +927,10 @@ void app.whenReady().then(async () => {
   // Run non-blocking startup diagnostics (missing binaries / Defender / foreign WinDivert)
   setTimeout(() => {
     void diagnostics.run(store.getConfig()).then((report) => {
+      logger.info(
+        'diag',
+        `isAdmin=${report.isAdmin} missing=[${report.missingBinaries.join(',')}] foreignDpi=${report.conflictingDpiProcesses.length}`
+      )
       emit('diagnostics:updated', report)
     })
   }, 1600)

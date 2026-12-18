@@ -5,7 +5,8 @@ import {
   buildResetTabState,
   buildSavedLayoutProfileUpdate,
   buildSwitchLayoutProfileUpdate,
-  isBuiltinProfileModified
+  isBuiltinProfileModified,
+  mergeThemeMediaHistories
 } from '../src/shared/layoutPresets'
 import type { LayoutProfile, LayoutStateConfig } from '../src/shared/types/layout'
 
@@ -153,5 +154,52 @@ describe('built-in layout profile transitions', () => {
     expect(resetDash.mode).toBe('freeform')
     expect(resetDash.widgets).toHaveLength(2)
     expect(resetDash.widgets.map((w) => w.type)).toEqual(['routing-mode-pill', 'connect-button'])
+  })
+
+  it('preserves wallpaper & connectButton history (and saves current active wallpaper) on profile switch and appearance reset', () => {
+    const cfg = structuredClone(DEFAULT_CONFIG)
+    // Save a profile with old wallpaper A and history [B]
+    cfg.theme.wallpaper.type = 'gif'
+    cfg.theme.wallpaper.localPath = 'C:\\Walls\\old.gif'
+    cfg.theme.wallpaper.history = [{ path: 'C:\\Walls\\b.gif', type: 'gif', addedAt: 100 }]
+    const saved = buildSavedLayoutProfileUpdate(
+      cfg.layout,
+      activeProfileOf(cfg.layout),
+      cfg.theme,
+      1,
+      'OldProfile',
+      4000
+    )
+    if (saved.status !== 'ok') throw new Error('expected ok')
+
+    // User later sets a new active wallpaper hexy.mp4 and adds c.gif to history
+    const liveTheme = structuredClone(cfg.theme)
+    liveTheme.wallpaper.type = 'video'
+    liveTheme.wallpaper.localPath = 'C:\\Downloads\\hexy.mp4'
+    liveTheme.wallpaper.history = [
+      { path: 'C:\\Walls\\c.gif', type: 'gif', addedAt: 200 },
+      { path: 'C:\\Walls\\b.gif', type: 'gif', addedAt: 100 }
+    ]
+    liveTheme.connectButton.customImagePath = 'C:\\Icons\\hero.png'
+
+    // Switching back to OldProfile must NOT lose hexy.mp4 or c.gif from history!
+    const switched = buildSwitchLayoutProfileUpdate(saved.nextLayout, saved.targetId, liveTheme, 5000)!
+    expect(switched.theme?.wallpaper.localPath).toBe('C:\\Walls\\old.gif')
+    expect(switched.theme?.wallpaper.history.map((h) => h.path)).toEqual([
+      'C:\\Downloads\\hexy.mp4',
+      'C:\\Walls\\c.gif',
+      'C:\\Walls\\b.gif'
+    ])
+    expect(switched.theme?.connectButton.history).toEqual(['C:\\Icons\\hero.png'])
+
+    // Resetting appearance to default must keep hexy.mp4 at the front of history
+    const reset = mergeThemeMediaHistories(liveTheme, structuredClone(DEFAULT_CONFIG.theme), 6000)
+    expect(reset.wallpaper.localPath).toBeNull()
+    expect(reset.wallpaper.history.map((h) => h.path)).toEqual([
+      'C:\\Downloads\\hexy.mp4',
+      'C:\\Walls\\c.gif',
+      'C:\\Walls\\b.gif'
+    ])
+    expect(reset.connectButton.history).toEqual(['C:\\Icons\\hero.png'])
   })
 })

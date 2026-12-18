@@ -25,11 +25,12 @@ import {
   RefreshCw,
   Loader2,
   ArrowUpCircle,
-  AlertTriangle
+  AlertTriangle,
+  FileText
 } from 'lucide-react'
 import { ANIMATION_PRESETS, DEFAULT_ANIMATION_CONFIG } from '../../shared/animationPresets'
 import { DEFAULT_CONFIG, DEFAULT_CURSOR_EFFECTS, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
-import { isBuiltinProfileModified } from '../../shared/layoutPresets'
+import { isBuiltinProfileModified, mergeThemeMediaHistories } from '../../shared/layoutPresets'
 import { formatDisplayVersion } from '../../shared/changelog'
 import type {
   AnimationConfig,
@@ -237,9 +238,11 @@ export const SettingsPage: React.FC = () => {
   }
 
   const handleResetAppearance = async (): Promise<void> => {
+    const curTheme = useAppStore.getState().config.theme
+    const resetTheme = mergeThemeMediaHistories(curTheme, structuredClone(DEFAULT_CONFIG.theme))
     await patchConfig({
       uiScale: 1,
-      theme: structuredClone(DEFAULT_CONFIG.theme)
+      theme: resetTheme
     })
   }
 
@@ -1658,8 +1661,16 @@ export const SettingsPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setOnboardingOpen(true)}
+              onClick={() => void window.wdsk.diagnostics.openLogs()}
+              title="Откроет папку с app.log и singbox-last.log"
               className="py-1.5 rounded-lg text-xs bg-white/8 hover:bg-white/14 border border-white/12 text-slate-200 cursor-pointer flex items-center justify-center gap-1"
+            >
+              <FileText className="w-3.5 h-3.5 accent-text" /> Открыть логи
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnboardingOpen(true)}
+              className="col-span-2 py-1.5 rounded-lg text-xs bg-white/8 hover:bg-white/14 border border-white/12 text-slate-200 cursor-pointer flex items-center justify-center gap-1"
             >
               <Wand2 className="w-3.5 h-3.5 accent-text" /> Мастер настройки
             </button>
