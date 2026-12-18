@@ -584,7 +584,7 @@ export const App: React.FC = () => {
               type="button"
               title="GitHub · wdskaa/wdskClient"
               onClick={() => void window.wdsk.updater.openRepoPage()}
-              className={`w-full flex items-center rounded-xl border border-transparent text-slate-400 hover:text-white hover:bg-white/6 hover:border-white/10 py-2.5 text-xs font-medium cursor-pointer transition-all duration-300 ease-out ${
+              className={`w-full flex items-center rounded-xl bg-black/35 border border-white/12 backdrop-blur-md shadow-sm text-slate-200 hover:text-white hover:bg-black/50 hover:border-[rgba(var(--acc-rgb),0.45)] py-2.5 text-xs font-medium cursor-pointer transition-all duration-300 ease-out ${
                 isIconOnly ? 'justify-center px-2' : 'justify-start px-3'
               }`}
             >

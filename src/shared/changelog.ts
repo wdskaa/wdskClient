@@ -46,6 +46,13 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v2.4.1',
+    subtitle: 'Полировка кнопки GitHub в боковой панели',
+    changed: [
+      'Кнопке «GitHub» в боковой панели добавлена полупрозрачная тёмная стеклянная подложка с акцентной обводкой при наведении — теперь она чётко читается даже поверх светлых обоев.'
+    ]
+  },
+  {
     version: 'v2.4',
     subtitle: 'Диагностический app.log, адаптивная кнопка GitHub и сохранение истории обоев',
     added: [
