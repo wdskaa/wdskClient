@@ -30,6 +30,7 @@ import {
 import { ANIMATION_PRESETS, DEFAULT_ANIMATION_CONFIG } from '../../shared/animationPresets'
 import { DEFAULT_CONFIG, DEFAULT_CURSOR_EFFECTS, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
 import { isBuiltinProfileModified } from '../../shared/layoutPresets'
+import { formatDisplayVersion } from '../../shared/changelog'
 import type {
   AnimationConfig,
   AnimationPresetId,
@@ -1554,7 +1555,7 @@ export const SettingsPage: React.FC = () => {
                       ? `Установлена последняя версия (${updateState.currentVersion})`
                       : updateState?.phase === 'error' && updateState.error
                         ? updateState.error
-                        : `Текущая версия: ${updateState?.currentVersion ?? 'v1.8'}`}
+                        : `Текущая версия: ${updateState?.currentVersion ?? formatDisplayVersion(__APP_VERSION__)}`}
               </div>
             </div>
             {updateState?.latest ? (

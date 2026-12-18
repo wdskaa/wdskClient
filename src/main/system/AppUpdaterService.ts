@@ -16,11 +16,14 @@ import {
   isNewerVersion,
   sanitizeInstallerFilename,
   selectWindowsInstallerAsset,
+  shouldNotifyDiscoveredUpdate,
+  shouldTriggerStaleUpdateCheck,
   type GithubReleaseAsset
 } from '../../shared/updaterUtils'
 
 const STARTUP_CHECK_DELAY_MS = 12_000
-const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
+const PERIODIC_CHECK_INTERVAL_MS = 15 * 60 * 1000
+const WINDOW_FOCUS_CHECK_COOLDOWN_MS = 3 * 60 * 1000
 const MAX_REDIRECTS = 5
 const API_TIMEOUT_MS = 12_000
 const DOWNLOAD_STALL_TIMEOUT_MS = 30_000
@@ -101,6 +104,7 @@ interface GithubReleaseApiResponse {
 export interface AppUpdaterDeps {
   getProxyPort: () => number | null
   emitState: (state: UpdateState) => void
+  onUpdateDiscovered?: (latest: UpdateReleaseInfo) => void
   prepareBeforeInstall: () => Promise<void>
   quitForInstall: () => void
 }
@@ -148,6 +152,10 @@ export class AppUpdaterService {
   private periodicTimer: NodeJS.Timeout | null = null
   private activeAbort: AbortController | null = null
   private checkingPromise: Promise<UpdateState> | null = null
+  private checkingPromotedManual = false
+  private lastReleaseEtag: string | null = null
+  private lastReleasePayload: GithubReleaseApiResponse | null = null
+  private notifiedVersion: string | null = null
 
   constructor(private readonly deps: AppUpdaterDeps) {
     this.currentVersion = app.getVersion()
@@ -205,6 +213,21 @@ export class AppUpdaterService {
     }
   }
 
+  public checkIfStale(): void {
+    if (this.startupTimer || this.checkingPromise) return
+    if (
+      !shouldTriggerStaleUpdateCheck({
+        phase: this.state.phase,
+        checkedAt: this.state.checkedAt,
+        now: Date.now(),
+        cooldownMs: WINDOW_FOCUS_CHECK_COOLDOWN_MS
+      })
+    ) {
+      return
+    }
+    void this.check(false)
+  }
+
   private cleanupStaleTempFiles(): void {
     try {
       if (!fs.existsSync(this.tempDir)) return
@@ -234,12 +257,19 @@ export class AppUpdaterService {
       return this.getState()
     }
     if (this.checkingPromise) {
+      if (manual) {
+        this.checkingPromotedManual = true
+        this.setState({ phase: 'checking', error: null })
+      }
       return this.checkingPromise
     }
 
+    this.checkingPromotedManual = manual
+
     const run = async (): Promise<UpdateState> => {
       const prevPhase = this.state.phase
-      if (manual) {
+      const isManual = (): boolean => manual || this.checkingPromotedManual
+      if (isManual()) {
         this.setState({ phase: 'checking', error: null })
       }
 
@@ -247,7 +277,7 @@ export class AppUpdaterService {
         const json = await this.fetchLatestReleaseJson()
         if (!json || json.draft || json.prerelease || !json.tag_name) {
           return this.setState({
-            phase: manual ? 'up-to-date' : prevPhase === 'available' ? 'available' : 'idle',
+            phase: isManual() ? 'up-to-date' : prevPhase === 'available' ? 'available' : 'idle',
             checkedAt: Date.now(),
             error: null
           })
@@ -255,7 +285,7 @@ export class AppUpdaterService {
 
         if (!isNewerVersion(json.tag_name, this.currentVersion)) {
           return this.setState({
-            phase: manual ? 'up-to-date' : 'idle',
+            phase: isManual() ? 'up-to-date' : 'idle',
             latest: null,
             checkedAt: Date.now(),
             error: null
@@ -265,7 +295,7 @@ export class AppUpdaterService {
         const asset = selectWindowsInstallerAsset(Array.isArray(json.assets) ? json.assets : [])
         if (!asset) {
           return this.setState({
-            phase: manual ? 'up-to-date' : 'idle',
+            phase: isManual() ? 'up-to-date' : 'idle',
             checkedAt: Date.now(),
             error: null
           })
@@ -286,17 +316,30 @@ export class AppUpdaterService {
           assetSize: asset.size
         }
 
-        return this.setState({
+        const shouldNotify = shouldNotifyDiscoveredUpdate(
+          this.notifiedVersion,
+          latest.displayVersion,
+          isManual()
+        )
+        this.notifiedVersion = latest.displayVersion
+
+        const nextState = this.setState({
           phase: 'available',
           latest,
           progress: null,
           error: null,
           checkedAt: Date.now()
         })
+
+        if (shouldNotify) {
+          this.deps.onUpdateDiscovered?.(latest)
+        }
+
+        return nextState
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'Не удалось проверить наличие обновлений'
-        if (manual) {
+        if (isManual()) {
           return this.setState({
             phase: this.state.latest ? 'available' : 'error',
             error: msg,
@@ -306,6 +349,7 @@ export class AppUpdaterService {
         return this.getState()
       } finally {
         this.checkingPromise = null
+        this.checkingPromotedManual = false
       }
     }
 
@@ -511,21 +555,38 @@ export class AppUpdaterService {
     this.deps.quitForInstall()
   }
 
-  private async fetchLatestReleaseJson(): Promise<GithubReleaseApiResponse> {
+  private async fetchLatestReleaseJson(): Promise<GithubReleaseApiResponse | null> {
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
       'User-Agent': `wdskClient/${this.currentVersion}`,
       'Cache-Control': 'no-cache'
     }
+    if (this.lastReleaseEtag && this.lastReleasePayload) {
+      headers['If-None-Match'] = this.lastReleaseEtag
+    }
+
+    const fetchWithEtag = async (proxyPort: number | null): Promise<GithubReleaseApiResponse | null> => {
+      const res = await this.httpGetTextWithEtag(GITHUB_LATEST_RELEASE_URL, headers, proxyPort)
+      if (res.notModified) {
+        return this.lastReleasePayload
+      }
+      const parsed = JSON.parse(res.body) as GithubReleaseApiResponse
+      if (res.etag) {
+        this.lastReleaseEtag = res.etag
+        this.lastReleasePayload = parsed
+      } else {
+        this.lastReleaseEtag = null
+        this.lastReleasePayload = null
+      }
+      return parsed
+    }
 
     try {
-      const raw = await this.httpGetText(GITHUB_LATEST_RELEASE_URL, headers, null)
-      return JSON.parse(raw) as GithubReleaseApiResponse
+      return await fetchWithEtag(null)
     } catch (directErr) {
       const proxyPort = this.deps.getProxyPort()
       if (!proxyPort) throw directErr
-      const raw = await this.httpGetText(GITHUB_LATEST_RELEASE_URL, headers, proxyPort)
-      return JSON.parse(raw) as GithubReleaseApiResponse
+      return await fetchWithEtag(proxyPort)
     }
   }
 
@@ -674,17 +735,22 @@ export class AppUpdaterService {
     })
   }
 
-  private async httpGetText(
+  private async httpGetTextWithEtag(
     rawUrl: string,
     headers: Record<string, string>,
     proxyPort: number | null,
     depth = 0
-  ): Promise<string> {
+  ): Promise<{ notModified: true } | { notModified: false; body: string; etag: string | null }> {
     if (depth > MAX_REDIRECTS) {
       throw new Error('Слишком много перенаправлений при проверке обновлений')
     }
     const res = await this.openHttpsRequest(rawUrl, headers, proxyPort, API_TIMEOUT_MS)
     const status = res.statusCode ?? 0
+
+    if (status === 304) {
+      res.resume()
+      return { notModified: true }
+    }
 
     if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
       res.resume()
@@ -692,7 +758,7 @@ export class AppUpdaterService {
       if (!isAllowedUpdateUrl(nextUrl)) {
         throw new Error('Недопустимое перенаправление при проверке обновлений')
       }
-      return this.httpGetText(nextUrl, headers, proxyPort, depth + 1)
+      return this.httpGetTextWithEtag(nextUrl, headers, proxyPort, depth + 1)
     }
 
     if (status < 200 || status >= 300) {
@@ -700,7 +766,10 @@ export class AppUpdaterService {
       throw new Error(`GitHub API ответил HTTP ${status}`)
     }
 
-    return new Promise((resolve, reject) => {
+    const rawEtag = res.headers.etag
+    const etag = typeof rawEtag === 'string' && rawEtag.trim() ? rawEtag.trim() : null
+
+    const body = await new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = []
       let total = 0
       res.on('data', (chunk: Buffer) => {
@@ -715,6 +784,8 @@ export class AppUpdaterService {
       res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
       res.on('error', reject)
     })
+
+    return { notModified: false, body, etag }
   }
 
   private async streamDownload(

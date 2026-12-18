@@ -96,3 +96,35 @@ export function formatBytesCompact(bytes: number): string {
   if (mb >= 10) return `${mb.toFixed(1)} МБ`
   return `${mb.toFixed(2)} МБ`
 }
+
+/**
+ * Pure check gating stale background update re-checks (e.g. when restoring window from tray).
+ */
+export function shouldTriggerStaleUpdateCheck(params: {
+  phase: string
+  checkedAt: number | null
+  now: number
+  cooldownMs: number
+}): boolean {
+  const { phase, checkedAt, now, cooldownMs } = params
+  if (phase === 'checking' || phase === 'downloading' || phase === 'verifying' || phase === 'installing') {
+    return false
+  }
+  if (checkedAt !== null && now - checkedAt < cooldownMs) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Pure gate ensuring an auto-discovered update notifies at most once per version
+ * and skips duplicate desktop HUD alerts during manual checks.
+ */
+export function shouldNotifyDiscoveredUpdate(
+  prevNotifiedVersion: string | null,
+  discoveredDisplayVersion: string,
+  manual: boolean
+): boolean {
+  if (manual) return false
+  return prevNotifiedVersion !== discoveredDisplayVersion
+}

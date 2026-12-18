@@ -73,6 +73,7 @@ export const App: React.FC = () => {
   const updateState = useAppStore((s) => s.updateState)
   const updateModalOpen = useAppStore((s) => s.updateModalOpen)
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen)
+  const showNotice = useAppStore((s) => s.showNotice)
   const patchConfig = useAppStore((s) => s.patchConfig)
   const pushTick = useTelemetryStore((s) => s.pushTick)
   const resetTelemetry = useTelemetryStore((s) => s.reset)
@@ -85,6 +86,7 @@ export const App: React.FC = () => {
   )
   const [whatsNewOpen, setWhatsNewOpen] = useState(false)
   const whatsNewAutoShownRef = useRef(false)
+  const notifiedUpdateToastRef = useRef<string | null>(null)
 
   const displayVersion = formatDisplayVersion(
     typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.7.0'
@@ -168,6 +170,40 @@ export const App: React.FC = () => {
       resetTelemetry()
     }
   }, [coreStatus.state, resetTelemetry])
+
+  // Show sleek in-app update toast once per discovered version when window is visible
+  useEffect(() => {
+    const latestVer = updateState?.latest?.displayVersion ?? null
+    if (!latestVer) return
+    if (updateModalOpen) {
+      notifiedUpdateToastRef.current = latestVer
+      return
+    }
+    if (!ready || windowHidden || onboardingOpen || whatsNewOpen) return
+    if (updateState?.phase !== 'available') return
+    if (notifiedUpdateToastRef.current === latestVer) return
+
+    notifiedUpdateToastRef.current = latestVer
+    showNotice(
+      `Доступно обновление ${latestVer}`,
+      'Готово к тихой установке в 1 клик — все настройки сохранятся.',
+      'update',
+      {
+        actionLabel: 'Обновить',
+        onActionKind: 'open-update-modal',
+        durationMs: 7500
+      }
+    )
+  }, [
+    ready,
+    windowHidden,
+    onboardingOpen,
+    whatsNewOpen,
+    updateModalOpen,
+    updateState?.phase,
+    updateState?.latest?.displayVersion,
+    showNotice
+  ])
 
   // Global Escape handler: 1) UpdateModal, 2) SaveConfigModal, 3) WhatsNew, 4) Inspector, 5) Layout Editor
   useEffect(() => {

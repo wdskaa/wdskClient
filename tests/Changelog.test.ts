@@ -42,13 +42,16 @@ describe('Changelog & display version helpers', () => {
     expect(shouldShowWhatsNew({ ...base, lastSeenVersion: '1.7.0' })).toBe(false)
   })
 
-  it('has valid v1.9, v1.8, and v1.7 release entries ready for display', () => {
+  it('has valid v1.10, v1.9, v1.8, and v1.7 release entries ready for display', () => {
+    const v110 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.10')
     const v19 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.9')
     const v18 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.8')
     const v17 = CHANGELOG_RELEASES.find((r) => r.version === 'v1.7')
+    expect(v110).toBeDefined()
     expect(v19).toBeDefined()
     expect(v18).toBeDefined()
     expect(v17).toBeDefined()
+    expect((v110?.added?.length ?? 0) + (v110?.changed?.length ?? 0)).toBeGreaterThan(0)
     expect((v19?.added?.length ?? 0) + (v19?.changed?.length ?? 0)).toBeGreaterThan(0)
     expect((v18?.added?.length ?? 0) + (v18?.changed?.length ?? 0)).toBeGreaterThan(0)
     expect((v17?.added?.length ?? 0) + (v17?.changed?.length ?? 0)).toBeGreaterThan(0)

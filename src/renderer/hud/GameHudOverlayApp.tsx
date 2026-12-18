@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Gamepad2, PowerOff, RotateCcw, ShieldCheck } from 'lucide-react'
+import { ArrowUpCircle, CheckCircle2, Gamepad2, PowerOff, RotateCcw, ShieldCheck } from 'lucide-react'
 import type { GameHudPayload } from '../../shared/types/ipc'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
 
@@ -51,6 +51,7 @@ export const GameHudOverlayApp: React.FC = () => {
   const isExit = payload.kind === 'exit'
   const isAlreadyActive = payload.kind === 'already-active'
   const isAutoConnect = payload.kind === 'auto-connect'
+  const isUpdateAvailable = payload.kind === 'update-available'
   const isDisconnected = isExit && Boolean(payload.isDisconnected)
   const hasFlag = Boolean(payload.countryCode && payload.countryCode.toUpperCase() !== 'UN')
 
@@ -118,6 +119,8 @@ export const GameHudOverlayApp: React.FC = () => {
             <CheckCircle2 className="w-5 h-5" style={{ color: accentHex }} />
           ) : isAutoConnect ? (
             <ShieldCheck className="w-5 h-5" style={{ color: accentHex }} />
+          ) : isUpdateAvailable ? (
+            <ArrowUpCircle className="w-5 h-5" style={{ color: accentHex }} />
           ) : (
             <Gamepad2 className="w-5 h-5" style={{ color: accentHex }} />
           )}
@@ -162,13 +165,24 @@ export const GameHudOverlayApp: React.FC = () => {
             <span className="text-[13.5px] font-bold text-white truncate leading-tight">
               {payload.serverName}
             </span>
-            {payload.latencyMs != null && Number.isFinite(payload.latencyMs) && (
+            {payload.badgeText ? (
+              <span
+                className="ml-auto text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-md border shrink-0"
+                style={{
+                  color: accentHex,
+                  backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                  borderColor: `rgba(${accentRgb}, 0.44)`
+                }}
+              >
+                {payload.badgeText}
+              </span>
+            ) : payload.latencyMs != null && Number.isFinite(payload.latencyMs) ? (
               <span
                 className={`ml-auto text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-md border shrink-0 ${latencyClass}`}
               >
                 {Math.round(payload.latencyMs)} ms
               </span>
-            )}
+            ) : null}
           </div>
         </div>
 

@@ -7,7 +7,9 @@ import {
   isNewerVersion,
   parseSemverTuple,
   sanitizeInstallerFilename,
-  selectWindowsInstallerAsset
+  selectWindowsInstallerAsset,
+  shouldNotifyDiscoveredUpdate,
+  shouldTriggerStaleUpdateCheck
 } from '../src/shared/updaterUtils'
 
 describe('Auto-Updater pure utilities', () => {
@@ -90,5 +92,48 @@ describe('Auto-Updater pure utilities', () => {
     expect(sanitizeInstallerFilename('wdskClient Setup (v1.9).exe')).toBe('wdskClient_Setup__v1.9_.exe')
     expect(formatBytesCompact(105 * 1024 * 1024)).toBe('105 МБ')
     expect(formatBytesCompact(12.4 * 1024 * 1024)).toBe('12.4 МБ')
+  })
+
+  it('gates stale window-restore checks by phase and cooldown', () => {
+    const cooldown = 3 * 60 * 1000
+    expect(
+      shouldTriggerStaleUpdateCheck({
+        phase: 'idle',
+        checkedAt: null,
+        now: 10_000,
+        cooldownMs: cooldown
+      })
+    ).toBe(true)
+    expect(
+      shouldTriggerStaleUpdateCheck({
+        phase: 'idle',
+        checkedAt: 100_000,
+        now: 100_000 + 60_000,
+        cooldownMs: cooldown
+      })
+    ).toBe(false)
+    expect(
+      shouldTriggerStaleUpdateCheck({
+        phase: 'up-to-date',
+        checkedAt: 100_000,
+        now: 100_000 + cooldown + 1,
+        cooldownMs: cooldown
+      })
+    ).toBe(true)
+    expect(
+      shouldTriggerStaleUpdateCheck({
+        phase: 'downloading',
+        checkedAt: 0,
+        now: 999_999_999,
+        cooldownMs: cooldown
+      })
+    ).toBe(false)
+  })
+
+  it('notifies once per discovered version for background checks and skips manual checks', () => {
+    expect(shouldNotifyDiscoveredUpdate(null, 'v1.10', false)).toBe(true)
+    expect(shouldNotifyDiscoveredUpdate('v1.10', 'v1.10', false)).toBe(false)
+    expect(shouldNotifyDiscoveredUpdate('v1.10', 'v1.11', false)).toBe(true)
+    expect(shouldNotifyDiscoveredUpdate(null, 'v1.10', true)).toBe(false)
   })
 })

@@ -79,7 +79,7 @@ export interface WdskThemePreset {
   layout: LayoutStateConfig
 }
 
-export type GameHudKind = 'enter' | 'exit' | 'already-active' | 'auto-connect'
+export type GameHudKind = 'enter' | 'exit' | 'already-active' | 'auto-connect' | 'update-available'
 
 export interface GameHudPayload {
   id: number
@@ -91,6 +91,7 @@ export interface GameHudPayload {
   serverName: string
   countryCode: string
   latencyMs?: number | null
+  badgeText?: string
   accentHex: string
   accentRgb: string
   useBrandGradient: boolean

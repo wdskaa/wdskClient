@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertTriangle, Info, X } from 'lucide-react'
+import { AlertTriangle, ArrowUpCircle, Info, X } from 'lucide-react'
 import {
   useAppStore,
   type NoticeToastPayload,
@@ -14,6 +14,7 @@ const NOTICE_TOAST_MS = 5200
 export const ServerSelectedToast: React.FC = () => {
   const serverToast = useAppStore((s) => s.serverToast)
   const noticeToast = useAppStore((s) => s.noticeToast)
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen)
 
   const [shownServer, setShownServer] = useState<ServerToastPayload | null>(null)
   const [serverVisible, setServerVisible] = useState(false)
@@ -39,7 +40,10 @@ export const ServerSelectedToast: React.FC = () => {
     }
     setShownNotice(noticeToast)
     const raf = window.requestAnimationFrame(() => setNoticeVisible(true))
-    const hideTimer = window.setTimeout(() => setNoticeVisible(false), NOTICE_TOAST_MS)
+    const hideTimer = window.setTimeout(
+      () => setNoticeVisible(false),
+      noticeToast.durationMs ?? NOTICE_TOAST_MS
+    )
     return () => {
       window.cancelAnimationFrame(raf)
       window.clearTimeout(hideTimer)
@@ -93,7 +97,7 @@ export const ServerSelectedToast: React.FC = () => {
           }`}
         >
           <div
-            className="wdsk-surface-overlay rounded-2xl px-4 py-2.5 flex items-center gap-3 shadow-2xl max-w-[520px]"
+            className="wdsk-surface-overlay rounded-2xl px-4 py-2.5 flex items-center gap-3 shadow-2xl max-w-[540px]"
             style={
               shownNotice.tone === 'warning'
                 ? {
@@ -101,11 +105,19 @@ export const ServerSelectedToast: React.FC = () => {
                     boxShadow:
                       '0 22px 54px -12px rgba(0, 0, 0, 0.85), 0 0 28px -8px rgba(251, 191, 36, 0.35)'
                   }
-                : undefined
+                : shownNotice.tone === 'update'
+                  ? {
+                      borderColor: 'rgba(var(--acc-rgb), 0.6)',
+                      boxShadow:
+                        '0 22px 54px -12px rgba(0, 0, 0, 0.85), 0 0 30px -8px rgba(var(--acc-rgb), 0.52)'
+                    }
+                  : undefined
             }
           >
             {shownNotice.tone === 'warning' ? (
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : shownNotice.tone === 'update' ? (
+              <ArrowUpCircle className="w-4 h-4 accent-text shrink-0" />
             ) : (
               <Info className="w-4 h-4 accent-text shrink-0" />
             )}
@@ -113,6 +125,18 @@ export const ServerSelectedToast: React.FC = () => {
               <div className="text-xs font-bold text-white leading-tight">{shownNotice.title}</div>
               <div className="text-[11px] text-slate-300 leading-snug mt-0.5">{shownNotice.message}</div>
             </div>
+            {shownNotice.actionLabel && shownNotice.onActionKind === 'open-update-modal' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setNoticeVisible(false)
+                  setUpdateModalOpen(true)
+                }}
+                className="shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-slate-950 accent-bg accent-glow cursor-pointer transition hover:brightness-110"
+              >
+                {shownNotice.actionLabel}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setNoticeVisible(false)}

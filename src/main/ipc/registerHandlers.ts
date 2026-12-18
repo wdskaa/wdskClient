@@ -874,9 +874,40 @@ export function registerIpcHandlers(svc: AppServices): void {
     const servers = store.getServers()
     const hudCfg = cfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
     const kind: GameHudKind =
-      rawKind === 'exit' || rawKind === 'already-active' || rawKind === 'auto-connect'
+      rawKind === 'exit' ||
+      rawKind === 'already-active' ||
+      rawKind === 'auto-connect' ||
+      rawKind === 'update-available'
         ? rawKind
         : 'enter'
+
+    if (kind === 'update-available') {
+      const accent = resolveHudAccent(cfg, getLiveAccent())
+      const mainWin = svc.getWindow()
+      const display =
+        mainWin && !mainWin.isDestroyed()
+          ? screen.getDisplayMatching(mainWin.getBounds())
+          : screen.getPrimaryDisplay()
+      const latest = appUpdater.getState().latest
+      gameHudManager.show(
+        {
+          kind: 'update-available',
+          corner: hudCfg.corner ?? 'top-right',
+          durationMs: Math.max(hudCfg.durationMs ?? 4200, 5200),
+          titleLine: 'wdskClient · Доступно обновление',
+          subtitlePrefix: 'Вышла версия',
+          serverName: latest?.displayVersion ?? 'v1.10',
+          countryCode: 'UN',
+          badgeText: latest?.assetSize ? `${Math.round(latest.assetSize / (1024 * 1024))} МБ` : 'Update',
+          accentHex: accent.accentHex,
+          accentRgb: accent.accentRgb,
+          useBrandGradient: accent.useBrandGradient,
+          isDisconnected: false
+        },
+        display
+      )
+      return true
+    }
 
     const firstGame = (cfg.gameRules ?? []).find((r) => r.enabled) ?? (cfg.gameRules ?? [])[0]
     const gameName = firstGame?.displayName || firstGame?.processName?.replace(/\.exe$/i, '') || 'Rocket League'

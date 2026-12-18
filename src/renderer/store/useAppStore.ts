@@ -35,11 +35,20 @@ export interface ServerToastPayload {
   role: 'main' | 'game'
 }
 
+export interface NoticeToastOptions {
+  actionLabel?: string
+  onActionKind?: 'open-update-modal'
+  durationMs?: number
+}
+
 export interface NoticeToastPayload {
   id: number
   title: string
   message: string
-  tone: 'warning' | 'info'
+  tone: 'warning' | 'info' | 'update'
+  actionLabel?: string
+  onActionKind?: 'open-update-modal'
+  durationMs?: number
 }
 
 function normalizeConfig(raw: AppConfig): AppConfig {
@@ -100,7 +109,12 @@ interface AppState {
   setUpdateModalOpen: (open: boolean) => void
   checkForUpdates: (manual?: boolean) => Promise<UpdateState>
   refreshDiagnostics: () => Promise<void>
-  showNotice: (title: string, message: string, tone?: 'warning' | 'info') => void
+  showNotice: (
+    title: string,
+    message: string,
+    tone?: 'warning' | 'info' | 'update',
+    opts?: NoticeToastOptions
+  ) => void
   clearNotice: () => void
   init: () => Promise<void>
   patchConfig: (partial: DeepPartial<AppConfig>) => Promise<void>
@@ -208,7 +222,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setActiveTab: (tab) => set({ activeTab: tab, selectedWidgetId: null, inspectorTarget: null }),
   setOnboardingOpen: (open) => set({ onboardingOpen: open }),
-  setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
+  setUpdateModalOpen: (open) =>
+    set((s) => ({
+      updateModalOpen: open,
+      ...(open && s.noticeToast?.tone === 'update' ? { noticeToast: null } : {})
+    })),
   checkForUpdates: async (manual = true) => {
     const st = await window.wdsk.updater.check(manual)
     set({ updateState: st })
@@ -218,13 +236,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     const report = await window.wdsk.diagnostics.runCheck()
     set({ diagnostics: report })
   },
-  showNotice: (title, message, tone = 'warning') =>
+  showNotice: (title, message, tone = 'warning', opts) =>
     set({
       noticeToast: {
         id: Date.now() + Math.random(),
         title,
         message,
-        tone
+        tone,
+        ...(opts?.actionLabel ? { actionLabel: opts.actionLabel } : {}),
+        ...(opts?.onActionKind ? { onActionKind: opts.onActionKind } : {}),
+        ...(opts?.durationMs ? { durationMs: opts.durationMs } : {})
       }
     }),
   clearNotice: () => set({ noticeToast: null }),

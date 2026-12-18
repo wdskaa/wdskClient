@@ -23,6 +23,7 @@ import { ZapretDoctorService } from './system/ZapretDoctorService'
 import { HotkeyManager } from './system/HotkeyManager'
 import { StartupDiagnosticsService } from './system/StartupDiagnosticsService'
 import { AppUpdaterService } from './system/AppUpdaterService'
+import { formatBytesCompact } from '../shared/updaterUtils'
 import { TrayWindowManager } from './tray/TrayWindowManager'
 import {
   GameHudWindowManager,
@@ -675,6 +676,42 @@ void app.whenReady().then(async () => {
       return st.state === 'connected' ? st.mixedPort : null
     },
     emitState: (state) => emit('updater:state', state),
+    onUpdateDiscovered: (latest) => {
+      // When main window is open & focused, the clickable in-app update toast in App.tsx handles it cleanly
+      if (
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        !mainWindow.isMinimized() &&
+        mainWindow.isFocused()
+      ) {
+        return
+      }
+      const freshCfg = store.getConfig()
+      const hudCfg = freshCfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
+      const accent = resolveHudAccent(freshCfg, lastLiveAccent)
+      const display =
+        mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()
+          ? screen.getDisplayMatching(mainWindow.getBounds())
+          : screen.getPrimaryDisplay()
+      gameHudManager?.show(
+        {
+          kind: 'update-available',
+          corner: hudCfg.corner ?? 'top-right',
+          durationMs: Math.max(hudCfg.durationMs ?? 4200, 5200),
+          titleLine: 'wdskClient · Доступно обновление',
+          subtitlePrefix: 'Вышла версия',
+          serverName: latest.displayVersion,
+          countryCode: 'UN',
+          badgeText: latest.assetSize > 0 ? formatBytesCompact(latest.assetSize) : 'Update',
+          accentHex: accent.accentHex,
+          accentRgb: accent.accentRgb,
+          useBrandGradient: accent.useBrandGradient,
+          isDisconnected: false
+        },
+        display
+      )
+    },
     prepareBeforeInstall: () => runGracefulShutdown(),
     quitForInstall: () => {
       quitCleanupDone = true
@@ -725,6 +762,7 @@ void app.whenReady().then(async () => {
         if (tick) {
           mainWindow.webContents.send('telemetry:tick', tick)
         }
+        appUpdater.checkIfStale()
       }
     }
   )
