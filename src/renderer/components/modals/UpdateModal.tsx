@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
@@ -45,6 +45,14 @@ function formatSpeed(bps: number): string {
 }
 
 export const UpdateModal: React.FC<UpdateModalProps> = ({ state, onClose }) => {
+  useEffect(() => {
+    if (state.phase === 'available' || state.phase === 'error') {
+      void window.wdsk.updater.check(false).catch(() => undefined)
+    }
+    // Sync once on modal open so a previously cached release jumps straight to the newest Latest
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const latest = state.latest
   if (!latest) return null
 

@@ -275,6 +275,13 @@ export class AppUpdaterService {
 
       try {
         const json = await this.fetchLatestReleaseJson()
+        if (
+          this.state.phase === 'downloading' ||
+          this.state.phase === 'verifying' ||
+          this.state.phase === 'installing'
+        ) {
+          return this.getState()
+        }
         if (!json || json.draft || json.prerelease || !json.tag_name) {
           return this.setState({
             phase: isManual() ? 'up-to-date' : prevPhase === 'available' ? 'available' : 'idle',
