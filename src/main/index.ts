@@ -16,7 +16,7 @@ import { PanicResetService } from './network/PanicResetService'
 import { RuleProbeService } from './network/RuleProbeService'
 import { SubscriptionScheduler } from './core/SubscriptionScheduler'
 import { WinHelperBridge } from './system/WinHelperBridge'
-import { ProcessWatcher } from './system/ProcessWatcher'
+import { ProcessWatcher, type ProcessPollSnapshot } from './system/ProcessWatcher'
 import { GameAutoSwitchController } from './system/GameAutoSwitchController'
 import { AiLauncherService } from './system/AiLauncherService'
 import { ZapretDoctorService } from './system/ZapretDoctorService'
@@ -449,6 +449,7 @@ void app.whenReady().then(async () => {
               message: 'Туннель остановлен'
             })
           } else {
+            await syncAppWatcherBeforeReload().catch(() => undefined)
             const next = await connectOrReload()
             emit('app:notice', {
               level: next.state === 'connected' ? 'success' : 'warn',
@@ -496,7 +497,8 @@ void app.whenReady().then(async () => {
             message: labels[nextMode]
           })
           if (singBox.getStatus().state === 'connected') {
-            await connectOrReload(nextMode === 'tun')
+            await syncAppWatcherBeforeReload()
+            await connectOrReload()
           } else {
             await networkGuard.enforceOnce()
           }
@@ -595,9 +597,44 @@ void app.whenReady().then(async () => {
         .catch(() => {
           // ignore transient switch error
         })
+    },
+    (reconcile) => {
+      const cfg = store.getConfig()
+      const st = singBox.getStatus()
+      if (st.state !== 'connected') return
+      const desiredTun =
+        cfg.network.routingMode === 'tun' ||
+        cfg.network.tunEnabled ||
+        reconcile.hasActiveApp ||
+        reconcile.hasActiveGame
+      if (st.tunActive !== desiredTun) {
+        gameSwitchChain = gameSwitchChain
+          .then(async () => {
+            const freshSt = singBox.getStatus()
+            const freshCfg = store.getConfig()
+            if (freshSt.state !== 'connected') return
+            const freshDesired =
+              freshCfg.network.routingMode === 'tun' ||
+              freshCfg.network.tunEnabled ||
+              processWatcher.isAppOrGameActive()
+            if (freshSt.tunActive !== freshDesired) {
+              gameAutoSwitch.syncActiveApps(processWatcher.getActiveAppProcesses())
+              await connectOrReload(freshDesired)
+            }
+          })
+          .catch(() => {
+            // ignore transient reconcile error
+          })
+      }
     }
   )
   processWatcherRef = processWatcher
+
+  const syncAppWatcherBeforeReload = async (): Promise<ProcessPollSnapshot> => {
+    const snap = await processWatcher.syncNow({ silentApps: true })
+    gameAutoSwitch.syncActiveApps(snap.activeApps)
+    return snap
+  }
   const ruleProbe = new RuleProbeService(() => singBox.getStatus(), winHelper, diagnostics)
 
   // Handle wdsk-media://local/?path=... safely (block UNC, require local file, sandbox SVG)
@@ -778,6 +815,8 @@ void app.whenReady().then(async () => {
     },
     ruleProbe,
     processWatcher,
+    syncAppWatcherBeforeReload,
+    waitForGameSwitchChain: () => gameSwitchChain,
     getWindow: () => getLiveMainWindow(),
     emit,
     connectOrReload,
@@ -861,7 +900,9 @@ void app.whenReady().then(async () => {
   if (store.getConfig().autoConnectOnLaunch) {
     setTimeout(() => {
       if (singBox.getStatus().state === 'disconnected') {
-        void connectOrReload()
+        void syncAppWatcherBeforeReload()
+          .catch(() => undefined)
+          .then(() => connectOrReload())
           .then((st) => {
             if (startupAutoConnectHudShown || st.state !== 'connected') return
             startupAutoConnectHudShown = true

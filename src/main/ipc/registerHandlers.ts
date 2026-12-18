@@ -6,6 +6,7 @@ import type { AppConfig, CoreMode, RoutingMode } from '../../shared/types/config
 import type { DeepPartial, GameHudKind, NavTabId, PushEventMap } from '../../shared/types/ipc'
 import type { ServerNode } from '../../shared/types/server'
 import { DEFAULT_GAME_HUD_CONFIG, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
+import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 import {
   aiProfileSchema,
   appTunRuleSchema,
@@ -34,7 +35,7 @@ import { PanicResetService } from '../network/PanicResetService'
 import { fetchLiveConnections } from '../network/LiveConnectionsClient'
 import { RuleProbeService } from '../network/RuleProbeService'
 import { WinHelperBridge } from '../system/WinHelperBridge'
-import { ProcessWatcher } from '../system/ProcessWatcher'
+import { ProcessWatcher, type ProcessPollSnapshot } from '../system/ProcessWatcher'
 import { AiLauncherService } from '../system/AiLauncherService'
 import { ZapretDoctorService } from '../system/ZapretDoctorService'
 import { HotkeyManager } from '../system/HotkeyManager'
@@ -72,6 +73,8 @@ export interface AppServices {
   setLiveAccent: (color: LiveAccentColor) => void
   ruleProbe: RuleProbeService
   processWatcher: ProcessWatcher
+  syncAppWatcherBeforeReload: () => Promise<ProcessPollSnapshot>
+  waitForGameSwitchChain: () => Promise<void>
   getWindow: () => BrowserWindow | null
   emit: <K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]) => void
   connectOrReload: (forceTun?: boolean) => Promise<ReturnType<SingBoxManager['getStatus']>>
@@ -106,6 +109,8 @@ export function registerIpcHandlers(svc: AppServices): void {
     setLiveAccent,
     ruleProbe,
     processWatcher,
+    syncAppWatcherBeforeReload,
+    waitForGameSwitchChain,
     emit,
     connectOrReload,
     hotSwitchOrReload
@@ -115,15 +120,35 @@ export function registerIpcHandlers(svc: AppServices): void {
   ipcMain.handle('config:get', () => store.getConfig())
 
   ipcMain.handle('config:patch', async (ev, partial: DeepPartial<AppConfig>) => {
-    const next = store.patchConfig(partial)
+    const normalizedPartial: DeepPartial<AppConfig> =
+      Array.isArray(partial.gameRules)
+        ? {
+            ...partial,
+            gameRules: partial.gameRules.map((g) => {
+              if (!g || typeof g.processName !== 'string') return g
+              const norm = normalizeProcessName(g.processName)
+              return norm ? { ...g, processName: norm } : g
+            })
+          }
+        : partial
+
+    const next = store.patchConfig(normalizedPartial)
     if (partial.network?.guardMode === 'takeover') {
       await networkGuard.enforceOnce()
     }
     if (partial.hotkeys !== undefined) {
       hotkeyManager.sync(next.hotkeys)
     }
-    if (partial.gameRules !== undefined && singBox.getStatus().state === 'connected' && singBox.getStatus().tunActive) {
-      void connectOrReload()
+    if (partial.gameRules !== undefined) {
+      const prevSt = singBox.getStatus()
+      await processWatcher.syncNow()
+      await waitForGameSwitchChain()
+      const curSt = singBox.getStatus()
+      // Reload sing-box once if TUN is active and no full restart happened during syncNow/auto-switch,
+      // so the newly added/updated game process_path_regex is written into runtime-singbox.json.
+      if (curSt.state === 'connected' && curSt.tunActive && curSt.startedAt === prevSt.startedAt) {
+        void connectOrReload()
+      }
     }
     if (partial.gameHud?.enabled === false) {
       gameHudManager.hideNow()
@@ -238,6 +263,7 @@ export function registerIpcHandlers(svc: AppServices): void {
   })
 
   ipcMain.handle('core:connect', async () => {
+    await syncAppWatcherBeforeReload()
     return connectOrReload()
   })
 
@@ -273,7 +299,8 @@ export function registerIpcHandlers(svc: AppServices): void {
     })
     emit('config:updated', nextCfg)
     if (singBox.getStatus().state === 'connected') {
-      return connectOrReload(routingMode === 'tun')
+      await syncAppWatcherBeforeReload()
+      return connectOrReload()
     }
     await networkGuard.enforceOnce()
     return singBox.getStatus()
@@ -567,6 +594,10 @@ export function registerIpcHandlers(svc: AppServices): void {
 
   ipcMain.handle('routing:upsertApp', async (_ev, raw: unknown) => {
     const parsed = appTunRuleSchema.parse(raw)
+    const normalizedExe = normalizeProcessName(parsed.processName)
+    if (!normalizedExe) {
+      throw new Error('Укажите имя процесса (например, Telegram.exe)')
+    }
     const cfg = store.getConfig()
     const rules = [...cfg.appTunRules]
     const id = parsed.id ?? `app-${crypto.randomBytes(4).toString('hex')}`
@@ -575,6 +606,8 @@ export function registerIpcHandlers(svc: AppServices): void {
     const nextRule = {
       ...parsed,
       id,
+      processName: normalizedExe,
+      displayName: parsed.displayName.trim() || normalizedExe.replace(/\.exe$/i, ''),
       action: nextAction,
       autoActivateTun: nextAction === 'vpn' ? (parsed.autoActivateTun ?? true) : false
     }
@@ -583,10 +616,28 @@ export function registerIpcHandlers(svc: AppServices): void {
 
     const nextCfg = store.patchConfig({ appTunRules: rules })
     emit('config:updated', nextCfg)
-    if (singBox.getStatus().state === 'connected') {
-      await connectOrReload()
+
+    const snap = await syncAppWatcherBeforeReload()
+    await waitForGameSwitchChain()
+    const curState = singBox.getStatus().state
+    const isCoreActive = curState === 'connected' || curState === 'connecting' || curState === 'reloading'
+    if (isCoreActive) {
+      const st = await connectOrReload()
+      const targetKey = processNameKey(normalizedExe)
+      const isTargetRunning =
+        snap.activeApps.some((a) => processNameKey(a) === targetKey) ||
+        (nextCfg.network.routingMode === 'tun' &&
+          (await winHelper.listRunningProcessNames()).has(targetKey))
+      if (
+        st.state === 'connected' &&
+        st.tunActive &&
+        nextRule.enabled &&
+        nextRule.action === 'vpn' &&
+        isTargetRunning
+      ) {
+        void winHelper.resetExternalTcpConnections([normalizedExe], true)
+      }
     }
-    void processWatcher.forcePollNow()
     return nextCfg.appTunRules
   })
 
@@ -595,10 +646,12 @@ export function registerIpcHandlers(svc: AppServices): void {
     const rules = cfg.appTunRules.filter((r) => r.id !== id)
     const nextCfg = store.patchConfig({ appTunRules: rules })
     emit('config:updated', nextCfg)
-    if (singBox.getStatus().state === 'connected') {
+    await syncAppWatcherBeforeReload()
+    await waitForGameSwitchChain()
+    const curState = singBox.getStatus().state
+    if (curState === 'connected' || curState === 'connecting' || curState === 'reloading') {
       await connectOrReload()
     }
-    void processWatcher.forcePollNow()
     return nextCfg.appTunRules
   })
 
@@ -610,6 +663,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     const guard = await networkGuard.enforceOnce(true)
     let singBoxSynced = false
     if (st.state === 'connected') {
+      await syncAppWatcherBeforeReload()
       const next = await connectOrReload()
       singBoxSynced = next.state === 'connected'
     }
@@ -896,7 +950,7 @@ export function registerIpcHandlers(svc: AppServices): void {
           durationMs: Math.max(hudCfg.durationMs ?? 4200, 5200),
           titleLine: 'wdskClient · Доступно обновление',
           subtitlePrefix: 'Вышла версия',
-          serverName: latest?.displayVersion ?? 'v2.2',
+          serverName: latest?.displayVersion ?? 'v2.3',
           countryCode: 'UN',
           accentHex: accent.accentHex,
           accentRgb: accent.accentRgb,

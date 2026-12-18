@@ -28,6 +28,7 @@ import type { WidgetInstance } from '../../shared/types/layout'
 import type { ServerGroup, ServerNode } from '../../shared/types/server'
 import type { AppRoutingAction, DomainAction, GameAppRule } from '../../shared/types/routing'
 import type { RuleProbeResult } from '../../shared/types/ipc'
+import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 import type { GameHudCorner, GuardMode } from '../../shared/types/config'
 import { getActiveProfile, useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
@@ -701,15 +702,16 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
   }
 
   const handleAddApp = async (): Promise<void> => {
-    const cleanExe = appExe.trim()
+    const cleanExe = normalizeProcessName(appExe)
     if (!cleanExe) return
-    if (config.appTunRules.some((a) => a.processName.trim().toLowerCase() === cleanExe.toLowerCase())) {
+    if (config.appTunRules.some((a) => processNameKey(a.processName) === processNameKey(cleanExe))) {
       showNotice('Приложение уже добавлено', `Процесс «${cleanExe}» уже есть в списке приложений.`, 'warning')
       return
     }
+    const label = appDisplay.trim() || cleanExe.replace(/\.exe$/i, '')
     const next = await window.wdsk.routing.upsertAppRule({
       processName: cleanExe,
-      displayName: appDisplay.trim() || cleanExe,
+      displayName: label,
       action: appAction,
       enabled: true,
       preferredServerId: null,
@@ -718,6 +720,13 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
     await patchConfig({ appTunRules: next })
     setAppExe('')
     setAppDisplay('')
+    showNotice(
+      `Приложение «${label}» добавлено`,
+      appAction === 'vpn'
+        ? `Маршрут через VPN применён — если ${cleanExe} уже запущен, туннель подхватит его автоматически.`
+        : `${cleanExe} исключён из VPN (напрямую / Zapret).`,
+      'info'
+    )
   }
 
   return (
@@ -908,9 +917,9 @@ export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ wi
   }
 
   const handleAddGame = async (): Promise<void> => {
-    const cleanExe = gameExe.trim()
+    const cleanExe = normalizeProcessName(gameExe)
     if (!cleanExe) return
-    if (gameRules.some((g) => g.processName.trim().toLowerCase() === cleanExe.toLowerCase())) {
+    if (gameRules.some((g) => processNameKey(g.processName) === processNameKey(cleanExe))) {
       showNotice('Игра уже добавлена', `Процесс «${cleanExe}» уже есть в списке игр.`, 'warning')
       return
     }

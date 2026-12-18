@@ -1,5 +1,6 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
+import { normalizeProcessName } from '../../shared/processUtils'
 
 const execFileAsync = promisify(execFile)
 
@@ -238,8 +239,7 @@ public class WdskWinNet {
     processName: string,
     allowedPorts: number[] = []
   ): Promise<number | null> {
-    const base = processName
-      .trim()
+    const base = normalizeProcessName(processName)
       .replace(/\.exe$/i, '')
       .replace(/[^a-zA-Z0-9 _.-]/g, '')
     if (!base) return null
@@ -264,6 +264,152 @@ if ($pids.Count -gt 0) {
       return Number.isInteger(port) && port > 0 ? port : null
     } catch {
       return null
+    }
+  }
+
+  /**
+   * Hot-pickup helper: cleanly terminates stale direct Established IPv4 TCP sockets
+   * belonging to the given process(es) via Win32 SetTcpEntry(MIB_TCP_STATE_DELETE_TCB)
+   * so already-running apps reconnect immediately through wdsk-tun without a restart.
+   * Never touches loopback, RFC1918 private/LAN, link-local, multicast, or already-TUN (172.19.0.*) sockets.
+   */
+  async resetExternalTcpConnections(processNames: string[], flushDns = true): Promise<number> {
+    const bases = Array.from(
+      new Set(
+        processNames
+          .map((p) =>
+            normalizeProcessName(p)
+              .replace(/\.exe$/i, '')
+              .replace(/[^a-zA-Z0-9 _.-]/g, '')
+          )
+          .filter(Boolean)
+      )
+    )
+    if (bases.length === 0) return 0
+    const nameLiterals = bases.map((b) => psQuote(b)).join(', ')
+
+    const ps = `
+$ErrorActionPreference = 'SilentlyContinue'
+if (${flushDns ? '$true' : '$false'}) {
+  Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
+}
+$targetPids = @(Get-Process -Name @(${nameLiterals}) -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+if ($targetPids.Count -eq 0) { '0'; exit 0 }
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class WdskTcpReset {
+    private const int AF_INET = 2;
+    private const int TCP_TABLE_OWNER_PID_CONNECTIONS = 4;
+    private const uint MIB_TCP_STATE_ESTAB = 5;
+    private const uint MIB_TCP_STATE_DELETE_TCB = 12;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MIB_TCPROW_OWNER_PID {
+        public uint dwState;
+        public uint dwLocalAddr;
+        public uint dwLocalPort;
+        public uint dwRemoteAddr;
+        public uint dwRemotePort;
+        public uint dwOwningPid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MIB_TCPROW {
+        public uint dwState;
+        public uint dwLocalAddr;
+        public uint dwLocalPort;
+        public uint dwRemoteAddr;
+        public uint dwRemotePort;
+    }
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetExtendedTcpTable(IntPtr pTcpTable, ref int dwOutBufLen, bool sort, int ipVersion, int tblClass, uint reserved);
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint SetTcpEntry(ref MIB_TCPROW pTcpRow);
+
+    private static bool IsPrivateOrLocal(uint addr) {
+        byte b0 = (byte)(addr & 0xFF);
+        byte b1 = (byte)((addr >> 8) & 0xFF);
+        if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return true;
+        if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
+        if (b0 == 169 && b1 == 254) return true;
+        if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+        if (b0 == 192 && b1 == 168) return true;
+        return false;
+    }
+
+    private static bool IsWdskTunLocal(uint addr) {
+        byte b0 = (byte)(addr & 0xFF);
+        byte b1 = (byte)((addr >> 8) & 0xFF);
+        byte b2 = (byte)((addr >> 16) & 0xFF);
+        return b0 == 172 && b1 == 19 && b2 == 0;
+    }
+
+    public static int ResetForPids(int[] pids) {
+        var pidSet = new HashSet<uint>();
+        foreach (int p in pids) {
+            if (p > 0) pidSet.Add((uint)p);
+        }
+        if (pidSet.Count == 0) return 0;
+
+        int bufSize = 0;
+        GetExtendedTcpTable(IntPtr.Zero, ref bufSize, false, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        if (bufSize <= 0) return 0;
+        bufSize += 4096;
+
+        int closed = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            IntPtr buffer = Marshal.AllocHGlobal(bufSize);
+            try {
+                uint ret = GetExtendedTcpTable(buffer, ref bufSize, false, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+                if (ret == 122) {
+                    bufSize += 4096;
+                    continue;
+                }
+                if (ret != 0) return 0;
+
+                int numEntries = Marshal.ReadInt32(buffer);
+                IntPtr rowPtr = IntPtr.Add(buffer, 4);
+                int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+                for (int i = 0; i < numEntries; i++) {
+                    var row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                    rowPtr = IntPtr.Add(rowPtr, rowSize);
+                    if (row.dwState != MIB_TCP_STATE_ESTAB) continue;
+                    if (!pidSet.Contains(row.dwOwningPid)) continue;
+                    if (IsPrivateOrLocal(row.dwRemoteAddr)) continue;
+                    if (IsWdskTunLocal(row.dwLocalAddr)) continue;
+                    var del = new MIB_TCPROW {
+                        dwState = MIB_TCP_STATE_DELETE_TCB,
+                        dwLocalAddr = row.dwLocalAddr,
+                        dwLocalPort = row.dwLocalPort,
+                        dwRemoteAddr = row.dwRemoteAddr,
+                        dwRemotePort = row.dwRemotePort
+                    };
+                    if (SetTcpEntry(ref del) == 0) {
+                        closed++;
+                    }
+                }
+                return closed;
+            } finally {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        return closed;
+    }
+}
+"@
+[string]([WdskTcpReset]::ResetForPids([int[]]$targetPids))
+`
+    try {
+      const out = await this.runPowerShell(ps, 6000)
+      const n = Number(out.trim())
+      return Number.isInteger(n) && n >= 0 ? n : 0
+    } catch {
+      return 0
     }
   }
 

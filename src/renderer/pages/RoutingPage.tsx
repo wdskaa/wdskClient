@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Plus, Trash2, RefreshCw, FolderOpen, Activity } from 'lucide-react'
 import type { AppRoutingAction, DomainAction } from '../../shared/types/routing'
+import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 import { useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
 import { TogglePill } from '../components/common/TogglePill'
@@ -76,15 +77,16 @@ export const RoutingPage: React.FC = () => {
   }
 
   const handleAddApp = async (): Promise<void> => {
-    const cleanExe = appExe.trim()
+    const cleanExe = normalizeProcessName(appExe)
     if (!cleanExe) return
-    if (config.appTunRules.some((a) => a.processName.trim().toLowerCase() === cleanExe.toLowerCase())) {
+    if (config.appTunRules.some((a) => processNameKey(a.processName) === processNameKey(cleanExe))) {
       showNotice('Приложение уже добавлено', `Процесс «${cleanExe}» уже есть в списке.`, 'warning')
       return
     }
+    const label = appDisplay.trim() || cleanExe.replace(/\.exe$/i, '')
     const next = await window.wdsk.routing.upsertAppRule({
       processName: cleanExe,
-      displayName: appDisplay.trim() || cleanExe,
+      displayName: label,
       action: appAction,
       enabled: true,
       preferredServerId: null,
@@ -93,6 +95,13 @@ export const RoutingPage: React.FC = () => {
     await patchConfig({ appTunRules: next })
     setAppExe('')
     setAppDisplay('')
+    showNotice(
+      `Приложение «${label}» добавлено`,
+      appAction === 'vpn'
+        ? `Маршрут через VPN применён — если ${cleanExe} уже запущен, туннель подхватит его автоматически.`
+        : `${cleanExe} исключён из VPN (напрямую / Zapret).`,
+      'info'
+    )
   }
 
   const handleForceSync = async (): Promise<void> => {

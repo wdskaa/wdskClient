@@ -2,6 +2,7 @@ import type { AppConfig } from '../../shared/types/config'
 import type { ServerNode } from '../../shared/types/server'
 import type { CoreStatus } from '../../shared/types/telemetry'
 import type { PushEventMap } from '../../shared/types/ipc'
+import { processNameKey } from '../../shared/processUtils'
 import type { ProcessStateEvent } from './ProcessWatcher'
 
 export interface GameSwitchSnapshot {
@@ -46,7 +47,7 @@ export interface GameAutoSwitchDeps {
 export class GameAutoSwitchController {
   private snapshot: GameSwitchSnapshot | null = null
   private activeGameProcess: string | null = null
-  private activeAppProcess: string | null = null
+  private activeAppProcesses = new Set<string>()
 
   constructor(private readonly deps: GameAutoSwitchDeps) {}
 
@@ -54,20 +55,30 @@ export class GameAutoSwitchController {
     return this.snapshot ? { ...this.snapshot } : null
   }
 
+  syncActiveApps(apps: string[]): void {
+    this.activeAppProcesses = new Set(apps.map((a) => processNameKey(a)).filter(Boolean))
+  }
+
   async handleProcessStateChange(ev: ProcessStateEvent): Promise<void> {
     const { kind, processName, active } = ev
     const cfg = this.deps.getConfig()
     const st = this.deps.getStatus()
     const servers = this.deps.getServers()
+    const isActiveCore =
+      st.state === 'connected' || st.state === 'connecting' || st.state === 'reloading'
 
     if (kind === 'app') {
-      this.activeAppProcess = active ? processName : null
+      const key = processNameKey(processName)
+      if (key) {
+        if (active) this.activeAppProcesses.add(key)
+        else this.activeAppProcesses.delete(key)
+      }
       const desiredTun =
-        Boolean(this.activeAppProcess) ||
+        this.activeAppProcesses.size > 0 ||
         Boolean(this.activeGameProcess) ||
         cfg.network.routingMode === 'tun' ||
         cfg.network.tunEnabled
-      const tunSwitched = st.state === 'connected' && st.tunActive !== desiredTun
+      const tunSwitched = isActiveCore && st.tunActive !== desiredTun
       if (tunSwitched) {
         await this.deps.connectOrReload(desiredTun)
       }
@@ -89,7 +100,7 @@ export class GameAutoSwitchController {
         ? servers.find((s) => s.id === cfg.defaultGameServerId) ?? null
         : null
       const matchedGame = (cfg.gameRules ?? []).find(
-        (r) => r.enabled && r.processName.toLowerCase() === processName.toLowerCase()
+        (r) => r.enabled && processNameKey(r.processName) === processNameKey(processName)
       )
       const desiredTun = true
 
@@ -180,7 +191,7 @@ export class GameAutoSwitchController {
       }
 
       // Автопереключение выключено или игровой сервер не выбран — поднимаем Per-App TUN только если VPN уже включён
-      const tunSwitched = st.state === 'connected' && st.tunActive !== desiredTun
+      const tunSwitched = isActiveCore && st.tunActive !== desiredTun
       this.deps.emitGameDetected({ processName, active: true, tunSwitched })
       if (tunSwitched) {
         await this.deps.connectOrReload(desiredTun)
@@ -190,7 +201,7 @@ export class GameAutoSwitchController {
 
     // Игра закрыта (active === false)
     const normalTun =
-      Boolean(this.activeAppProcess) || cfg.network.routingMode === 'tun' || cfg.network.tunEnabled
+      this.activeAppProcesses.size > 0 || cfg.network.routingMode === 'tun' || cfg.network.tunEnabled
 
     if (this.snapshot) {
       const snap = this.snapshot
@@ -257,7 +268,7 @@ export class GameAutoSwitchController {
       return
     }
 
-    const tunSwitched = st.state === 'connected' && st.tunActive !== normalTun
+    const tunSwitched = isActiveCore && st.tunActive !== normalTun
     this.deps.emitGameDetected({ processName, active: false, tunSwitched })
     if (tunSwitched) {
       await this.deps.connectOrReload(normalTun)

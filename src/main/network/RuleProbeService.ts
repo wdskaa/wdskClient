@@ -7,6 +7,7 @@ import type { RuleProbeResult } from '../../shared/types/ipc'
 import type { CoreStatus } from '../../shared/types/telemetry'
 import type { WinHelperBridge } from '../system/WinHelperBridge'
 import type { StartupDiagnosticsService } from '../system/StartupDiagnosticsService'
+import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 
 export interface ProbeEndpoint {
   host: string
@@ -39,7 +40,7 @@ const APP_PROBE_ENDPOINTS: Record<string, ProbeEndpoint[]> = {
 }
 
 export function resolveAppProbeTargets(processName: string): ProbeEndpoint[] {
-  const key = processName.trim().toLowerCase()
+  const key = processNameKey(processName)
   return (
     APP_PROBE_ENDPOINTS[key] ?? [
       { host: 'cp.cloudflare.com', port: 443, httpPath: '/generate_204', label: 'Cloudflare (маршрут)' }
@@ -321,14 +322,14 @@ export class RuleProbeService {
     processName: string
     action: AppRoutingAction
   }): Promise<RuleProbeResult> {
-    const procName = payload.processName.trim()
+    const procName = normalizeProcessName(payload.processName) || payload.processName.trim()
     const targets = resolveAppProbeTargets(procName)
     const primaryTarget = targets[0]
     const st = this.getCoreStatus()
     const warnings: string[] = []
 
     const runningSet = await this.winHelper.listRunningProcessNames().catch(() => new Set<string>())
-    const isRunning = runningSet.has(procName.toLowerCase())
+    const isRunning = runningSet.has(processNameKey(procName))
     const diag = this.diagnostics.getLastReport()
     const isAdmin = diag ? diag.isAdmin : true
     const isTelegram = /telegram|ayugram|unigram/i.test(procName)

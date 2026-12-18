@@ -227,4 +227,85 @@ describe('SingBoxConfigGen', () => {
       }
     }
   })
+
+  it('normalizes missing .exe, puts app VPN rules above direct domain rules, and adds remote DNS for Telegram/Discord', () => {
+    const cfg = generateSingBoxConfig({
+      config: {
+        ...DEFAULT_CONFIG,
+        mode: 'core',
+        domainRules: [
+          {
+            id: 'd1',
+            pattern: 'discord.com',
+            matchType: 'domain_suffix',
+            action: 'direct_zapret',
+            enabled: true,
+            syncToZapret: true
+          }
+        ],
+        appTunRules: [
+          {
+            id: 'app-tg',
+            processName: 'Telegram',
+            displayName: 'Telegram',
+            action: 'vpn',
+            enabled: true,
+            preferredServerId: null,
+            autoActivateTun: true
+          },
+          {
+            id: 'app-dc',
+            processName: 'Discord',
+            displayName: 'Discord',
+            action: 'vpn',
+            enabled: true,
+            preferredServerId: null,
+            autoActivateTun: true
+          }
+        ]
+      },
+      mainServer: MAIN_HY2,
+      gameServer: GAME_VLESS,
+      tunActive: true,
+      clashSecret: 'dns-prio-secret'
+    })
+
+    const route = cfg.route as { rules: Array<Record<string, unknown>> }
+    const appVpnIdx = route.rules.findIndex(
+      (r) =>
+        r.outbound === 'proxy-main' &&
+        Array.isArray(r.process_path_regex) &&
+        (r.process_path_regex as string[]).some((rx) => rx.includes('Telegram\\.exe'))
+    )
+    const directDomainIdx = route.rules.findIndex(
+      (r) =>
+        r.outbound === 'direct' &&
+        Array.isArray(r.domain_suffix) &&
+        (r.domain_suffix as string[]).includes('discord.com')
+    )
+    expect(appVpnIdx).toBeGreaterThan(-1)
+    expect(directDomainIdx).toBeGreaterThan(-1)
+    expect(appVpnIdx).toBeLessThan(directDomainIdx)
+
+    const dns = cfg.dns as { rules: Array<Record<string, unknown>> }
+    const appDnsRule = dns.rules.find(
+      (r) =>
+        r.server === 'dns-remote' &&
+        Array.isArray(r.domain_suffix) &&
+        (r.domain_suffix as string[]).includes('telegram.org')
+    )
+    expect(appDnsRule).toBeTruthy()
+    // Explicit direct domain rule (discord.com) should not be duplicated into dns-remote
+    expect(appDnsRule!.domain_suffix as string[]).not.toContain('discord.com')
+
+    if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
+      const tmpFile = path.join(os.tmpdir(), `wdsk-test-prio-${Date.now()}.json`)
+      fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2), 'utf8')
+      try {
+        execFileSync(DEFAULT_SINGBOX_PATH, ['check', '-c', tmpFile], { windowsHide: true })
+      } finally {
+        fs.unlinkSync(tmpFile)
+      }
+    }
+  })
 })

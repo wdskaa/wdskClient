@@ -365,4 +365,40 @@ describe('GameAutoSwitchController', () => {
     expect(h.connectOrReload).toHaveBeenCalledWith(true)
     expect(h.emitGameHud).toHaveBeenCalledWith(expect.objectContaining({ kind: 'enter' }))
   })
+
+  it('still raises Per-App TUN when kind === app arrives during reloading state', async () => {
+    const h = makeHarness(true, true)
+    // Simulate sing-box mid-reload with tunActive=false (exact race when user adds Telegram.exe)
+    h.getStatus().state = 'reloading'
+    h.getStatus().tunActive = false
+
+    await h.controller.handleProcessStateChange({
+      kind: 'app',
+      processName: 'Telegram.exe',
+      active: true
+    })
+    expect(h.connectOrReload).toHaveBeenCalledWith(true)
+    expect(h.getStatus().tunActive).toBe(true)
+  })
+
+  it('keeps Per-App TUN alive until the last synced VPN app closes', async () => {
+    const h = makeHarness(true, true, GAME_SRV.id, { initialTunActive: true, routingMode: 'hybrid' })
+    h.controller.syncActiveApps(['Telegram.exe', 'Discord.exe'])
+
+    await h.controller.handleProcessStateChange({
+      kind: 'app',
+      processName: 'Discord.exe',
+      active: false
+    })
+    // Telegram.exe is still active -> must NOT lower TUN
+    expect(h.connectOrReload).not.toHaveBeenCalled()
+
+    await h.controller.handleProcessStateChange({
+      kind: 'app',
+      processName: 'Telegram.exe',
+      active: false
+    })
+    // Now all VPN apps closed -> lower TUN
+    expect(h.connectOrReload).toHaveBeenCalledWith(false)
+  })
 })

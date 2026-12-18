@@ -1,8 +1,25 @@
 import type { AppConfig } from '../../shared/types/config'
 import type { ServerNode } from '../../shared/types/server'
+import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 import { expandWithCompanionDomains } from '../network/RoutingSyncService'
 
 export const MAX_HOT_SWAP_SERVERS = 64
+
+/**
+ * Windows DNS lookups originate from svchost.exe (Dnscache), not the app's own PID.
+ * Routing known VPN-app service domains through dns-remote prevents poisoned/blocked
+ * local DNS results in hybrid Per-App TUN mode without altering browser PAC rules.
+ */
+const APP_DNS_DOMAINS: Record<string, string[]> = {
+  'telegram.exe': ['telegram.org', 't.me', 'cdn-telegram.org', 'telesco.pe', 'tdesktop.com'],
+  'ayugram.exe': ['telegram.org', 't.me', 'cdn-telegram.org', 'telesco.pe'],
+  'unigram.exe': ['telegram.org', 't.me', 'cdn-telegram.org', 'telesco.pe'],
+  'discord.exe': ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media'],
+  'discordptb.exe': ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media'],
+  'discordcanary.exe': ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media'],
+  'spotify.exe': ['spotify.com', 'scdn.co', 'spotifycdn.com'],
+  'robloxplayerbeta.exe': ['roblox.com', 'rbxcdn.com']
+}
 
 export function serverOutboundTag(serverId: string): string {
   return `node-${serverId}`
@@ -207,23 +224,33 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   // (routingMode & fullTunMode computed above for tun-in strict_route)
 
   const expandGameProcess = (name: string): string[] => {
-    if (name.toLowerCase() === 'rocketleague.exe') {
+    const norm = normalizeProcessName(name)
+    if (!norm) return []
+    if (norm.toLowerCase() === 'rocketleague.exe') {
       return [
         'RocketLeague.exe',
         'EOSOverlayRenderer-Win64-Shipping.exe',
         'EpicOnlineServicesUserHelper.exe'
       ]
     }
-    return [name]
+    return [norm]
   }
 
   const toWinProcessRegex = (name: string): string => {
-    const escaped = name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const norm = normalizeProcessName(name)
+    const escaped = norm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     return `(?i)(?:^|[\\\\/])${escaped}$`
   }
 
   const uniqueRegexes = (names: string[]): string[] =>
-    Array.from(new Set(names.filter((n) => n.trim().length > 0).map((n) => toWinProcessRegex(n))))
+    Array.from(
+      new Set(
+        names
+          .map((n) => normalizeProcessName(n))
+          .filter((n) => n.length > 0)
+          .map((n) => toWinProcessRegex(n))
+      )
+    )
 
   // Выделенные игры (список в блоке «Игровой сервер») -> идут через игровой сервер (proxy-game)
   const gameProcessNames = (config.gameRules ?? [])
@@ -265,9 +292,9 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   if (blockSuffixes.length > 0) rules.push({ domain_suffix: blockSuffixes, action: 'reject' })
   if (blockExact.length > 0) rules.push({ domain: blockExact, action: 'reject' })
   if (blockKeywords.length > 0) rules.push({ domain_keyword: blockKeywords, action: 'reject' })
-  if (directSuffixes.length > 0) rules.push({ domain_suffix: directSuffixes, outbound: 'direct' })
-  if (directExact.length > 0) rules.push({ domain: directExact, outbound: 'direct' })
-  if (directKeywords.length > 0) rules.push({ domain_keyword: directKeywords, outbound: 'direct' })
+
+  // Explicit per-app & per-game TUN rules MUST sit above domain direct rules so adding an app
+  // (e.g. Discord.exe or Telegram.exe) to VPN is never shadowed by a general domain direct/Zapret rule.
   if (tunActive && gameProcessNames.length > 0) {
     rules.push({
       inbound: ['tun-in'],
@@ -303,6 +330,10 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
       })
     }
   }
+
+  if (directSuffixes.length > 0) rules.push({ domain_suffix: directSuffixes, outbound: 'direct' })
+  if (directExact.length > 0) rules.push({ domain: directExact, outbound: 'direct' })
+  if (directKeywords.length > 0) rules.push({ domain_keyword: directKeywords, outbound: 'direct' })
   if (vpnSuffixes.length > 0) {
     rules.push({ domain_suffix: vpnSuffixes, outbound: 'proxy-main' })
   }
@@ -325,20 +356,33 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
   }
 
   const dnsRules: Record<string, unknown>[] = []
-  if (directSuffixes.length > 0) dnsRules.push({ domain_suffix: directSuffixes, server: 'dns-local' })
-  if (directExact.length > 0) dnsRules.push({ domain: directExact, server: 'dns-local' })
   if (directProcessNames.length > 0) {
     dnsRules.push({ process_path_regex: uniqueRegexes(directProcessNames), server: 'dns-local' })
   }
-  if (vpnSuffixes.length > 0) dnsRules.push({ domain_suffix: vpnSuffixes, server: 'dns-remote' })
-  if (vpnExact.length > 0) dnsRules.push({ domain: vpnExact, server: 'dns-remote' })
-  if (vpnKeywords.length > 0) dnsRules.push({ domain_keyword: vpnKeywords, server: 'dns-remote' })
   const allTunRemoteDnsProcesses = Array.from(new Set([...gameProcessNames, ...appVpnProcessNames]))
   if (tunActive && allTunRemoteDnsProcesses.length > 0) {
     dnsRules.push({
       process_path_regex: uniqueRegexes(allTunRemoteDnsProcesses),
       server: 'dns-remote'
     })
+  }
+  if (directSuffixes.length > 0) dnsRules.push({ domain_suffix: directSuffixes, server: 'dns-local' })
+  if (directExact.length > 0) dnsRules.push({ domain: directExact, server: 'dns-local' })
+  if (vpnSuffixes.length > 0) dnsRules.push({ domain_suffix: vpnSuffixes, server: 'dns-remote' })
+  if (vpnExact.length > 0) dnsRules.push({ domain: vpnExact, server: 'dns-remote' })
+  if (vpnKeywords.length > 0) dnsRules.push({ domain_keyword: vpnKeywords, server: 'dns-remote' })
+  if (tunActive && appVpnProcessNames.length > 0) {
+    const directDomainSet = new Set(
+      [...directSuffixes, ...directExact].map((d) => d.trim().toLowerCase().replace(/^\.+/, ''))
+    )
+    const appDnsDomains = Array.from(
+      new Set(
+        appVpnProcessNames.flatMap((name) => APP_DNS_DOMAINS[processNameKey(name)] ?? [])
+      )
+    ).filter((d) => !directDomainSet.has(d))
+    if (appDnsDomains.length > 0) {
+      dnsRules.push({ domain_suffix: appDnsDomains, server: 'dns-remote' })
+    }
   }
   if (fullTunMode) {
     dnsRules.push({ inbound: ['tun-in'], server: 'dns-remote' })
