@@ -79,7 +79,7 @@ export interface WdskThemePreset {
   layout: LayoutStateConfig
 }
 
-export type GameHudKind = 'enter' | 'exit' | 'already-active'
+export type GameHudKind = 'enter' | 'exit' | 'already-active' | 'auto-connect'
 
 export interface GameHudPayload {
   id: number

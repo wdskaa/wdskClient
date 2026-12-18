@@ -58,6 +58,7 @@ export function sanitizeThemeForExport(config: AppConfig): WdskThemePreset {
     t.connectButton.connectedImagePath = null
     t.connectButton.history = []
     t.connectButton.connectedHistory = []
+    t.ambilight.lastLiveAccentHex = null
   }
 
   stripThemePaths(theme)
@@ -160,6 +161,10 @@ export function validateAndMergeThemePreset(raw: unknown, currentConfig: AppConf
     connectedLocalPath: currentConfig.theme.wallpaper.connectedLocalPath,
     history: [...(currentConfig.theme.wallpaper.history ?? [])],
     connectedHistory: [...(currentConfig.theme.wallpaper.connectedHistory ?? [])]
+  }
+  mergedTheme.ambilight = {
+    ...mergedTheme.ambilight,
+    lastLiveAccentHex: currentConfig.theme.ambilight.lastLiveAccentHex ?? null
   }
   mergedTheme.connectButton = {
     ...mergedTheme.connectButton,

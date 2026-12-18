@@ -1482,6 +1482,42 @@ export const SettingsPage: React.FC = () => {
             />
           </div>
 
+          <div
+            aria-hidden={!config.autoConnectOnLaunch}
+            inert={!config.autoConnectOnLaunch ? true : undefined}
+            className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+              config.autoConnectOnLaunch
+                ? 'grid-rows-[1fr] opacity-100'
+                : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+            }`}
+          >
+            <div className="overflow-hidden">
+              <div className="flex items-center justify-between gap-2 pl-3 pr-2 py-2 rounded-lg bg-white/[0.03] border border-white/8 text-[11.5px] text-slate-300">
+                <div className="min-w-0">
+                  <div className="text-white/95 font-medium">HUD-плашка при автоподключении</div>
+                  <div className="text-[10.5px] text-slate-400">
+                    Показывает уведомление поверх экрана при автоматическом запуске VPN
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {config.gameHud?.showOnAutoConnect !== false && (
+                    <button
+                      type="button"
+                      onClick={() => void window.wdsk.hud.test('auto-connect')}
+                      className="px-2 py-0.5 rounded-md text-[10.5px] bg-white/8 hover:bg-white/14 border border-white/12 text-white cursor-pointer transition"
+                    >
+                      Тест
+                    </button>
+                  )}
+                  <TogglePill
+                    checked={config.gameHud?.showOnAutoConnect !== false}
+                    onChange={(v) => void patchConfig({ gameHud: { showOnAutoConnect: v } })}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div className="flex items-center justify-between text-xs text-slate-200">
             <span>Кнопка [×] сворачивает в трей</span>
             <TogglePill

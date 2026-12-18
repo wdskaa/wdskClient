@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Gamepad2, PowerOff, RotateCcw } from 'lucide-react'
+import { CheckCircle2, Gamepad2, PowerOff, RotateCcw, ShieldCheck } from 'lucide-react'
 import type { GameHudPayload } from '../../shared/types/ipc'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
 
@@ -50,6 +50,7 @@ export const GameHudOverlayApp: React.FC = () => {
 
   const isExit = payload.kind === 'exit'
   const isAlreadyActive = payload.kind === 'already-active'
+  const isAutoConnect = payload.kind === 'auto-connect'
   const isDisconnected = isExit && Boolean(payload.isDisconnected)
   const hasFlag = Boolean(payload.countryCode && payload.countryCode.toUpperCase() !== 'UN')
 
@@ -115,6 +116,8 @@ export const GameHudOverlayApp: React.FC = () => {
             <RotateCcw className="w-5 h-5" style={{ color: accentHex }} />
           ) : isAlreadyActive ? (
             <CheckCircle2 className="w-5 h-5" style={{ color: accentHex }} />
+          ) : isAutoConnect ? (
+            <ShieldCheck className="w-5 h-5" style={{ color: accentHex }} />
           ) : (
             <Gamepad2 className="w-5 h-5" style={{ color: accentHex }} />
           )}

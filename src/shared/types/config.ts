@@ -11,6 +11,7 @@ export interface GameHudConfig {
   syncAccentColor: boolean
   corner: GameHudCorner
   durationMs: number
+  showOnAutoConnect?: boolean
 }
 export type HotkeyAction =
   | 'toggleConnect'
@@ -102,6 +103,7 @@ export interface ThemeConfig {
     intervalMs: number
     smoothingAlpha: number
     manualAccentHex: string
+    lastLiveAccentHex?: string | null
   }
   connectButton: {
     shape: ConnectButtonShape
@@ -163,6 +165,7 @@ export interface AppConfig {
   autoConnectOnLaunch: boolean
   minimizeToTrayOnClose: boolean
   onboardingCompleted?: boolean
+  lastSeenChangelogVersion?: string | null
   hotkeys: HotkeysConfig
   uiScale: number
   layout: LayoutStateConfig

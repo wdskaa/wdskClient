@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   Home,
   Globe,
@@ -16,6 +16,7 @@ import {
   Check
 } from 'lucide-react'
 import { DEFAULT_ANIMATION_CONFIG } from '../shared/animationPresets'
+import { CHANGELOG_RELEASES, formatDisplayVersion, shouldShowWhatsNew } from '../shared/changelog'
 import type { EditableTabId } from '../shared/types/layout'
 import { getActiveProfile, useAppStore, type NavTab } from './store/useAppStore'
 import { useTelemetryStore } from './store/useTelemetryStore'
@@ -27,6 +28,7 @@ import { InspectorPopover } from './components/layout/InspectorPopover'
 import { SidebarCustomSection } from './components/layout/SidebarCustomSection'
 import { DiagnosticsBanner } from './components/layout/DiagnosticsBanner'
 import { OnboardingModal } from './components/onboarding/OnboardingModal'
+import { WhatsNewModal } from './components/modals/WhatsNewModal'
 import { ServerSelectedToast } from './components/common/ServerSelectedToast'
 import { JsonServerModal } from './components/servers/JsonServerModal'
 import { SettingsPage } from './pages/SettingsPage'
@@ -43,6 +45,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
 ]
 
 export const App: React.FC = () => {
+  const ready = useAppStore((s) => s.ready)
   const init = useAppStore((s) => s.init)
   const activeTab = useAppStore((s) => s.activeTab)
   const setActiveTab = useAppStore((s) => s.setActiveTab)
@@ -69,6 +72,23 @@ export const App: React.FC = () => {
   const [renamingTab, setRenamingTab] = useState<EditableTabId | null>(null)
   const [tabLabelDraft, setTabLabelDraft] = useState('')
   const [dragSidebarWidth, setDragSidebarWidth] = useState<number | null>(null)
+  const [windowHidden, setWindowHidden] = useState<boolean>(
+    () => document.hidden || new URLSearchParams(window.location.search).get('minimized') === '1'
+  )
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false)
+  const whatsNewAutoShownRef = useRef(false)
+
+  const displayVersion = formatDisplayVersion(
+    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.7.0'
+  )
+  const hasChangelogForCurrent = CHANGELOG_RELEASES.some((r) => r.version === displayVersion)
+  const hasUnreadChangelog =
+    ready &&
+    hasChangelogForCurrent &&
+    Boolean(config.onboardingCompleted) &&
+    (config.lastSeenChangelogVersion
+      ? formatDisplayVersion(config.lastSeenChangelogVersion) !== displayVersion
+      : true)
 
   // Sliding Pill Indicator state for sidebar navigation
   const navRef = useRef<HTMLElement | null>(null)
@@ -79,8 +99,52 @@ export const App: React.FC = () => {
   useEffect(() => {
     void init()
     const offTick = window.wdsk.onEvent('telemetry:tick', (t) => pushTick(t))
-    return () => offTick()
+    const offVisibility = window.wdsk.onEvent('window:visibility', ({ hidden }) => {
+      setWindowHidden(hidden)
+    })
+    const onVisChange = (): void => setWindowHidden(document.hidden)
+    document.addEventListener('visibilitychange', onVisChange)
+    return () => {
+      offTick()
+      offVisibility()
+      document.removeEventListener('visibilitychange', onVisChange)
+    }
   }, [init, pushTick])
+
+  useEffect(() => {
+    if (whatsNewAutoShownRef.current) return
+    if (
+      shouldShowWhatsNew({
+        currentVersion: displayVersion,
+        lastSeenVersion: config.lastSeenChangelogVersion,
+        onboardingCompleted: config.onboardingCompleted,
+        onboardingOpen,
+        windowHidden,
+        ready,
+        hasChangelogForCurrent
+      })
+    ) {
+      whatsNewAutoShownRef.current = true
+      setWhatsNewOpen(true)
+    }
+  }, [
+    displayVersion,
+    config.lastSeenChangelogVersion,
+    config.onboardingCompleted,
+    onboardingOpen,
+    windowHidden,
+    ready,
+    hasChangelogForCurrent
+  ])
+
+  const handleCloseWhatsNew = useCallback((): void => {
+    setWhatsNewOpen(false)
+    const rawSeen = useAppStore.getState().config.lastSeenChangelogVersion
+    const seen = rawSeen ? formatDisplayVersion(rawSeen) : null
+    if (seen !== displayVersion) {
+      void patchConfig({ lastSeenChangelogVersion: displayVersion })
+    }
+  }, [displayVersion, patchConfig])
 
   useEffect(() => {
     if (coreStatus.state === 'disconnected') {
@@ -88,10 +152,15 @@ export const App: React.FC = () => {
     }
   }, [coreStatus.state, resetTelemetry])
 
-  // Global Escape handler: 1) close Inspector, 2) cancel/exit Layout Editor
+  // Global Escape handler: 1) close WhatsNew, 2) close Inspector, 3) cancel/exit Layout Editor
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      if (whatsNewOpen) {
+        e.preventDefault()
+        handleCloseWhatsNew()
+        return
+      }
       if (inspectorTarget) {
         e.preventDefault()
         closeInspector()
@@ -104,7 +173,7 @@ export const App: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [inspectorTarget, closeInspector, layoutEditMode, cancelLayoutEditMode])
+  }, [whatsNewOpen, handleCloseWhatsNew, inspectorTarget, closeInspector, layoutEditMode, cancelLayoutEditMode])
 
   const profile = getActiveProfile(config)
   const sidebar = profile.sidebar
@@ -114,7 +183,7 @@ export const App: React.FC = () => {
     (sidebar.hasCustomWidth ? sidebar.width : Math.round(sidebar.width * uiScale))
   const isIconOnly = effectiveSidebarWidth <= 84
 
-  const { surface, ambilight } = config.theme
+  const { surface } = config.theme
   const anim = config.theme.animations ?? DEFAULT_ANIMATION_CONFIG
 
   // Keep sidebar sliding pill aligned with active tab across tab switches, width drag & layoutEditMode
@@ -213,11 +282,23 @@ export const App: React.FC = () => {
             className="w-7 h-7 rounded-lg accent-glow shrink-0 select-none"
           />
           <span className="font-bold tracking-wide text-sm text-white">wdskClient</span>
-          {ambilight.enabled && (
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-white/90 border border-white/15">
-              Ambilight
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={() => setWhatsNewOpen(true)}
+            title={`Что нового в ${displayVersion}`}
+            className="no-drag relative inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white/90 border border-white/15 hover:border-[rgba(var(--acc-rgb),0.55)] cursor-pointer transition"
+          >
+            <span>{displayVersion}</span>
+            {hasUnreadChangelog && (
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{
+                  backgroundColor: 'var(--acc)',
+                  boxShadow: '0 0 8px rgba(var(--acc-rgb), 0.9)'
+                }}
+              />
+            )}
+          </button>
         </div>
 
         {/* Window Controls */}
@@ -503,10 +584,18 @@ export const App: React.FC = () => {
               setActiveTab('dashboard')
             }
             if (!useAppStore.getState().config.onboardingCompleted) {
-              await patchConfig({ onboardingCompleted: true })
+              await patchConfig({
+                onboardingCompleted: true,
+                lastSeenChangelogVersion: displayVersion
+              })
             }
           }}
         />
+      )}
+
+      {/* Post-Update What's New Changelog Modal */}
+      {whatsNewOpen && (
+        <WhatsNewModal currentVersion={displayVersion} onClose={handleCloseWhatsNew} />
       )}
     </div>
   )

@@ -25,6 +25,7 @@ import { StartupDiagnosticsService } from './system/StartupDiagnosticsService'
 import { TrayWindowManager } from './tray/TrayWindowManager'
 import {
   GameHudWindowManager,
+  parseHexToRgb,
   resolveHudAccent,
   type LiveAccentColor
 } from './hud/GameHudWindowManager'
@@ -164,10 +165,22 @@ function createWindow(
     }
   })
 
+  win.webContents.once('did-finish-load', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('window:visibility', { hidden: !win.isVisible() || win.isMinimized() })
+    }
+  })
+
   if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+    const targetUrl = startMinimized
+      ? `${process.env.ELECTRON_RENDERER_URL}?minimized=1`
+      : process.env.ELECTRON_RENDERER_URL
+    void win.loadURL(targetUrl)
   } else {
-    void win.loadFile(path.join(__dirname, '../renderer/index.html'))
+    void win.loadFile(
+      path.join(__dirname, '../renderer/index.html'),
+      startMinimized ? { query: { minimized: '1' } } : undefined
+    )
   }
 
   return win
@@ -205,6 +218,41 @@ app.on('second-instance', () => {
 
 void app.whenReady().then(async () => {
   const store = new ConfigStore()
+  const initialAccent = parseHexToRgb(store.getConfig().theme?.ambilight?.lastLiveAccentHex)
+  if (initialAccent) {
+    lastLiveAccent = initialAccent
+  }
+  let lastPersistedAccent: LiveAccentColor | null = initialAccent
+  let liveAccentSaveTimer: NodeJS.Timeout | null = null
+
+  const colorDelta = (a: LiveAccentColor | null, b: LiveAccentColor): number => {
+    if (!a) return Infinity
+    const [ar, ag, ab] = a.rgb.split(',').map((v) => Number(v.trim()))
+    const [br, bg, bb] = b.rgb.split(',').map((v) => Number(v.trim()))
+    return Math.abs(ar - br) + Math.abs(ag - bg) + Math.abs(ab - bb)
+  }
+
+  const flushLiveAccentToStore = (): void => {
+    if (liveAccentSaveTimer) {
+      clearTimeout(liveAccentSaveTimer)
+      liveAccentSaveTimer = null
+    }
+    if (!lastLiveAccent) return
+    if (lastPersistedAccent?.hex === lastLiveAccent.hex) return
+    lastPersistedAccent = lastLiveAccent
+    // Persist silently without emitting config:updated to avoid unnecessary renderer churn
+    store.patchConfig({ theme: { ambilight: { lastLiveAccentHex: lastLiveAccent.hex } } })
+  }
+
+  const schedulePersistLiveAccent = (color: LiveAccentColor): void => {
+    lastLiveAccent = color
+    if (colorDelta(lastPersistedAccent, color) < 24) return
+    if (liveAccentSaveTimer) clearTimeout(liveAccentSaveTimer)
+    liveAccentSaveTimer = setTimeout(() => {
+      liveAccentSaveTimer = null
+      flushLiveAccentToStore()
+    }, 8_000)
+  }
   const winHelper = new WinHelperBridge()
   const happBridge = new HappBridgeManager()
   const routingSync = new RoutingSyncService()
@@ -606,7 +654,7 @@ void app.whenReady().then(async () => {
     gameHudManager,
     getLiveAccent: () => lastLiveAccent,
     setLiveAccent: (color) => {
-      lastLiveAccent = color
+      schedulePersistLiveAccent(color)
     },
     ruleProbe,
     processWatcher,
@@ -669,10 +717,45 @@ void app.whenReady().then(async () => {
     })
   }, 1600)
 
+  let startupAutoConnectHudShown = false
   if (store.getConfig().autoConnectOnLaunch) {
     setTimeout(() => {
       if (singBox.getStatus().state === 'disconnected') {
         void connectOrReload()
+          .then((st) => {
+            if (startupAutoConnectHudShown || st.state !== 'connected') return
+            startupAutoConnectHudShown = true
+            const freshCfg = store.getConfig()
+            const hudCfg = freshCfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
+            if (hudCfg.showOnAutoConnect === false) return
+            const servers = store.getServers()
+            const activeId = st.activeMainServerId ?? freshCfg.activeMainServerId
+            const srv = activeId ? servers.find((s) => s.id === activeId) ?? null : null
+            const serverName =
+              st.mode === 'happ-bridge'
+                ? 'Happ Bridge'
+                : srv
+                  ? freshCfg.serverCustomizations?.[srv.id]?.customName || srv.name
+                  : 'Активный сервер'
+            const accent = resolveHudAccent(freshCfg, lastLiveAccent)
+            gameHudManager?.show(
+              {
+                kind: 'auto-connect',
+                corner: hudCfg.corner ?? 'top-right',
+                durationMs: hudCfg.durationMs ?? 4200,
+                titleLine: 'wdskClient · VPN запущен',
+                serverName,
+                countryCode: srv?.countryCode || 'UN',
+                latencyMs: typeof srv?.lastLatencyMs === 'number' ? srv.lastLatencyMs : null,
+                accentHex: accent.accentHex,
+                accentRgb: accent.accentRgb,
+                useBrandGradient: accent.useBrandGradient,
+                isDisconnected: false
+              },
+              screen.getPrimaryDisplay()
+            )
+          })
+          .catch(() => undefined)
       }
     }, 1200)
   }
@@ -685,6 +768,7 @@ void app.whenReady().then(async () => {
     if (quitCleanupStarted) return
     quitCleanupStarted = true
     isQuitting = true
+    flushLiveAccentToStore()
     store.flushSync()
     trayWindowManager?.destroy()
     gameHudManager?.destroy()

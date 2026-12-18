@@ -6,7 +6,8 @@ export const DEFAULT_GAME_HUD_CONFIG: GameHudConfig = {
   enabled: true,
   syncAccentColor: true,
   corner: 'top-right',
-  durationMs: 4200
+  durationMs: 4200,
+  showOnAutoConnect: true
 }
 
 export const DEFAULT_CURSOR_EFFECTS: CursorEffectsConfig = {
@@ -55,6 +56,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   autoConnectOnLaunch: false,
   minimizeToTrayOnClose: true,
   onboardingCompleted: false,
+  lastSeenChangelogVersion: null,
   hotkeys: {
     enabled: DEFAULT_HOTKEYS_CONFIG.enabled,
     bindings: { ...DEFAULT_HOTKEYS_CONFIG.bindings }
@@ -104,7 +106,8 @@ export const DEFAULT_CONFIG: AppConfig = {
       enabled: false,
       intervalMs: 400,
       smoothingAlpha: 0.18,
-      manualAccentHex: '#7c5cff'
+      manualAccentHex: '#7c5cff',
+      lastLiveAccentHex: null
     },
     connectButton: {
       shape: 'circle',

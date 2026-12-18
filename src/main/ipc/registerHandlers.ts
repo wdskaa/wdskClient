@@ -871,13 +871,15 @@ export function registerIpcHandlers(svc: AppServices): void {
     const servers = store.getServers()
     const hudCfg = cfg.gameHud ?? DEFAULT_GAME_HUD_CONFIG
     const kind: GameHudKind =
-      rawKind === 'exit' || rawKind === 'already-active' ? rawKind : 'enter'
+      rawKind === 'exit' || rawKind === 'already-active' || rawKind === 'auto-connect'
+        ? rawKind
+        : 'enter'
 
     const firstGame = (cfg.gameRules ?? []).find((r) => r.enabled) ?? (cfg.gameRules ?? [])[0]
     const gameName = firstGame?.displayName || firstGame?.processName?.replace(/\.exe$/i, '') || 'Rocket League'
 
     const targetServerId =
-      kind === 'exit'
+      kind === 'exit' || kind === 'auto-connect'
         ? cfg.activeMainServerId ?? cfg.defaultGameServerId
         : cfg.defaultGameServerId ?? cfg.activeMainServerId
     const srv = targetServerId ? servers.find((s) => s.id === targetServerId) ?? null : null
@@ -902,11 +904,13 @@ export function registerIpcHandlers(svc: AppServices): void {
         : screen.getPrimaryDisplay()
 
     const titleLine =
-      kind === 'exit'
-        ? `${gameName} · Игра закрыта`
-        : kind === 'already-active'
-          ? `${gameName} · Актуальный сервер`
-          : `${gameName} · Игровой сервер`
+      kind === 'auto-connect'
+        ? 'wdskClient · VPN запущен'
+        : kind === 'exit'
+          ? `${gameName} · Игра закрыта`
+          : kind === 'already-active'
+            ? `${gameName} · Актуальный сервер`
+            : `${gameName} · Игровой сервер`
     const subtitlePrefix =
       kind === 'exit' ? 'Возврат:' : kind === 'already-active' ? 'Уже активен:' : undefined
 
