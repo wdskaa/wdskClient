@@ -1,0 +1,794 @@
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import http from 'http'
+import https from 'https'
+import tls from 'tls'
+import { spawn } from 'child_process'
+import { app, shell } from 'electron'
+import type { UpdateReleaseInfo, UpdateState } from '../../shared/types/ipc'
+import { formatDisplayVersion } from '../../shared/changelog'
+import {
+  GITHUB_LATEST_RELEASE_URL,
+  GITHUB_RELEASES_PAGE_URL,
+  isAllowedReleasePageUrl,
+  isAllowedUpdateUrl,
+  isNewerVersion,
+  sanitizeInstallerFilename,
+  selectWindowsInstallerAsset,
+  type GithubReleaseAsset
+} from '../../shared/updaterUtils'
+
+const STARTUP_CHECK_DELAY_MS = 12_000
+const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
+const MAX_REDIRECTS = 5
+const API_TIMEOUT_MS = 12_000
+const DOWNLOAD_STALL_TIMEOUT_MS = 30_000
+const PROGRESS_EMIT_INTERVAL_MS = 150
+const STALE_TEMP_AGE_MS = 10 * 60 * 1000
+
+const APPLY_UPDATE_PS1 = `param(
+  [int]$ParentPid,
+  [string]$InstallerPath,
+  [string]$InstallDir,
+  [string]$ExePath
+)
+$ErrorActionPreference = 'SilentlyContinue'
+try {
+  for ($i = 0; $i -lt 60; $i++) {
+    $parentAlive = $null -ne (Get-Process -Id $ParentPid)
+    $siblings = @(Get-Process -Name 'wdskClient' | Where-Object { $_.Path -eq $ExePath })
+    if (-not $parentAlive -and $siblings.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  Start-Sleep -Milliseconds 600
+  # NSIS requires /D=... as the final argument with NO quotes around the path
+  $p = Start-Process -FilePath $InstallerPath -ArgumentList "/S /D=$InstallDir" -PassThru
+  if ($p) {
+    $null = $p.Handle
+    $p.WaitForExit()
+    if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $ExePath)) {
+      Start-Sleep -Milliseconds 1000
+      Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
+    }
+  }
+} finally {
+  if ($InstallerPath -and (Test-Path -LiteralPath $InstallerPath)) {
+    Remove-Item -LiteralPath $InstallerPath -Force
+  }
+  if ($MyInvocation.MyCommand.Path -and (Test-Path -LiteralPath $MyInvocation.MyCommand.Path)) {
+    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force
+  }
+}
+`
+
+interface GithubReleaseApiResponse {
+  tag_name?: string
+  draft?: boolean
+  prerelease?: boolean
+  published_at?: string
+  html_url?: string
+  assets?: GithubReleaseAsset[]
+}
+
+export interface AppUpdaterDeps {
+  getProxyPort: () => number | null
+  emitState: (state: UpdateState) => void
+  prepareBeforeInstall: () => Promise<void>
+  quitForInstall: () => void
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === 'AbortError' || err.message === 'ABORTED')
+  )
+}
+
+function makeAbortError(): Error {
+  const e = new Error('ABORTED')
+  e.name = 'AbortError'
+  return e
+}
+
+function verifyPeHeader(filePath: string): boolean {
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(filePath, 'r')
+    const header = Buffer.alloc(2)
+    const bytesRead = fs.readSync(fd, header, 0, 2, 0)
+    return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a // 'MZ'
+  } catch {
+    return false
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export class AppUpdaterService {
+  private readonly currentVersion: string
+  private readonly tempDir: string
+  private readonly isInstalledCopy: boolean
+  private state: UpdateState
+
+  private startupTimer: NodeJS.Timeout | null = null
+  private periodicTimer: NodeJS.Timeout | null = null
+  private activeAbort: AbortController | null = null
+  private checkingPromise: Promise<UpdateState> | null = null
+
+  constructor(private readonly deps: AppUpdaterDeps) {
+    this.currentVersion = app.getVersion()
+    this.tempDir = path.join(os.tmpdir(), 'wdskClient-update')
+    const exeDir = path.dirname(app.getPath('exe'))
+    this.isInstalledCopy =
+      app.isPackaged && fs.existsSync(path.join(exeDir, 'Uninstall wdskClient.exe'))
+
+    this.state = {
+      phase: 'idle',
+      currentVersion: formatDisplayVersion(this.currentVersion),
+      latest: null,
+      progress: null,
+      error: null,
+      isInstalledCopy: this.isInstalledCopy,
+      checkedAt: null
+    }
+  }
+
+  public getState(): UpdateState {
+    return {
+      ...this.state,
+      latest: this.state.latest ? { ...this.state.latest } : null,
+      progress: this.state.progress ? { ...this.state.progress } : null
+    }
+  }
+
+  private setState(patch: Partial<UpdateState>): UpdateState {
+    this.state = { ...this.state, ...patch }
+    const snapshot = this.getState()
+    this.deps.emitState(snapshot)
+    return snapshot
+  }
+
+  public start(): void {
+    this.cleanupStaleTempFiles()
+    this.stop()
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null
+      void this.check(false)
+    }, STARTUP_CHECK_DELAY_MS)
+    this.periodicTimer = setInterval(() => {
+      void this.check(false)
+    }, PERIODIC_CHECK_INTERVAL_MS)
+  }
+
+  public stop(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
+    if (this.periodicTimer) {
+      clearInterval(this.periodicTimer)
+      this.periodicTimer = null
+    }
+  }
+
+  private cleanupStaleTempFiles(): void {
+    try {
+      if (!fs.existsSync(this.tempDir)) return
+      const now = Date.now()
+      for (const entry of fs.readdirSync(this.tempDir)) {
+        const full = path.join(this.tempDir, entry)
+        try {
+          const st = fs.statSync(full)
+          if (st.isFile() && now - st.mtimeMs > STALE_TEMP_AGE_MS) {
+            fs.unlinkSync(full)
+          }
+        } catch {
+          // ignore locked/in-use files
+        }
+      }
+    } catch {
+      // ignore temp cleanup failure
+    }
+  }
+
+  public async check(manual = false): Promise<UpdateState> {
+    if (
+      this.state.phase === 'downloading' ||
+      this.state.phase === 'verifying' ||
+      this.state.phase === 'installing'
+    ) {
+      return this.getState()
+    }
+    if (this.checkingPromise) {
+      return this.checkingPromise
+    }
+
+    const run = async (): Promise<UpdateState> => {
+      const prevPhase = this.state.phase
+      if (manual) {
+        this.setState({ phase: 'checking', error: null })
+      }
+
+      try {
+        const json = await this.fetchLatestReleaseJson()
+        if (!json || json.draft || json.prerelease || !json.tag_name) {
+          return this.setState({
+            phase: manual ? 'up-to-date' : prevPhase === 'available' ? 'available' : 'idle',
+            checkedAt: Date.now(),
+            error: null
+          })
+        }
+
+        if (!isNewerVersion(json.tag_name, this.currentVersion)) {
+          return this.setState({
+            phase: manual ? 'up-to-date' : 'idle',
+            latest: null,
+            checkedAt: Date.now(),
+            error: null
+          })
+        }
+
+        const asset = selectWindowsInstallerAsset(Array.isArray(json.assets) ? json.assets : [])
+        if (!asset) {
+          return this.setState({
+            phase: manual ? 'up-to-date' : 'idle',
+            checkedAt: Date.now(),
+            error: null
+          })
+        }
+
+        const releaseUrl =
+          json.html_url && isAllowedReleasePageUrl(json.html_url)
+            ? json.html_url
+            : GITHUB_RELEASES_PAGE_URL
+
+        const latest: UpdateReleaseInfo = {
+          version: json.tag_name.replace(/^v/i, ''),
+          displayVersion: formatDisplayVersion(json.tag_name),
+          publishedAt: json.published_at ?? '',
+          releaseUrl,
+          assetName: sanitizeInstallerFilename(asset.name),
+          assetUrl: asset.browser_download_url,
+          assetSize: asset.size
+        }
+
+        return this.setState({
+          phase: 'available',
+          latest,
+          progress: null,
+          error: null,
+          checkedAt: Date.now()
+        })
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Не удалось проверить наличие обновлений'
+        if (manual) {
+          return this.setState({
+            phase: this.state.latest ? 'available' : 'error',
+            error: msg,
+            checkedAt: Date.now()
+          })
+        }
+        return this.getState()
+      } finally {
+        this.checkingPromise = null
+      }
+    }
+
+    this.checkingPromise = run()
+    return this.checkingPromise
+  }
+
+  public async downloadAndInstall(): Promise<void> {
+    if (
+      this.state.phase === 'downloading' ||
+      this.state.phase === 'verifying' ||
+      this.state.phase === 'installing'
+    ) {
+      return
+    }
+
+    const latest = this.state.latest
+    if (!latest || !isAllowedUpdateUrl(latest.assetUrl)) {
+      this.setState({
+        phase: 'error',
+        error: 'Обновление не найдено. Проверьте наличие новой версии ещё раз.'
+      })
+      return
+    }
+
+    fs.mkdirSync(this.tempDir, { recursive: true })
+    const safeName = sanitizeInstallerFilename(latest.assetName)
+    const partPath = path.join(this.tempDir, `${safeName}.part`)
+    const installerPath = path.join(this.tempDir, safeName)
+
+    try {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath)
+      if (fs.existsSync(installerPath)) fs.unlinkSync(installerPath)
+    } catch {
+      // ignore pre-clean failure
+    }
+
+    const ac = new AbortController()
+    this.activeAbort = ac
+
+    this.setState({
+      phase: 'downloading',
+      error: null,
+      progress: {
+        downloadedBytes: 0,
+        totalBytes: latest.assetSize,
+        percent: 0,
+        speedBps: 0
+      }
+    })
+
+    try {
+      await this.downloadAssetWithFallback(latest.assetUrl, partPath, latest.assetSize, ac.signal)
+
+      if (ac.signal.aborted) {
+        throw makeAbortError()
+      }
+
+      this.setState({
+        phase: 'verifying',
+        progress: {
+          downloadedBytes: latest.assetSize,
+          totalBytes: latest.assetSize,
+          percent: 100,
+          speedBps: 0
+        }
+      })
+
+      const stat = fs.statSync(partPath)
+      if (stat.size < 1_000_000) {
+        throw new Error('Скачанный файл слишком мал или повреждён.')
+      }
+      if (latest.assetSize > 0 && stat.size !== latest.assetSize) {
+        throw new Error(
+          `Размер файла не совпал (${stat.size} из ${latest.assetSize} байт). Повторите загрузку.`
+        )
+      }
+      if (!verifyPeHeader(partPath)) {
+        throw new Error('Файл не является корректным Windows-установщиком (неверная сигнатура PE).')
+      }
+
+      fs.renameSync(partPath, installerPath)
+      this.activeAbort = null
+
+      this.setState({ phase: 'installing', error: null })
+      await this.launchInstallerAndQuit(installerPath)
+    } catch (err) {
+      this.activeAbort = null
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath)
+      } catch {
+        // ignore cleanup failure
+      }
+
+      if (isAbortError(err)) {
+        this.setState({
+          phase: 'available',
+          progress: null,
+          error: null
+        })
+        return
+      }
+
+      this.setState({
+        phase: 'error',
+        progress: null,
+        error: err instanceof Error ? err.message : 'Ошибка при загрузке обновления'
+      })
+    }
+  }
+
+  public cancel(): void {
+    if (this.activeAbort && this.state.phase === 'downloading') {
+      this.activeAbort.abort()
+    }
+  }
+
+  public async openReleasePage(): Promise<void> {
+    const url =
+      this.state.latest?.releaseUrl && isAllowedReleasePageUrl(this.state.latest.releaseUrl)
+        ? this.state.latest.releaseUrl
+        : GITHUB_RELEASES_PAGE_URL
+    await shell.openExternal(url)
+  }
+
+  private async launchInstallerAndQuit(installerPath: string): Promise<void> {
+    this.stop()
+    await this.deps.prepareBeforeInstall()
+
+    if (this.isInstalledCopy) {
+      const exePath = app.getPath('exe')
+      const installDir = path.dirname(exePath)
+      const psPath = path.join(this.tempDir, 'apply-update.ps1')
+      fs.writeFileSync(psPath, APPLY_UPDATE_PS1, { encoding: 'utf8' })
+
+      const child = spawn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-File',
+          psPath,
+          '-ParentPid',
+          String(process.pid),
+          '-InstallerPath',
+          installerPath,
+          '-InstallDir',
+          installDir,
+          '-ExePath',
+          exePath
+        ],
+        {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        }
+      )
+      child.unref()
+    } else {
+      const child = spawn(installerPath, [], {
+        detached: true,
+        stdio: 'ignore'
+      })
+      child.unref()
+    }
+
+    this.deps.quitForInstall()
+  }
+
+  private async fetchLatestReleaseJson(): Promise<GithubReleaseApiResponse> {
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `wdskClient/${this.currentVersion}`,
+      'Cache-Control': 'no-cache'
+    }
+
+    try {
+      const raw = await this.httpGetText(GITHUB_LATEST_RELEASE_URL, headers, null)
+      return JSON.parse(raw) as GithubReleaseApiResponse
+    } catch (directErr) {
+      const proxyPort = this.deps.getProxyPort()
+      if (!proxyPort) throw directErr
+      const raw = await this.httpGetText(GITHUB_LATEST_RELEASE_URL, headers, proxyPort)
+      return JSON.parse(raw) as GithubReleaseApiResponse
+    }
+  }
+
+  private async downloadAssetWithFallback(
+    url: string,
+    destPartPath: string,
+    expectedSize: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    try {
+      await this.streamDownload(url, destPartPath, expectedSize, null, signal, 0)
+    } catch (directErr) {
+      if (isAbortError(directErr) || signal.aborted) throw directErr
+      const proxyPort = this.deps.getProxyPort()
+      if (!proxyPort) throw directErr
+      try {
+        if (fs.existsSync(destPartPath)) fs.unlinkSync(destPartPath)
+      } catch {
+        // ignore
+      }
+      await this.streamDownload(url, destPartPath, expectedSize, proxyPort, signal, 0)
+    }
+  }
+
+  private openHttpsRequest(
+    rawUrl: string,
+    headers: Record<string, string>,
+    proxyPort: number | null,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<http.IncomingMessage> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(makeAbortError())
+        return
+      }
+      if (!isAllowedUpdateUrl(rawUrl)) {
+        reject(new Error('Недопустимый URL обновления'))
+        return
+      }
+
+      const target = new URL(rawUrl)
+      const targetPort = target.port ? Number(target.port) : 443
+      let settled = false
+      let activeReq: http.ClientRequest | null = null
+      let activeConnect: http.ClientRequest | null = null
+      let activeSocket: tls.TLSSocket | null = null
+
+      const cleanupAbort = (): void => {
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+
+      const done = (fn: () => void): void => {
+        if (settled) return
+        settled = true
+        cleanupAbort()
+        fn()
+      }
+
+      const onAbort = (): void => {
+        activeReq?.destroy()
+        activeConnect?.destroy()
+        activeSocket?.destroy()
+        done(() => reject(makeAbortError()))
+      }
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      if (!proxyPort) {
+        const req = https.request(
+          {
+            hostname: target.hostname,
+            port: targetPort,
+            path: `${target.pathname}${target.search}`,
+            method: 'GET',
+            headers,
+            timeout: timeoutMs
+          },
+          (res) => done(() => resolve(res))
+        )
+        activeReq = req
+        req.on('timeout', () => {
+          req.destroy()
+          done(() => reject(new Error('Таймаут соединения с GitHub')))
+        })
+        req.on('error', (err) => done(() => reject(err)))
+        req.end()
+        return
+      }
+
+      const connectReq = http.request({
+        host: '127.0.0.1',
+        port: proxyPort,
+        method: 'CONNECT',
+        path: `${target.hostname}:${targetPort}`,
+        timeout: timeoutMs
+      })
+      activeConnect = connectReq
+
+      connectReq.on('timeout', () => {
+        connectReq.destroy()
+        done(() => reject(new Error('Таймаут прокси при подключении к GitHub')))
+      })
+
+      connectReq.on('connect', (connectRes, socket) => {
+        if (connectRes.statusCode !== 200) {
+          socket.destroy()
+          done(() => reject(new Error(`Прокси отклонил туннель (HTTP ${connectRes.statusCode})`)))
+          return
+        }
+        const tlsSock = tls.connect({
+          socket,
+          servername: target.hostname
+        })
+        activeSocket = tlsSock
+        const req = https.request(
+          {
+            hostname: target.hostname,
+            port: targetPort,
+            path: `${target.pathname}${target.search}`,
+            method: 'GET',
+            headers,
+            createConnection: () => tlsSock,
+            timeout: timeoutMs
+          },
+          (res) => done(() => resolve(res))
+        )
+        activeReq = req
+        req.on('timeout', () => {
+          req.destroy()
+          tlsSock.destroy()
+          done(() => reject(new Error('Таймаут ответа от GitHub через прокси')))
+        })
+        req.on('error', (err) => {
+          tlsSock.destroy()
+          done(() => reject(err))
+        })
+        tlsSock.on('error', (err) => done(() => reject(err)))
+        req.end()
+      })
+
+      connectReq.on('error', (err) => done(() => reject(err)))
+      connectReq.end()
+    })
+  }
+
+  private async httpGetText(
+    rawUrl: string,
+    headers: Record<string, string>,
+    proxyPort: number | null,
+    depth = 0
+  ): Promise<string> {
+    if (depth > MAX_REDIRECTS) {
+      throw new Error('Слишком много перенаправлений при проверке обновлений')
+    }
+    const res = await this.openHttpsRequest(rawUrl, headers, proxyPort, API_TIMEOUT_MS)
+    const status = res.statusCode ?? 0
+
+    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+      res.resume()
+      const nextUrl = new URL(res.headers.location, rawUrl).toString()
+      if (!isAllowedUpdateUrl(nextUrl)) {
+        throw new Error('Недопустимое перенаправление при проверке обновлений')
+      }
+      return this.httpGetText(nextUrl, headers, proxyPort, depth + 1)
+    }
+
+    if (status < 200 || status >= 300) {
+      res.resume()
+      throw new Error(`GitHub API ответил HTTP ${status}`)
+    }
+
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = []
+      let total = 0
+      res.on('data', (chunk: Buffer) => {
+        total += chunk.length
+        if (total > 2 * 1024 * 1024) {
+          res.destroy()
+          reject(new Error('Ответ GitHub API превышает допустимый размер'))
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+      res.on('error', reject)
+    })
+  }
+
+  private async streamDownload(
+    rawUrl: string,
+    destPath: string,
+    expectedSize: number,
+    proxyPort: number | null,
+    signal: AbortSignal,
+    depth: number
+  ): Promise<void> {
+    if (depth > MAX_REDIRECTS) {
+      throw new Error('Слишком много перенаправлений при загрузке установщика')
+    }
+
+    const headers: Record<string, string> = {
+      'User-Agent': `wdskClient/${this.currentVersion}`,
+      Accept: 'application/octet-stream'
+    }
+
+    const res = await this.openHttpsRequest(
+      rawUrl,
+      headers,
+      proxyPort,
+      DOWNLOAD_STALL_TIMEOUT_MS,
+      signal
+    )
+    const status = res.statusCode ?? 0
+
+    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+      res.resume()
+      const nextUrl = new URL(res.headers.location, rawUrl).toString()
+      if (!isAllowedUpdateUrl(nextUrl)) {
+        throw new Error('Загрузка заблокирована: неразрешённый домен перенаправления')
+      }
+      return this.streamDownload(nextUrl, destPath, expectedSize, proxyPort, signal, depth + 1)
+    }
+
+    if (status < 200 || status >= 300) {
+      res.resume()
+      throw new Error(`Сервер загрузок вернул HTTP ${status}`)
+    }
+
+    const headerLen = Number(res.headers['content-length'] ?? 0)
+    const totalBytes = expectedSize > 0 ? expectedSize : headerLen > 0 ? headerLen : 0
+
+    return new Promise((resolve, reject) => {
+      const fileStream = fs.createWriteStream(destPath)
+      let downloaded = 0
+      let lastEmitAt = Date.now()
+      let lastBytes = 0
+      let smoothSpeed = 0
+      let settled = false
+
+      const finish = (err?: Error): void => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        clearStallTimer()
+        if (err) {
+          res.destroy()
+          if (fileStream.closed) {
+            reject(err)
+            return
+          }
+          const fallback = setTimeout(() => reject(err), 250)
+          fileStream.once('close', () => {
+            clearTimeout(fallback)
+            reject(err)
+          })
+          fileStream.destroy()
+        } else {
+          resolve()
+        }
+      }
+
+      let stallTimer: NodeJS.Timeout | null = null
+      const clearStallTimer = (): void => {
+        if (stallTimer) {
+          clearTimeout(stallTimer)
+          stallTimer = null
+        }
+      }
+      const resetStallTimer = (): void => {
+        clearStallTimer()
+        stallTimer = setTimeout(() => {
+          finish(new Error('Соединение прервалось: загрузка зависла более чем на 30 сек'))
+        }, DOWNLOAD_STALL_TIMEOUT_MS)
+      }
+
+      const onAbort = (): void => {
+        finish(makeAbortError())
+      }
+
+      if (signal.aborted) {
+        finish(makeAbortError())
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      resetStallTimer()
+
+      res.on('data', (chunk: Buffer) => {
+        resetStallTimer()
+        downloaded += chunk.length
+        const now = Date.now()
+        const elapsed = now - lastEmitAt
+        if (elapsed >= PROGRESS_EMIT_INTERVAL_MS) {
+          const instantSpeed = ((downloaded - lastBytes) * 1000) / Math.max(1, elapsed)
+          smoothSpeed = smoothSpeed === 0 ? instantSpeed : smoothSpeed * 0.72 + instantSpeed * 0.28
+          lastEmitAt = now
+          lastBytes = downloaded
+          const percent =
+            totalBytes > 0 ? Math.min(99, Math.round((downloaded / totalBytes) * 100)) : 0
+          this.setState({
+            progress: {
+              downloadedBytes: downloaded,
+              totalBytes,
+              percent,
+              speedBps: Math.round(smoothSpeed)
+            }
+          })
+        }
+      })
+
+      res.on('error', (err) => finish(err))
+      fileStream.on('error', (err) => finish(err))
+      fileStream.on('finish', () => {
+        if (signal.aborted) {
+          finish(makeAbortError())
+          return
+        }
+        finish()
+      })
+
+      res.pipe(fileStream)
+    })
+  }
+}

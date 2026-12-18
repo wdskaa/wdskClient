@@ -1,12 +1,14 @@
-import React, { useLayoutEffect, useRef } from 'react'
+import React, { useLayoutEffect, useMemo, useRef } from 'react'
 import { X } from 'lucide-react'
 import type { EditableTabId, WidgetInstance } from '../../../shared/types/layout'
+import type { WidgetVpnVisibilityResult } from '../../../shared/widgetVisibility'
 import { useAppStore } from '../../store/useAppStore'
 import { WIDGET_REGISTRY } from '../../layout/widgetRegistry'
 import { type Rect, type ResizeHandle } from '../../layout/snapMath'
 import { computeContentScale } from '../../layout/viewportProjection'
 import { getRectSnapshot } from '../../hooks/useClickOrInspect'
 import { StyledWidgetShell } from './StyledWidgetShell'
+import { WidgetVisibilityContext } from './WidgetVisibilityContext'
 
 interface Props {
   tabId: EditableTabId
@@ -25,6 +27,7 @@ interface Props {
   autoHeight?: boolean
   isCappedHeight?: boolean
   onMeasureHeight?: (widgetId: string, unscaledHeight: number) => void
+  visibility?: WidgetVpnVisibilityResult
 }
 
 const HANDLES: Array<{ id: ResizeHandle; cls: string }> = [
@@ -54,11 +57,23 @@ export const WidgetFrame: React.FC<Props> = ({
   lockVerticalResize = false,
   autoHeight = false,
   isCappedHeight = false,
-  onMeasureHeight
+  onMeasureHeight,
+  visibility
 }) => {
   const meta = WIDGET_REGISTRY[widget.type]
   const openInspector = useAppStore((s) => s.openInspector)
   const measureRef = useRef<HTMLDivElement | null>(null)
+
+  const visMode = visibility?.mode ?? 'visible'
+  const isHidden = visMode === 'hidden'
+  const isGhost = visMode === 'ghost'
+  const effectiveVpnOn = visibility?.effectiveVpnOn ?? false
+  const badgeLabel = visibility?.badgeLabel ?? null
+
+  const visCtx = useMemo(
+    () => ({ isHidden, effectiveVpnOn }),
+    [isHidden, effectiveVpnOn]
+  )
 
   useLayoutEffect(() => {
     if (!autoHeight || !onMeasureHeight) return
@@ -90,6 +105,8 @@ export const WidgetFrame: React.FC<Props> = ({
 
   return (
     <div
+      aria-hidden={isHidden ? true : undefined}
+      inert={isHidden ? true : undefined}
       style={{
         position: 'absolute',
         left: 0,
@@ -106,6 +123,7 @@ export const WidgetFrame: React.FC<Props> = ({
         if (e.button === 1) e.preventDefault()
       }}
       onPointerDown={(e) => {
+        if (isHidden) return
         if (e.button === 1 && !editMode) {
           e.preventDefault()
           e.stopPropagation()
@@ -115,7 +133,11 @@ export const WidgetFrame: React.FC<Props> = ({
         if (editMode) onSelect()
       }}
       className={`group ${
-        !editMode && widget.style?.frameless ? 'wdsk-frameless-passthrough' : ''
+        isHidden
+          ? 'wdsk-widget-vpn-hidden'
+          : !editMode && widget.style?.frameless
+            ? 'wdsk-frameless-passthrough'
+            : ''
       } ${
         dragging && !editMode
           ? 'rounded-2xl outline-2 outline-[var(--acc)] cursor-grabbing select-none'
@@ -128,35 +150,61 @@ export const WidgetFrame: React.FC<Props> = ({
             : ''
       }`}
     >
-      {/* Styled content container with pixel-exact transform scale compensation */}
-      <StyledWidgetShell
-        tabId={tabId}
-        widget={widget}
-        enableDoubleClickInspect={!editMode}
-        className="w-full h-full"
+      {/* Smooth VPN-state visibility fade/scale wrapper (kept inside outer translate3d frame) */}
+      <div
+        className={`w-full h-full transition-[opacity,transform] duration-300 ease-out ${
+          isHidden
+            ? 'opacity-0 scale-[0.97]'
+            : isGhost
+              ? 'opacity-45 scale-100'
+              : 'opacity-100 scale-100'
+        }`}
       >
-        <div
-          style={
-            contentScale !== 1
-              ? {
-                  width: `${100 / contentScale}%`,
-                  height: `${100 / contentScale}%`,
-                  transform: `scale(${contentScale})`,
-                  transformOrigin: '0 0'
-                }
-              : { width: '100%', height: '100%' }
-          }
-          className={isCappedHeight ? 'overflow-y-auto overflow-x-hidden' : undefined}
-        >
-          {autoHeight ? (
-            <div ref={measureRef} className="w-full block">
-              {meta.render(widget, tabId)}
+        {/* Styled content container with pixel-exact transform scale compensation */}
+        <WidgetVisibilityContext.Provider value={visCtx}>
+          <StyledWidgetShell
+            tabId={tabId}
+            widget={widget}
+            enableDoubleClickInspect={!editMode && !isHidden}
+            className="w-full h-full"
+          >
+            <div
+              style={
+                contentScale !== 1
+                  ? {
+                      width: `${100 / contentScale}%`,
+                      height: `${100 / contentScale}%`,
+                      transform: `scale(${contentScale})`,
+                      transformOrigin: '0 0'
+                    }
+                  : { width: '100%', height: '100%' }
+              }
+              className={isCappedHeight ? 'overflow-y-auto overflow-x-hidden' : undefined}
+            >
+              {autoHeight ? (
+                <div ref={measureRef} className="w-full block">
+                  {meta.render(widget, tabId)}
+                </div>
+              ) : (
+                meta.render(widget, tabId)
+              )}
             </div>
-          ) : (
-            meta.render(widget, tabId)
-          )}
-        </div>
-      </StyledWidgetShell>
+          </StyledWidgetShell>
+        </WidgetVisibilityContext.Provider>
+      </div>
+
+      {/* VPN visibility mode badge shown in Edit Mode or while Ghost-previewed */}
+      {badgeLabel && (editMode || isGhost) && (
+        <span
+          className={`absolute -top-2.5 left-2.5 z-[35] pointer-events-none select-none px-1.5 py-0.5 rounded-md text-[9.5px] font-semibold tracking-wide border shadow-md ${
+            badgeLabel === 'Только ON'
+              ? 'bg-emerald-950/90 border-emerald-400/50 text-emerald-200'
+              : 'bg-amber-950/90 border-amber-400/50 text-amber-200'
+          }`}
+        >
+          {badgeLabel}
+        </span>
+      )}
 
       {/* Transparent drag + dblclick-to-inspect overlay in editMode */}
       {editMode && (

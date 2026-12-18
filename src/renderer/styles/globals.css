@@ -308,6 +308,12 @@ body,
   pointer-events: auto;
 }
 
+/* Hidden VPN-state widgets never intercept clicks even when frameless */
+.wdsk-widget-vpn-hidden,
+.wdsk-widget-vpn-hidden * {
+  pointer-events: none !important;
+}
+
 .accent-text {
   color: var(--acc);
   transition: color 0.7s ease;
@@ -685,4 +691,24 @@ html.hud-mode #root {
 
 .wdsk-hud-dot-pulse {
   animation: wdskHudDotPulse 1.6s ease-in-out infinite;
+}
+
+/* Subtle pulsing glow for titlebar Update pill */
+@keyframes wdskUpdatePillPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(var(--acc-rgb), 0.42), 0 0 12px -2px rgba(var(--acc-rgb), 0.48);
+    border-color: rgba(var(--acc-rgb), 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(var(--acc-rgb), 0), 0 0 18px 0px rgba(var(--acc-rgb), 0.8);
+    border-color: rgba(var(--acc-rgb), 0.92);
+  }
+}
+
+.wdsk-update-pill-pulse {
+  animation: wdskUpdatePillPulse 2.4s ease-in-out infinite;
+}
+
+.no-anim .wdsk-update-pill-pulse {
+  animation: none !important;
 }

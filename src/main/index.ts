@@ -22,6 +22,7 @@ import { AiLauncherService } from './system/AiLauncherService'
 import { ZapretDoctorService } from './system/ZapretDoctorService'
 import { HotkeyManager } from './system/HotkeyManager'
 import { StartupDiagnosticsService } from './system/StartupDiagnosticsService'
+import { AppUpdaterService } from './system/AppUpdaterService'
 import { TrayWindowManager } from './tray/TrayWindowManager'
 import {
   GameHudWindowManager,
@@ -97,7 +98,8 @@ function emit<K extends keyof PushEventMap>(channel: K, payload: PushEventMap[K]
     trayWin &&
     !trayWin.isDestroyed() &&
     channel !== 'ui:navigate' &&
-    channel !== 'window:visibility'
+    channel !== 'window:visibility' &&
+    channel !== 'updater:state'
   ) {
     if (channel === 'telemetry:tick' && !trayWin.isVisible()) return
     trayWin.webContents.send(channel, payload)
@@ -634,6 +636,54 @@ void app.whenReady().then(async () => {
     path.join(__dirname, '../renderer/index.html')
   )
 
+  let quitCleanupStarted = false
+  let quitCleanupDone = false
+  let appUpdaterRef: AppUpdaterService | null = null
+
+  const runGracefulShutdown = async (): Promise<void> => {
+    if (quitCleanupStarted) return
+    quitCleanupStarted = true
+    isQuitting = true
+    appUpdaterRef?.stop()
+    flushLiveAccentToStore()
+    store.flushSync()
+    trayWindowManager?.destroy()
+    gameHudManager?.destroy()
+    hotkeyManager.dispose()
+    watchdog.stop()
+    subscriptionScheduler.stop()
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy()
+      tray = null
+    }
+    processWatcher.stop()
+    networkGuard.stop()
+    telemetry.stop()
+    zapretDoctor.cancel()
+    try {
+      await singBox.stop()
+      await networkGuard.enforceOnce(true)
+    } finally {
+      routingSync.stopPacServer()
+      quitCleanupDone = true
+    }
+  }
+
+  const appUpdater = new AppUpdaterService({
+    getProxyPort: () => {
+      const st = singBox.getStatus()
+      return st.state === 'connected' ? st.mixedPort : null
+    },
+    emitState: (state) => emit('updater:state', state),
+    prepareBeforeInstall: () => runGracefulShutdown(),
+    quitForInstall: () => {
+      quitCleanupDone = true
+      isQuitting = true
+      app.exit(0)
+    }
+  })
+  appUpdaterRef = appUpdater
+
   registerIpcHandlers({
     store,
     singBox,
@@ -650,6 +700,7 @@ void app.whenReady().then(async () => {
     zapretDoctor,
     hotkeyManager,
     diagnostics,
+    appUpdater,
     trayWindowManager,
     gameHudManager,
     getLiveAccent: () => lastLiveAccent,
@@ -708,6 +759,7 @@ void app.whenReady().then(async () => {
   processWatcher.start()
   watchdog.start()
   subscriptionScheduler.start()
+  appUpdater.start()
   hotkeyManager.sync(store.getConfig().hotkeys)
 
   // Run non-blocking startup diagnostics (missing binaries / Defender / foreign WinDivert)
@@ -760,39 +812,13 @@ void app.whenReady().then(async () => {
     }, 1200)
   }
 
-  let quitCleanupStarted = false
-  let quitCleanupDone = false
   app.on('before-quit', (e) => {
     if (quitCleanupDone) return
     e.preventDefault()
     if (quitCleanupStarted) return
-    quitCleanupStarted = true
-    isQuitting = true
-    flushLiveAccentToStore()
-    store.flushSync()
-    trayWindowManager?.destroy()
-    gameHudManager?.destroy()
-    hotkeyManager.dispose()
-    watchdog.stop()
-    subscriptionScheduler.stop()
-    if (tray && !tray.isDestroyed()) {
-      tray.destroy()
-      tray = null
-    }
-    processWatcher.stop()
-    networkGuard.stop()
-    telemetry.stop()
-    zapretDoctor.cancel()
-    void (async () => {
-      try {
-        await singBox.stop()
-        await networkGuard.enforceOnce(true)
-      } finally {
-        routingSync.stopPacServer()
-        quitCleanupDone = true
-        app.quit()
-      }
-    })()
+    void runGracefulShutdown().finally(() => {
+      app.quit()
+    })
   })
 
   app.on('will-quit', () => {

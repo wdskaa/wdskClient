@@ -39,6 +39,7 @@ import { AiLauncherService } from '../system/AiLauncherService'
 import { ZapretDoctorService } from '../system/ZapretDoctorService'
 import { HotkeyManager } from '../system/HotkeyManager'
 import { StartupDiagnosticsService } from '../system/StartupDiagnosticsService'
+import { AppUpdaterService } from '../system/AppUpdaterService'
 import { TrayWindowManager } from '../tray/TrayWindowManager'
 import { importFromClipboard } from '../tray/ClipboardImporter'
 import {
@@ -64,6 +65,7 @@ export interface AppServices {
   zapretDoctor: ZapretDoctorService
   hotkeyManager: HotkeyManager
   diagnostics: StartupDiagnosticsService
+  appUpdater: AppUpdaterService
   trayWindowManager: TrayWindowManager
   gameHudManager: GameHudWindowManager
   getLiveAccent: () => LiveAccentColor | null
@@ -97,6 +99,7 @@ export function registerIpcHandlers(svc: AppServices): void {
     zapretDoctor,
     hotkeyManager,
     diagnostics,
+    appUpdater,
     trayWindowManager,
     gameHudManager,
     getLiveAccent,
@@ -932,4 +935,13 @@ export function registerIpcHandlers(svc: AppServices): void {
       display
     )
   })
+
+  // --- Built-in GitHub Releases Auto-Updater ---
+  ipcMain.handle('updater:getState', () => appUpdater.getState())
+  ipcMain.handle('updater:check', (_ev, manual?: unknown) => appUpdater.check(Boolean(manual)))
+  ipcMain.handle('updater:downloadAndInstall', () => appUpdater.downloadAndInstall())
+  ipcMain.handle('updater:cancel', () => {
+    appUpdater.cancel()
+  })
+  ipcMain.handle('updater:openReleasePage', () => appUpdater.openReleasePage())
 }

@@ -21,7 +21,10 @@ import {
   Heart,
   Star,
   Save,
-  Zap
+  Zap,
+  RefreshCw,
+  Loader2,
+  ArrowUpCircle
 } from 'lucide-react'
 import { ANIMATION_PRESETS, DEFAULT_ANIMATION_CONFIG } from '../../shared/animationPresets'
 import { DEFAULT_CONFIG, DEFAULT_CURSOR_EFFECTS, DEFAULT_HOTKEYS_CONFIG } from '../../shared/constants'
@@ -128,6 +131,9 @@ export const SettingsPage: React.FC = () => {
   const deleteLayoutProfile = useAppStore((s) => s.deleteLayoutProfile)
   const showNotice = useAppStore((s) => s.showNotice)
   const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen)
+  const updateState = useAppStore((s) => s.updateState)
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen)
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates)
   const [advancedNetOpen, setAdvancedNetOpen] = useState(false)
   const [hotkeysModalOpen, setHotkeysModalOpen] = useState(false)
   const [profileNameDraft, setProfileNameDraft] = useState('')
@@ -1537,6 +1543,58 @@ export const SettingsPage: React.FC = () => {
               checked={config.network.autoFailoverEnabled !== false}
               onChange={(v) => void patchConfig({ network: { autoFailoverEnabled: v } })}
             />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/10 text-xs text-slate-200">
+            <div className="min-w-0">
+              <div className="font-medium text-white">Обновления клиента</div>
+              <div className="text-[10.5px] text-slate-400 truncate">
+                {updateState?.phase === 'checking'
+                  ? 'Проверяю GitHub Releases...'
+                  : updateState?.latest
+                    ? `Доступна новая версия ${updateState.latest.displayVersion}`
+                    : updateState?.phase === 'up-to-date'
+                      ? `Установлена последняя версия (${updateState.currentVersion})`
+                      : updateState?.phase === 'error' && updateState.error
+                        ? updateState.error
+                        : `Текущая версия: ${updateState?.currentVersion ?? 'v1.8'}`}
+              </div>
+            </div>
+            {updateState?.latest ? (
+              <button
+                type="button"
+                onClick={() => setUpdateModalOpen(true)}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-[rgba(var(--acc-rgb),0.22)] hover:bg-[rgba(var(--acc-rgb),0.32)] border border-[rgba(var(--acc-rgb),0.55)] text-white cursor-pointer flex items-center gap-1 transition"
+              >
+                <ArrowUpCircle className="w-3.5 h-3.5 accent-text" />
+                <span>Обновить</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={updateState?.phase === 'checking'}
+                onClick={async () => {
+                  const st = await checkForUpdates(true)
+                  if (st.phase === 'available' && st.latest) {
+                    setUpdateModalOpen(true)
+                  } else if (st.phase === 'up-to-date') {
+                    showNotice(
+                      'Обновлений нет',
+                      `У вас уже установлена последняя версия ${st.currentVersion}.`,
+                      'info'
+                    )
+                  }
+                }}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white/8 hover:bg-white/15 border border-white/12 text-white disabled:opacity-50 cursor-pointer flex items-center gap-1.5 transition"
+              >
+                {updateState?.phase === 'checking' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                <span>Проверить</span>
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2 pt-1">

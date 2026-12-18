@@ -13,7 +13,8 @@ import {
   Eye,
   EyeOff,
   Lock,
-  Check
+  Check,
+  ArrowUpCircle
 } from 'lucide-react'
 import { DEFAULT_ANIMATION_CONFIG } from '../shared/animationPresets'
 import { CHANGELOG_RELEASES, formatDisplayVersion, shouldShowWhatsNew } from '../shared/changelog'
@@ -29,6 +30,7 @@ import { SidebarCustomSection } from './components/layout/SidebarCustomSection'
 import { DiagnosticsBanner } from './components/layout/DiagnosticsBanner'
 import { OnboardingModal } from './components/onboarding/OnboardingModal'
 import { WhatsNewModal } from './components/modals/WhatsNewModal'
+import { UpdateModal } from './components/modals/UpdateModal'
 import { ServerSelectedToast } from './components/common/ServerSelectedToast'
 import { JsonServerModal } from './components/servers/JsonServerModal'
 import { SettingsPage } from './pages/SettingsPage'
@@ -65,6 +67,9 @@ export const App: React.FC = () => {
   const refreshDiagnostics = useAppStore((s) => s.refreshDiagnostics)
   const onboardingOpen = useAppStore((s) => s.onboardingOpen)
   const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen)
+  const updateState = useAppStore((s) => s.updateState)
+  const updateModalOpen = useAppStore((s) => s.updateModalOpen)
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen)
   const patchConfig = useAppStore((s) => s.patchConfig)
   const pushTick = useTelemetryStore((s) => s.pushTick)
   const resetTelemetry = useTelemetryStore((s) => s.reset)
@@ -89,6 +94,15 @@ export const App: React.FC = () => {
     (config.lastSeenChangelogVersion
       ? formatDisplayVersion(config.lastSeenChangelogVersion) !== displayVersion
       : true)
+
+  const showUpdatePill = Boolean(
+    updateState?.latest &&
+      (updateState.phase === 'available' ||
+        updateState.phase === 'downloading' ||
+        updateState.phase === 'verifying' ||
+        updateState.phase === 'installing' ||
+        updateState.phase === 'error')
+  )
 
   // Sliding Pill Indicator state for sidebar navigation
   const navRef = useRef<HTMLElement | null>(null)
@@ -152,10 +166,17 @@ export const App: React.FC = () => {
     }
   }, [coreStatus.state, resetTelemetry])
 
-  // Global Escape handler: 1) close WhatsNew, 2) close Inspector, 3) cancel/exit Layout Editor
+  // Global Escape handler: 1) close UpdateModal, 2) close WhatsNew, 3) close Inspector, 4) cancel Layout Editor
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      if (updateModalOpen) {
+        if (updateState?.phase !== 'verifying' && updateState?.phase !== 'installing') {
+          e.preventDefault()
+          setUpdateModalOpen(false)
+        }
+        return
+      }
       if (whatsNewOpen) {
         e.preventDefault()
         handleCloseWhatsNew()
@@ -173,7 +194,17 @@ export const App: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [whatsNewOpen, handleCloseWhatsNew, inspectorTarget, closeInspector, layoutEditMode, cancelLayoutEditMode])
+  }, [
+    updateModalOpen,
+    updateState?.phase,
+    setUpdateModalOpen,
+    whatsNewOpen,
+    handleCloseWhatsNew,
+    inspectorTarget,
+    closeInspector,
+    layoutEditMode,
+    cancelLayoutEditMode
+  ])
 
   const profile = getActiveProfile(config)
   const sidebar = profile.sidebar
@@ -299,6 +330,28 @@ export const App: React.FC = () => {
               />
             )}
           </button>
+          {showUpdatePill && updateState?.latest && (
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              title={`Доступно обновление ${updateState.latest.displayVersion}`}
+              className="no-drag wdsk-update-pill-pulse inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full text-white border cursor-pointer transition hover:brightness-110 active:scale-[0.97]"
+              style={{
+                background:
+                  'linear-gradient(135deg, rgba(var(--acc-rgb), 0.32) 0%, rgba(var(--acc-rgb), 0.16) 100%)',
+                borderColor: 'rgba(var(--acc-rgb), 0.65)'
+              }}
+            >
+              <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--acc)' }} />
+              <span>
+                {updateState.phase === 'downloading' && updateState.progress
+                  ? `${updateState.progress.percent}%`
+                  : updateState.phase === 'verifying' || updateState.phase === 'installing'
+                    ? 'Установка...'
+                    : 'Update'}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Window Controls */}
@@ -596,6 +649,11 @@ export const App: React.FC = () => {
       {/* Post-Update What's New Changelog Modal */}
       {whatsNewOpen && (
         <WhatsNewModal currentVersion={displayVersion} onClose={handleCloseWhatsNew} />
+      )}
+
+      {/* Built-in GitHub Releases Auto-Update Modal */}
+      {updateModalOpen && updateState?.latest && (
+        <UpdateModal state={updateState} onClose={() => setUpdateModalOpen(false)} />
       )}
     </div>
   )

@@ -1,7 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { X, RotateCcw, Trash2, Pin, Check, Sparkles, GripHorizontal, Ungroup, ImagePlus } from 'lucide-react'
+import { X, RotateCcw, Trash2, Pin, Check, Sparkles, GripHorizontal, Ungroup, ImagePlus, Eye, AlertTriangle } from 'lucide-react'
 import type { EditableTabId, WidgetStyleOverrides } from '../../../shared/types/layout'
+import { toggleVpnVisibilityFlag } from '../../../shared/widgetVisibility'
 import { getActiveProfile, useAppStore } from '../../store/useAppStore'
 import { EXPLODABLE_WIDGET_TYPES } from '../../layout/widgetRegistry'
 import { detectWallpaperType, getFileBasename } from '../../services/mediaHistory'
@@ -180,6 +181,11 @@ export const InspectorPopover: React.FC = () => {
     const supportsSubtitle =
       widget.type === 'page-header' || widget.type === 'connect-button' || widget.type === 'connect-status-text'
     const canExplode = EXPLODABLE_WIDGET_TYPES.has(widget.type)
+    const vpnVis = widget.vpnVisibility
+    const vpnVisEnabled = Boolean(vpnVis?.enabled)
+    const showWhenOff = vpnVis?.showWhenDisconnected ?? true
+    const showWhenOn = vpnVis?.showWhenConnected ?? true
+    const isConnectWidget = widget.type === 'connect-button' || widget.type === 'connect-orb-only'
 
     return createPortal(
       <div
@@ -325,30 +331,115 @@ export const InspectorPopover: React.FC = () => {
           </div>
         )}
 
-        {/* Custom Media Widget controls (replace file + Cover/Contain fit) */}
+        {/* Custom Media Widget controls (replace file + dual OFF/ON mode + Cover/Contain fit) */}
         {widget.type === 'custom-media' && (
-          <div className="space-y-2 pt-2 border-t border-white/10">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] uppercase tracking-wider text-slate-300/80">Медиафайл</span>
-              <span className="text-[10px] text-slate-400 truncate max-w-[140px]">
-                {widget.props?.mediaPath ? getFileBasename(widget.props.mediaPath) : 'Не выбран'}
-              </span>
+          <div className="space-y-2.5 pt-2 border-t border-white/10">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase tracking-wider text-slate-300/80">
+                  {widget.props?.dualModeEnabled ? 'Медиа при выкл. VPN (OFF)' : 'Медиафайл'}
+                </span>
+                <span className="text-[10px] text-slate-400 truncate max-w-[130px]">
+                  {widget.props?.mediaPath ? getFileBasename(widget.props.mediaPath) : 'Не выбран'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const filePath = await window.wdsk.config.pickMediaFile('wallpaper')
+                  if (!filePath) return
+                  const mediaType = detectWallpaperType(filePath)
+                  await updateWidget(target.tabId, widget.id, {
+                    props: { ...widget.props, mediaPath: filePath, mediaType }
+                  })
+                }}
+                className="w-full py-1.5 px-3 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center justify-center gap-1.5 transition"
+              >
+                <ImagePlus className="w-3.5 h-3.5 accent-text" />
+                <span>
+                  {widget.props?.dualModeEnabled ? 'Выбрать файл (OFF)' : 'Заменить фото / GIF / видео'}
+                </span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={async () => {
-                const filePath = await window.wdsk.config.pickMediaFile('wallpaper')
-                if (!filePath) return
-                const mediaType = detectWallpaperType(filePath)
-                await updateWidget(target.tabId, widget.id, {
-                  props: { ...widget.props, mediaPath: filePath, mediaType }
-                })
-              }}
-              className="w-full py-1.5 px-3 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-white cursor-pointer flex items-center justify-center gap-1.5 transition"
-            >
-              <ImagePlus className="w-3.5 h-3.5 accent-text" />
-              <span>Заменить фото / GIF / видео</span>
-            </button>
+
+            {/* Dual-state media toggle (OFF / ON) */}
+            <div className="rounded-xl bg-white/[0.03] border border-white/10 p-2 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-200">
+                <span>Смена медиа по статусу VPN</span>
+                <TogglePill
+                  checked={Boolean(widget.props?.dualModeEnabled)}
+                  onChange={(v) =>
+                    void updateWidget(target.tabId, widget.id, {
+                      props: { ...widget.props, dualModeEnabled: v }
+                    })
+                  }
+                />
+              </div>
+
+              <div
+                aria-hidden={!widget.props?.dualModeEnabled}
+                inert={!widget.props?.dualModeEnabled ? true : undefined}
+                className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+                  widget.props?.dualModeEnabled
+                    ? 'grid-rows-[1fr] opacity-100'
+                    : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                }`}
+              >
+                <div className="overflow-hidden min-h-0 space-y-1.5 pt-1 border-t border-white/8">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-300/80">
+                      Медиа при вкл. VPN (ON)
+                    </span>
+                    <div className="flex items-center gap-1 min-w-0">
+                      <span className="text-[10px] text-slate-400 truncate max-w-[110px]">
+                        {widget.props?.connectedMediaPath
+                          ? getFileBasename(widget.props.connectedMediaPath)
+                          : 'Не выбран'}
+                      </span>
+                      {widget.props?.connectedMediaPath && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void updateWidget(target.tabId, widget.id, {
+                              props: {
+                                ...widget.props,
+                                connectedMediaPath: undefined,
+                                connectedMediaType: undefined
+                              }
+                            })
+                          }
+                          title="Убрать файл ON"
+                          className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const filePath = await window.wdsk.config.pickMediaFile('wallpaper')
+                      if (!filePath) return
+                      const connectedMediaType = detectWallpaperType(filePath)
+                      await updateWidget(target.tabId, widget.id, {
+                        props: {
+                          ...widget.props,
+                          dualModeEnabled: true,
+                          connectedMediaPath: filePath,
+                          connectedMediaType
+                        }
+                      })
+                    }}
+                    className="w-full py-1.5 px-3 rounded-xl text-xs font-medium bg-[rgba(var(--acc-rgb),0.16)] hover:bg-[rgba(var(--acc-rgb),0.26)] border border-[rgba(var(--acc-rgb),0.42)] text-white cursor-pointer flex items-center justify-center gap-1.5 transition"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 accent-text" />
+                    <span>Выбрать файл (ON)</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div>
               <div className="text-[10px] uppercase tracking-wider text-slate-300/80 mb-1">
                 Заполнение
@@ -368,6 +459,76 @@ export const InspectorPopover: React.FC = () => {
             </div>
           </div>
         )}
+
+        {/* Universal VPN Activity State Visibility (available for ALL widgets) */}
+        <div className="pt-2 border-t border-white/10">
+          <div className="rounded-xl bg-white/[0.03] border border-white/10 p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-200">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Eye className="w-3.5 h-3.5 accent-text shrink-0" />
+                <span className="truncate font-medium">Состояние активности (VPN)</span>
+              </div>
+              <TogglePill
+                checked={vpnVisEnabled}
+                onChange={(enabled) =>
+                  void updateWidget(target.tabId, widget.id, {
+                    vpnVisibility: {
+                      enabled,
+                      showWhenDisconnected: showWhenOff,
+                      showWhenConnected: showWhenOn
+                    }
+                  })
+                }
+              />
+            </div>
+
+            <div
+              aria-hidden={!vpnVisEnabled}
+              inert={!vpnVisEnabled ? true : undefined}
+              className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+                vpnVisEnabled
+                  ? 'grid-rows-[1fr] opacity-100'
+                  : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+              }`}
+            >
+              <div className="overflow-hidden min-h-0 space-y-2 pt-2 border-t border-white/8">
+                <div className="flex items-center justify-between gap-2 text-[11.5px] text-slate-200">
+                  <span>При выкл. VPN (OFF)</span>
+                  <TogglePill
+                    checked={showWhenOff}
+                    onChange={(v) =>
+                      void updateWidget(target.tabId, widget.id, {
+                        vpnVisibility: toggleVpnVisibilityFlag(vpnVis, 'showWhenDisconnected', v)
+                      })
+                    }
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11.5px] text-slate-200">
+                  <span>При вкл. VPN (ON)</span>
+                  <TogglePill
+                    checked={showWhenOn}
+                    onChange={(v) =>
+                      void updateWidget(target.tabId, widget.id, {
+                        vpnVisibility: toggleVpnVisibilityFlag(vpnVis, 'showWhenConnected', v)
+                      })
+                    }
+                  />
+                </div>
+                <div className="text-[10px] text-slate-400 leading-snug">
+                  Скрытые элементы остаются полупрозрачными в редакторе раскладки.
+                </div>
+                {isConnectWidget && !showWhenOff && (
+                  <div className="flex items-start gap-1.5 p-2 rounded-lg bg-amber-500/12 border border-amber-400/35 text-[10.5px] text-amber-200 leading-snug">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+                    <span>
+                      Кнопка скрыта при выкл. VPN — запускайте туннель через трей, хоткей или другой виджет.
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
 
         {/* Style overrides */}
         <div className="space-y-2.5 pt-2 border-t border-white/10">
@@ -570,7 +731,8 @@ export const InspectorPopover: React.FC = () => {
                 void updateWidget(target.tabId, widget.id, {
                   customTitle: '',
                   customSubtitle: '',
-                  style: {}
+                  style: {},
+                  vpnVisibility: undefined
                 })
               }
               title="Сбросить стиль и название"

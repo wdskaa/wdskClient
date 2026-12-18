@@ -28,6 +28,12 @@ import {
 import { WidgetFrame } from './WidgetFrame'
 import { StyledWidgetShell } from './StyledWidgetShell'
 import { WidgetCatalogPopover } from './WidgetCatalogPopover'
+import { WidgetVisibilityContext } from './WidgetVisibilityContext'
+import {
+  resolveEffectiveVpnOn,
+  resolveWidgetVpnVisibility,
+  type WidgetVpnVisibilityResult
+} from '../../../shared/widgetVisibility'
 
 interface ActiveSession {
   kind: 'drag' | 'resize'
@@ -49,14 +55,29 @@ const FlowWidget: React.FC<{
   tabId: EditableTabId
   widget: WidgetInstance
   className?: string
+  visibility: WidgetVpnVisibilityResult
   onMiddleDragStart?: (w: WidgetInstance, e: React.PointerEvent) => void
-}> = ({ tabId, widget, className = '', onMiddleDragStart }) => {
+}> = ({ tabId, widget, className = '', visibility, onMiddleDragStart }) => {
   const meta = WIDGET_REGISTRY[widget.type]
+  const isHidden = visibility.mode === 'hidden'
+  const isGhost = visibility.mode === 'ghost'
+  const visCtx = useMemo(
+    () => ({ isHidden, effectiveVpnOn: visibility.effectiveVpnOn }),
+    [isHidden, visibility.effectiveVpnOn]
+  )
   if (!meta) return null
   return (
     <div
       data-flow-widget-id={widget.id}
-      className={className}
+      aria-hidden={isHidden ? true : undefined}
+      inert={isHidden ? true : undefined}
+      className={`relative transition-[opacity,transform] duration-300 ease-out ${
+        isHidden
+          ? 'wdsk-widget-vpn-hidden opacity-0 scale-[0.97]'
+          : isGhost
+            ? 'opacity-45 scale-100'
+            : 'opacity-100 scale-100'
+      } ${className}`}
       onMouseDown={(e) => {
         if (e.button === 1) e.preventDefault()
       }}
@@ -64,6 +85,7 @@ const FlowWidget: React.FC<{
         if (e.button === 1) e.preventDefault()
       }}
       onPointerDown={(e) => {
+        if (isHidden) return
         if (e.button === 1 && onMiddleDragStart) {
           e.preventDefault()
           e.stopPropagation()
@@ -71,21 +93,57 @@ const FlowWidget: React.FC<{
         }
       }}
     >
-      <StyledWidgetShell tabId={tabId} widget={widget} applyFlowFontZoom className="w-full h-full">
-        {meta.render(widget, tabId)}
-      </StyledWidgetShell>
+      <WidgetVisibilityContext.Provider value={visCtx}>
+        <StyledWidgetShell
+          tabId={tabId}
+          widget={widget}
+          enableDoubleClickInspect={!isHidden}
+          applyFlowFontZoom
+          className="w-full h-full"
+        >
+          {meta.render(widget, tabId)}
+        </StyledWidgetShell>
+      </WidgetVisibilityContext.Provider>
+      {visibility.badgeLabel && isGhost && (
+        <span
+          className={`absolute -top-2 left-2 z-30 pointer-events-none select-none px-1.5 py-0.5 rounded-md text-[9.5px] font-semibold tracking-wide border shadow-md ${
+            visibility.badgeLabel === 'Только ON'
+              ? 'bg-emerald-950/90 border-emerald-400/50 text-emerald-200'
+              : 'bg-amber-950/90 border-amber-400/50 text-amber-200'
+          }`}
+        >
+          {visibility.badgeLabel}
+        </span>
+      )}
     </div>
   )
 }
 
 export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
   const config = useAppStore((s) => s.config)
+  const coreState = useAppStore((s) => s.coreStatus.state)
+  const inspectorTarget = useAppStore((s) => s.inspectorTarget)
   const layoutEditMode = useAppStore((s) => s.layoutEditMode)
   const selectedWidgetId = useAppStore((s) => s.selectedWidgetId)
   const setSelectedWidgetId = useAppStore((s) => s.setSelectedWidgetId)
   const updateTabWidgets = useAppStore((s) => s.updateTabWidgets)
   const deleteWidget = useAppStore((s) => s.deleteWidget)
   const resetTabLayout = useAppStore((s) => s.resetTabLayout)
+
+  const prevVpnOnRef = useRef<boolean>(coreState === 'connected' || coreState === 'reloading')
+  const effectiveVpnOn = resolveEffectiveVpnOn(coreState, prevVpnOnRef.current)
+  useEffect(() => {
+    prevVpnOnRef.current = effectiveVpnOn
+  }, [effectiveVpnOn])
+
+  const getWidgetVisibility = (w: WidgetInstance): WidgetVpnVisibilityResult =>
+    resolveWidgetVpnVisibility({
+      rule: w.vpnVisibility,
+      coreState,
+      previousVpnOn: prevVpnOnRef.current,
+      editMode: layoutEditMode,
+      isBeingInspected: inspectorTarget?.kind === 'widget' && inspectorTarget.widgetId === w.id
+    })
 
   const profile = getActiveProfile(config)
   const tabLayout = profile.tabs[tabId]
@@ -368,6 +426,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                   <FlowWidget
                     tabId={tabId}
                     widget={routingModeW}
+                    visibility={getWidgetVisibility(routingModeW)}
                     onMiddleDragStart={startFlowMiddleDrag}
                     className="w-[216px] h-[38px]"
                   />
@@ -376,6 +435,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                   <FlowWidget
                     tabId={tabId}
                     widget={connectW}
+                    visibility={getWidgetVisibility(connectW)}
                     onMiddleDragStart={startFlowMiddleDrag}
                     className="min-h-[260px] flex items-center justify-center"
                   />
@@ -389,6 +449,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                     <FlowWidget
                       tabId={tabId}
                       widget={activeInfoW}
+                      visibility={getWidgetVisibility(activeInfoW)}
                       onMiddleDragStart={startFlowMiddleDrag}
                       className="flex-1 min-w-[220px]"
                     />
@@ -397,6 +458,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                     <FlowWidget
                       tabId={tabId}
                       widget={speedBtnW}
+                      visibility={getWidgetVisibility(speedBtnW)}
                       onMiddleDragStart={startFlowMiddleDrag}
                       className="w-[104px] min-h-[48px] self-center"
                     />
@@ -405,6 +467,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                     <FlowWidget
                       tabId={tabId}
                       widget={srvBtnW}
+                      visibility={getWidgetVisibility(srvBtnW)}
                       onMiddleDragStart={startFlowMiddleDrag}
                       className="w-[112px] min-h-[48px] self-center"
                     />
@@ -419,6 +482,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                       key={m.id}
                       tabId={tabId}
                       widget={m}
+                      visibility={getWidgetVisibility(m)}
                       onMiddleDragStart={startFlowMiddleDrag}
                       className="min-h-[90px]"
                     />
@@ -430,6 +494,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                 <FlowWidget
                   tabId={tabId}
                   widget={chartW}
+                  visibility={getWidgetVisibility(chartW)}
                   onMiddleDragStart={startFlowMiddleDrag}
                   className="h-[156px] xl:h-[210px]"
                 />
@@ -444,6 +509,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
                   key={ew.id}
                   tabId={tabId}
                   widget={ew}
+                  visibility={getWidgetVisibility(ew)}
                   onMiddleDragStart={startFlowMiddleDrag}
                   className={
                     ew.type === 'server-pill'
@@ -484,6 +550,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
               <FlowWidget
                 tabId={tabId}
                 widget={headerW}
+                visibility={getWidgetVisibility(headerW)}
                 onMiddleDragStart={startFlowMiddleDrag}
                 className="flex-1 min-w-[240px]"
               />
@@ -492,6 +559,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
               <FlowWidget
                 tabId={tabId}
                 widget={topActionW}
+                visibility={getWidgetVisibility(topActionW)}
                 onMiddleDragStart={startFlowMiddleDrag}
                 className="shrink-0"
               />
@@ -504,6 +572,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
             key={w.id}
             tabId={tabId}
             widget={w}
+            visibility={getWidgetVisibility(w)}
             onMiddleDragStart={startFlowMiddleDrag}
             className={
               w.type === 'traffic-chart'
@@ -517,8 +586,18 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
 
         {pairExtras && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <FlowWidget tabId={tabId} widget={guardW} onMiddleDragStart={startFlowMiddleDrag} />
-            <FlowWidget tabId={tabId} widget={rlW} onMiddleDragStart={startFlowMiddleDrag} />
+            <FlowWidget
+              tabId={tabId}
+              widget={guardW}
+              visibility={getWidgetVisibility(guardW)}
+              onMiddleDragStart={startFlowMiddleDrag}
+            />
+            <FlowWidget
+              tabId={tabId}
+              widget={rlW}
+              visibility={getWidgetVisibility(rlW)}
+              onMiddleDragStart={startFlowMiddleDrag}
+            />
           </div>
         )}
       </div>
@@ -749,6 +828,7 @@ export const LayoutCanvas: React.FC<Props> = ({ tabId }) => {
             lockVerticalResize={collapsed}
             autoHeight={autoH}
             isCappedHeight={isCapped}
+            visibility={getWidgetVisibility(w)}
             onMeasureHeight={handleMeasureHeight}
             onSelect={() => setSelectedWidgetId(w.id)}
             onStartDrag={(e) => startDrag(w, e)}

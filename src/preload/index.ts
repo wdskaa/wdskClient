@@ -91,6 +91,13 @@ const api: WdskApi = {
   theme: {
     syncLiveAccent: (hex, rgb) => ipcRenderer.send('theme:syncLiveAccent', { hex, rgb })
   },
+  updater: {
+    getState: () => ipcRenderer.invoke('updater:getState'),
+    check: (manual) => ipcRenderer.invoke('updater:check', manual),
+    downloadAndInstall: () => ipcRenderer.invoke('updater:downloadAndInstall'),
+    cancel: () => ipcRenderer.invoke('updater:cancel'),
+    openReleasePage: () => ipcRenderer.invoke('updater:openReleasePage')
+  },
   onEvent: <K extends keyof PushEventMap>(
     channel: K,
     cb: (payload: PushEventMap[K]) => void

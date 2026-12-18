@@ -11,7 +11,7 @@ import type {
   WidgetInstance
 } from '../../shared/types/layout'
 import type { CoreStatus, IpGeoInfo, SpeedtestResult, ZapretProbeStatus } from '../../shared/types/telemetry'
-import type { DeepPartial, StartupDiagnosticsReport } from '../../shared/types/ipc'
+import type { DeepPartial, StartupDiagnosticsReport, UpdateState } from '../../shared/types/ipc'
 import { DEFAULT_CONFIG } from '../../shared/constants'
 import {
   BUILTIN_LAYOUT_PROFILES,
@@ -84,12 +84,16 @@ interface AppState {
   subUrlError: string | null
   globalJsonModalOpen: boolean
   onboardingOpen: boolean
+  updateState: UpdateState | null
+  updateModalOpen: boolean
   diagnostics: StartupDiagnosticsReport | null
   serverToast: ServerToastPayload | null
   noticeToast: NoticeToastPayload | null
 
   setActiveTab: (tab: NavTab) => void
   setOnboardingOpen: (open: boolean) => void
+  setUpdateModalOpen: (open: boolean) => void
+  checkForUpdates: (manual?: boolean) => Promise<UpdateState>
   refreshDiagnostics: () => Promise<void>
   showNotice: (title: string, message: string, tone?: 'warning' | 'info') => void
   clearNotice: () => void
@@ -188,12 +192,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   subUrlError: null,
   globalJsonModalOpen: false,
   onboardingOpen: false,
+  updateState: null,
+  updateModalOpen: false,
   diagnostics: null,
   serverToast: null,
   noticeToast: null,
 
   setActiveTab: (tab) => set({ activeTab: tab, selectedWidgetId: null, inspectorTarget: null }),
   setOnboardingOpen: (open) => set({ onboardingOpen: open }),
+  setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
+  checkForUpdates: async (manual = true) => {
+    const st = await window.wdsk.updater.check(manual)
+    set({ updateState: st })
+    return st
+  },
   refreshDiagnostics: async () => {
     const report = await window.wdsk.diagnostics.runCheck()
     set({ diagnostics: report })
@@ -232,6 +244,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       .then((report) => set({ diagnostics: report }))
       .catch(() => undefined)
 
+    void window.wdsk.updater
+      .getState()
+      .then((st) => set({ updateState: st }))
+      .catch(() => undefined)
+
     if (!appStoreListenersAttached) {
       appStoreListenersAttached = true
       window.wdsk.onEvent('core:state', (st) =>
@@ -259,6 +276,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
       window.wdsk.onEvent('diagnostics:updated', (report) => {
         set({ diagnostics: report })
+      })
+      window.wdsk.onEvent('updater:state', (st) => {
+        set({ updateState: st })
       })
       window.wdsk.onEvent('server:testProgress', (p) => {
         set((s) => ({
@@ -570,6 +590,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (patch.customTitle === '') delete next.customTitle
         if (patch.customSubtitle === '') delete next.customSubtitle
         if (patch.style !== undefined && Object.keys(patch.style).length === 0) delete next.style
+        if ('vpnVisibility' in patch && !patch.vpnVisibility) delete next.vpnVisibility
         return next
       })
       return p

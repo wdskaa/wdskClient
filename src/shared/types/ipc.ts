@@ -97,6 +97,43 @@ export interface GameHudPayload {
   isDisconnected?: boolean
 }
 
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'error'
+
+export interface UpdateReleaseInfo {
+  version: string
+  displayVersion: string
+  publishedAt: string
+  releaseUrl: string
+  assetName: string
+  assetUrl: string
+  assetSize: number
+}
+
+export interface UpdateProgress {
+  downloadedBytes: number
+  totalBytes: number
+  percent: number
+  speedBps: number
+}
+
+export interface UpdateState {
+  phase: UpdatePhase
+  currentVersion: string
+  latest: UpdateReleaseInfo | null
+  progress: UpdateProgress | null
+  error: string | null
+  isInstalledCopy: boolean
+  checkedAt: number | null
+}
+
 export interface PushEventMap {
   'core:state': CoreStatus
   'telemetry:tick': TrafficTick
@@ -131,6 +168,7 @@ export interface PushEventMap {
   }
   'hud:show': GameHudPayload
   'hud:hide': { id: number }
+  'updater:state': UpdateState
 }
 
 export interface WdskApi {
@@ -226,6 +264,13 @@ export interface WdskApi {
   }
   theme: {
     syncLiveAccent(hex: string, rgb: string): void
+  }
+  updater: {
+    getState(): Promise<UpdateState>
+    check(manual?: boolean): Promise<UpdateState>
+    downloadAndInstall(): Promise<void>
+    cancel(): Promise<void>
+    openReleasePage(): Promise<void>
   }
   onEvent: <K extends keyof PushEventMap>(
     channel: K,

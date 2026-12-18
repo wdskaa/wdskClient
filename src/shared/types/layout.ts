@@ -70,6 +70,12 @@ export interface WidgetStyleOverrides {
   fontScale?: number
 }
 
+export interface WidgetVpnVisibility {
+  enabled: boolean
+  showWhenDisconnected: boolean
+  showWhenConnected: boolean
+}
+
 export interface WidgetProps {
   /** Для quick-server-picker */
   serverIds?: string[]
@@ -86,6 +92,9 @@ export interface WidgetProps {
   /** Для custom-media (пользовательское фото / GIF / видео) */
   mediaPath?: string
   mediaType?: 'image' | 'gif' | 'video'
+  dualModeEnabled?: boolean
+  connectedMediaPath?: string
+  connectedMediaType?: 'image' | 'gif' | 'video'
   objectFit?: 'cover' | 'contain'
 }
 
@@ -106,6 +115,7 @@ export interface WidgetInstance {
   customSubtitle?: string
   style?: WidgetStyleOverrides
   props?: WidgetProps
+  vpnVisibility?: WidgetVpnVisibility
 }
 
 export interface ServerCustomization {
