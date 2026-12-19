@@ -61,7 +61,7 @@ export const TrayPopupApp: React.FC = () => {
   const [exitIp, setExitIp] = useState<IpGeoInfo | null>(null)
   const [zapretStatus, setZapretStatus] = useState<{ installed: boolean; running: boolean } | null>(null)
   const [zapretBusy, setZapretBusy] = useState(false)
-  const [connectBusy, setConnectBusy] = useState(false)
+  const [connectAction, setConnectAction] = useState<'connect' | 'disconnect' | null>(null)
   const [routingBusy, setRoutingBusy] = useState(false)
   const [importBusy, setImportBusy] = useState(false)
   const [importFeedback, setImportFeedback] = useState<ClipboardImportResult | null>(null)
@@ -193,7 +193,7 @@ export const TrayPopupApp: React.FC = () => {
 
   const isConnected = coreStatus.state === 'connected'
   const isTransitioning =
-    connectBusy || coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
+    connectAction !== null || coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
   const routingMode: RoutingMode = config.network?.routingMode ?? 'hybrid'
   const serverFlag =
     activeSrv?.countryCode && activeSrv.countryCode !== 'UN' ? activeSrv.countryCode : undefined
@@ -204,9 +204,10 @@ export const TrayPopupApp: React.FC = () => {
 
   const handleToggleConnect = async (): Promise<void> => {
     if (isTransitioning) return
-    setConnectBusy(true)
+    const action: 'connect' | 'disconnect' = isConnected ? 'disconnect' : 'connect'
+    setConnectAction(action)
     try {
-      if (isConnected) {
+      if (action === 'disconnect') {
         await window.wdsk.core.disconnect()
       } else {
         await window.wdsk.core.connect()
@@ -214,11 +215,16 @@ export const TrayPopupApp: React.FC = () => {
     } catch (err) {
       showFeedback({
         ok: false,
-        message: err instanceof Error ? err.message.slice(0, 88) : 'Ошибка подключения',
+        message:
+          err instanceof Error
+            ? err.message.slice(0, 88)
+            : action === 'disconnect'
+              ? 'Ошибка отключения'
+              : 'Ошибка подключения',
         addedCount: 0
       })
     } finally {
-      setConnectBusy(false)
+      setConnectAction(null)
     }
   }
 
@@ -492,9 +498,11 @@ export const TrayPopupApp: React.FC = () => {
                   )}
                   <span>
                     {isTransitioning
-                      ? coreStatus.state === 'reloading'
-                        ? 'Переключение...'
-                        : 'Подключение...'
+                      ? connectAction === 'disconnect'
+                        ? 'Отключение...'
+                        : coreStatus.state === 'reloading'
+                          ? 'Переключение...'
+                          : 'Подключение...'
                       : isConnected
                         ? 'Отключиться'
                         : 'Подключиться'}
