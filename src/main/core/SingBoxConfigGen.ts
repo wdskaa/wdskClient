@@ -279,9 +279,17 @@ export function generateSingBoxConfig(input: GeneratedSingBoxInput): Record<stri
               'xray.exe',
               'sing-box.exe',
               'winws.exe',
-              'wdskClient.exe',
-              ...directProcessNames
+              'wdskClient.exe'
             ]),
+            outbound: 'direct'
+          }
+        ]
+      : []),
+    // User-configured direct / Zapret apps MUST bypass VPN across ALL inbounds (TUN, System Proxy, Hybrid PAC)
+    ...(directProcessNames.length > 0
+      ? [
+          {
+            process_path_regex: uniqueRegexes(directProcessNames),
             outbound: 'direct'
           }
         ]

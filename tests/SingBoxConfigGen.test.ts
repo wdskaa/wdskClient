@@ -308,4 +308,54 @@ describe('SingBoxConfigGen', () => {
       }
     }
   })
+
+  it('routes direct_zapret apps (e.g. Yandex Music) directly across ALL inbounds including mixed-in even when TUN is off', () => {
+    const cfg = generateSingBoxConfig({
+      config: {
+        ...DEFAULT_CONFIG,
+        mode: 'core',
+        network: { ...DEFAULT_CONFIG.network, routingMode: 'system-proxy', tunEnabled: false },
+        appTunRules: [
+          {
+            id: 'app-ym',
+            processName: 'Яндекс Музыка.exe',
+            displayName: 'Яндекс Музыка',
+            action: 'direct_zapret',
+            enabled: true,
+            preferredServerId: null,
+            autoActivateTun: false
+          }
+        ]
+      },
+      mainServer: MAIN_HY2,
+      gameServer: null,
+      tunActive: false,
+      clashSecret: 'direct-app-secret'
+    })
+
+    const route = cfg.route as { rules: Array<Record<string, unknown>> }
+    const directAppIdx = route.rules.findIndex(
+      (r) =>
+        r.outbound === 'direct' &&
+        r.inbound === undefined &&
+        Array.isArray(r.process_path_regex) &&
+        (r.process_path_regex as string[]).some((rx) => rx.includes('Яндекс Музыка\\.exe'))
+    )
+    const mixedProxyIdx = route.rules.findIndex(
+      (r) => r.outbound === 'proxy-main' && Array.isArray(r.inbound) && (r.inbound as string[]).includes('mixed-in')
+    )
+    expect(directAppIdx).toBeGreaterThan(-1)
+    expect(mixedProxyIdx).toBeGreaterThan(-1)
+    expect(directAppIdx).toBeLessThan(mixedProxyIdx)
+
+    if (fs.existsSync(DEFAULT_SINGBOX_PATH)) {
+      const tmpFile = path.join(os.tmpdir(), `wdsk-test-direct-app-${Date.now()}.json`)
+      fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2), 'utf8')
+      try {
+        execFileSync(DEFAULT_SINGBOX_PATH, ['check', '-c', tmpFile], { windowsHide: true })
+      } finally {
+        fs.unlinkSync(tmpFile)
+      }
+    }
+  })
 })
