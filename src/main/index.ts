@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { app, BrowserWindow, nativeImage, protocol, screen, Tray, net as electronNet } from 'electron'
+import { app, BrowserWindow, nativeImage, protocol, screen, session, Tray, net as electronNet } from 'electron'
 import { pathToFileURL } from 'url'
 import type { PushEventMap } from '../shared/types/ipc'
 import { ConfigStore } from './storage/ConfigStore'
@@ -33,14 +33,17 @@ import {
 } from './hud/GameHudWindowManager'
 import { DEFAULT_GAME_HUD_CONFIG } from '../shared/constants'
 import { registerIpcHandlers } from './ipc/registerHandlers'
+import { configureDefaultSessionSecurity, hardenWindow } from './security/windowHardening'
 import type { HotkeyAction, RoutingMode } from '../shared/types/config'
 
 // Windows Task Manager / Shell grouping & icon consistency
 app.setAppUserModelId('com.wdsk.client')
 
-// Required on Windows when running elevated from a user-profile Desktop folder
-// (prevents Chromium AppContainer sandbox error_code=18 on GPU/Renderer spawn)
-app.commandLine.appendSwitch('no-sandbox')
+// Required on Windows when running elevated (requireAdministrator) from a user-profile folder
+// (prevents Chromium AppContainer sandbox error_code=18 on GPU/Renderer spawn; preload still runs with sandbox: true)
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('no-sandbox')
+}
 
 // RAM-conscious Chromium switches (safe for backdrop-filter, CSS animations & video playback)
 app.commandLine.appendSwitch('num-raster-threads', '2')
@@ -142,10 +145,16 @@ function createWindow(
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false,
       backgroundThrottling: true
     }
+  })
+
+  const rendererHtmlPath = path.join(__dirname, '../renderer/index.html')
+  hardenWindow(win, {
+    rendererUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererHtmlPath
   })
 
   let hideTrimTimer: NodeJS.Timeout | null = null
@@ -256,6 +265,9 @@ app.on('second-instance', () => {
 })
 
 void app.whenReady().then(async () => {
+  configureDefaultSessionSecurity(session.defaultSession, {
+    isDev: Boolean(process.env.ELECTRON_RENDERER_URL)
+  })
   const store = new ConfigStore()
   const logger = new AppLogger(store.getDataDir())
   appLogger = logger

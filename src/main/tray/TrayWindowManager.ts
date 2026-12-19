@@ -1,4 +1,5 @@
 import { BrowserWindow, screen, type Rectangle, type Tray } from 'electron'
+import { hardenWindow } from '../security/windowHardening'
 
 export const TRAY_POPUP_WIDTH = 332 // 308px card + 12px transparent glow/shadow padding on each side
 const MIN_HEIGHT = 180
@@ -91,10 +92,15 @@ export class TrayWindowManager {
         preload: this.preloadPath,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
         spellcheck: false,
         backgroundThrottling: true
       }
+    })
+
+    hardenWindow(win, {
+      rendererUrl: this.rendererUrl,
+      rendererHtmlPath: this.rendererHtmlPath
     })
 
     win.setAlwaysOnTop(true, 'pop-up-menu')

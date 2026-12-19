@@ -1,6 +1,7 @@
 import { BrowserWindow, screen, type Display, type Rectangle } from 'electron'
 import type { AppConfig, GameHudCorner } from '../../shared/types/config'
 import type { GameHudPayload } from '../../shared/types/ipc'
+import { hardenWindow } from '../security/windowHardening'
 
 export const HUD_WIDTH = 384 // 352px card + 16px transparent glow padding on each side
 export const HUD_HEIGHT = 104 // 72px card + 16px transparent glow padding top/bottom
@@ -207,10 +208,15 @@ export class GameHudWindowManager {
         preload: this.preloadPath,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
         spellcheck: false,
         backgroundThrottling: false
       }
+    })
+
+    hardenWindow(win, {
+      rendererUrl: this.rendererUrl,
+      rendererHtmlPath: this.rendererHtmlPath
     })
 
     win.setIgnoreMouseEvents(true, { forward: false })

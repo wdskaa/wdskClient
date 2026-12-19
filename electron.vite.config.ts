@@ -8,6 +8,37 @@ const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8'))
   version: string
 }
 
+const PROD_META_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' wdsk-media: data: blob:",
+  "media-src 'self' wdsk-media: data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' wdsk-media: data: blob:",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'none'"
+].join('; ')
+
+const injectProdCspPlugin = {
+  name: 'wdsk-inject-prod-csp',
+  apply: 'build' as const,
+  transformIndexHtml() {
+    return [
+      {
+        tag: 'meta',
+        attrs: {
+          'http-equiv': 'Content-Security-Policy',
+          content: PROD_META_CSP
+        },
+        injectTo: 'head-prepend' as const
+      }
+    ]
+  }
+}
+
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
@@ -38,6 +69,6 @@ export default defineConfig({
         '@shared': resolve('src/shared')
       }
     },
-    plugins: [react(), tailwindcss()]
+    plugins: [react(), tailwindcss(), injectProdCspPlugin]
   }
 })
