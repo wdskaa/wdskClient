@@ -10,9 +10,12 @@ import { GITHUB_REPO_URL } from '../../shared/updaterUtils'
 import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
 import {
   aiProfileSchema,
+  appConfigPatchSchema,
   appTunRuleSchema,
   coreModeSchema,
   domainRuleSchema,
+  formatZodIssues,
+  importedAppConfigSchema,
   selectServerSchema,
   subscriptionUrlSchema
 } from '../../shared/schemas/configSchema'
@@ -125,7 +128,15 @@ export function registerIpcHandlers(svc: AppServices): void {
   // --- Config ---
   ipcMain.handle('config:get', () => store.getConfig())
 
-  ipcMain.handle('config:patch', async (ev, partial: DeepPartial<AppConfig>) => {
+  ipcMain.handle('config:patch', async (ev, rawPartial: unknown) => {
+    if (typeof rawPartial !== 'object' || rawPartial === null || Array.isArray(rawPartial)) {
+      throw new Error('Ожидался объект настроек для config:patch')
+    }
+    const parsedPatch = appConfigPatchSchema.safeParse(rawPartial)
+    if (!parsedPatch.success) {
+      throw new Error(`Некорректные настройки: ${formatZodIssues(parsedPatch.error)}`)
+    }
+    const partial = parsedPatch.data as DeepPartial<AppConfig>
     const normalizedPartial: DeepPartial<AppConfig> =
       Array.isArray(partial.gameRules)
         ? {
@@ -193,8 +204,17 @@ export function registerIpcHandlers(svc: AppServices): void {
     }
     const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
     if (res.canceled || !res.filePaths[0]) return null
-    const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as AppConfig
-    const replaced = store.replaceConfig(raw)
+    let raw: unknown
+    try {
+      raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8'))
+    } catch {
+      throw new Error('Не удалось прочитать файл конфигурации — повреждённый JSON')
+    }
+    const parsed = importedAppConfigSchema.safeParse(raw)
+    if (!parsed.success) {
+      throw new Error(`Файл конфигурации невалиден: ${formatZodIssues(parsed.error)}`)
+    }
+    const replaced = store.importConfig(parsed.data as DeepPartial<AppConfig>)
     hotkeyManager.sync(replaced.hotkeys)
     emit('config:updated', replaced)
     return replaced
@@ -223,7 +243,12 @@ export function registerIpcHandlers(svc: AppServices): void {
     }
     const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
     if (res.canceled || !res.filePaths[0]) return null
-    const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as unknown
+    let raw: unknown
+    try {
+      raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8'))
+    } catch {
+      throw new Error('Файл темы повреждён или не является корректным JSON')
+    }
     const merged = validateAndMergeThemePreset(raw, store.getConfig())
     const saved = store.replaceConfig(merged)
     emit('config:updated', saved)
