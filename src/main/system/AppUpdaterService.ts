@@ -1,3 +1,4 @@
+import crypto from 'crypto'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -11,10 +12,16 @@ import { formatDisplayVersion } from '../../shared/changelog'
 import {
   GITHUB_LATEST_RELEASE_URL,
   GITHUB_RELEASES_PAGE_URL,
+  MAX_CHECKSUM_FILE_BYTES,
   isAllowedReleasePageUrl,
   isAllowedUpdateUrl,
   isNewerVersion,
+  parseChecksumFile,
+  parseGithubAssetDigest,
+  parseSha256Hex,
+  resolveExpectedSha256,
   sanitizeInstallerFilename,
+  selectChecksumAsset,
   selectWindowsInstallerAsset,
   shouldNotifyDiscoveredUpdate,
   shouldTriggerStaleUpdateCheck,
@@ -92,7 +99,7 @@ try {
 }
 `
 
-interface GithubReleaseApiResponse {
+export interface GithubReleaseApiResponse {
   tag_name?: string
   draft?: boolean
   prerelease?: boolean
@@ -107,6 +114,45 @@ export interface AppUpdaterDeps {
   onUpdateDiscovered?: (latest: UpdateReleaseInfo) => void
   prepareBeforeInstall: () => Promise<void>
   quitForInstall: () => void
+  /** Optional overrides for unit testing */
+  currentVersion?: string
+  tempDir?: string
+  isInstalledCopy?: boolean
+  fetchReleaseJsonFn?: () => Promise<GithubReleaseApiResponse | null>
+  downloadAssetFn?: (
+    url: string,
+    destPartPath: string,
+    expectedSize: number,
+    signal: AbortSignal
+  ) => Promise<void>
+  fetchChecksumTextFn?: (url: string, signal: AbortSignal) => Promise<string>
+  launchInstallerFn?: (installerPath: string) => Promise<void>
+}
+
+/**
+ * Streams a file through SHA-256 without loading it into RAM.
+ */
+export function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+    stream.on('error', reject)
+  })
+}
+
+/**
+ * Constant-time comparison of two 64-character SHA-256 hex strings.
+ */
+export function timingSafeEqualHex(a: string, b: string): boolean {
+  const normA = parseSha256Hex(a)
+  const normB = parseSha256Hex(b)
+  if (!normA || !normB) return false
+  const bufA = Buffer.from(normA, 'hex')
+  const bufB = Buffer.from(normB, 'hex')
+  if (bufA.length !== 32 || bufB.length !== 32) return false
+  return crypto.timingSafeEqual(bufA, bufB)
 }
 
 function isAbortError(err: unknown): boolean {
@@ -158,11 +204,15 @@ export class AppUpdaterService {
   private notifiedVersion: string | null = null
 
   constructor(private readonly deps: AppUpdaterDeps) {
-    this.currentVersion = app.getVersion()
-    this.tempDir = path.join(os.tmpdir(), 'wdskClient-update')
-    const exeDir = path.dirname(app.getPath('exe'))
-    this.isInstalledCopy =
-      app.isPackaged && fs.existsSync(path.join(exeDir, 'Uninstall wdskClient.exe'))
+    this.currentVersion = deps.currentVersion ?? app.getVersion()
+    this.tempDir = deps.tempDir ?? path.join(os.tmpdir(), 'wdskClient-update')
+    if (typeof deps.isInstalledCopy === 'boolean') {
+      this.isInstalledCopy = deps.isInstalledCopy
+    } else {
+      const exeDir = path.dirname(app.getPath('exe'))
+      this.isInstalledCopy =
+        app.isPackaged && fs.existsSync(path.join(exeDir, 'Uninstall wdskClient.exe'))
+    }
 
     this.state = {
       phase: 'idle',
@@ -274,7 +324,9 @@ export class AppUpdaterService {
       }
 
       try {
-        const json = await this.fetchLatestReleaseJson()
+        const json = this.deps.fetchReleaseJsonFn
+          ? await this.deps.fetchReleaseJsonFn()
+          : await this.fetchLatestReleaseJson()
         if (
           this.state.phase === 'downloading' ||
           this.state.phase === 'verifying' ||
@@ -299,7 +351,8 @@ export class AppUpdaterService {
           })
         }
 
-        const asset = selectWindowsInstallerAsset(Array.isArray(json.assets) ? json.assets : [])
+        const assets = Array.isArray(json.assets) ? json.assets : []
+        const asset = selectWindowsInstallerAsset(assets)
         if (!asset) {
           return this.setState({
             phase: isManual() ? 'up-to-date' : 'idle',
@@ -307,6 +360,9 @@ export class AppUpdaterService {
             error: null
           })
         }
+
+        const checksumMatch = selectChecksumAsset(assets, asset.name)
+        const assetDigestSha256 = parseGithubAssetDigest(asset.digest)
 
         const releaseUrl =
           json.html_url && isAllowedReleasePageUrl(json.html_url)
@@ -319,8 +375,13 @@ export class AppUpdaterService {
           publishedAt: json.published_at ?? '',
           releaseUrl,
           assetName: sanitizeInstallerFilename(asset.name),
+          rawAssetName: asset.name,
           assetUrl: asset.browser_download_url,
-          assetSize: asset.size
+          assetSize: asset.size,
+          assetDigestSha256,
+          checksumAssetUrl: checksumMatch?.asset.browser_download_url ?? null,
+          checksumAssetName: checksumMatch?.asset.name ?? null,
+          checksumAssetKind: checksumMatch?.kind ?? null
         }
 
         const shouldNotify = shouldNotifyDiscoveredUpdate(
@@ -381,6 +442,14 @@ export class AppUpdaterService {
       })
       return
     }
+    if (!latest.assetDigestSha256 && !latest.checksumAssetUrl) {
+      this.setState({
+        phase: 'error',
+        error:
+          'Не пройдена проверка целостности SHA-256: в метаданных релиза отсутствует контрольная сумма. Вы можете скачать релиз вручную со страницы GitHub.'
+      })
+      return
+    }
 
     fs.mkdirSync(this.tempDir, { recursive: true })
     const safeName = sanitizeInstallerFilename(latest.assetName)
@@ -409,7 +478,11 @@ export class AppUpdaterService {
     })
 
     try {
-      await this.downloadAssetWithFallback(latest.assetUrl, partPath, latest.assetSize, ac.signal)
+      if (this.deps.downloadAssetFn) {
+        await this.deps.downloadAssetFn(latest.assetUrl, partPath, latest.assetSize, ac.signal)
+      } else {
+        await this.downloadAssetWithFallback(latest.assetUrl, partPath, latest.assetSize, ac.signal)
+      }
 
       if (ac.signal.aborted) {
         throw makeAbortError()
@@ -438,15 +511,80 @@ export class AppUpdaterService {
         throw new Error('Файл не является корректным Windows-установщиком (неверная сигнатура PE).')
       }
 
+      // Fail-closed SHA-256 verification BEFORE rename, prepareBeforeInstall(), and execution
+      let fileSha256: string | null = null
+      const hasChecksumAsset = Boolean(latest.checksumAssetUrl)
+      if (latest.checksumAssetUrl) {
+        let checksumText: string
+        try {
+          checksumText = this.deps.fetchChecksumTextFn
+            ? await this.deps.fetchChecksumTextFn(latest.checksumAssetUrl, ac.signal)
+            : await this.fetchChecksumTextWithFallback(latest.checksumAssetUrl, ac.signal)
+        } catch (err) {
+          if (isAbortError(err) || ac.signal.aborted) throw makeAbortError()
+          throw new Error(
+            'Не удалось загрузить файл контрольных сумм SHA-256. Установка отменена — вы можете скачать релиз вручную со страницы GitHub.'
+          )
+        }
+        fileSha256 = parseChecksumFile(
+          checksumText,
+          latest.rawAssetName ?? latest.assetName,
+          latest.checksumAssetKind ?? 'sums'
+        )
+      }
+
+      if (ac.signal.aborted) {
+        throw makeAbortError()
+      }
+
+      const expected = resolveExpectedSha256({
+        digestSha256: latest.assetDigestSha256 ?? null,
+        fileSha256,
+        hasChecksumAsset
+      })
+      if (!expected.ok) {
+        if (expected.reason === 'conflict') {
+          throw new Error(
+            'Не пройдена проверка целостности SHA-256: контрольные суммы в GitHub и SHA256SUMS.txt не совпадают. Вы можете скачать релиз вручную со страницы GitHub.'
+          )
+        }
+        if (expected.reason === 'checksum_file_invalid') {
+          throw new Error(
+            'Не пройдена проверка целостности SHA-256: файл контрольных сумм повреждён или не содержит хеш для установщика. Вы можете скачать релиз вручную со страницы GitHub.'
+          )
+        }
+        throw new Error(
+          'Не пройдена проверка целостности SHA-256: в метаданных релиза отсутствует контрольная сумма. Вы можете скачать релиз вручную со страницы GitHub.'
+        )
+      }
+
+      const actualSha256 = await computeFileSha256(partPath)
+      if (ac.signal.aborted) {
+        throw makeAbortError()
+      }
+      if (!timingSafeEqualHex(actualSha256, expected.sha256)) {
+        throw new Error(
+          'Не пройдена проверка целостности SHA-256: контрольная сумма скачанного установщика не совпала. Файл удалён — повторите попытку или скачайте релиз вручную со страницы GitHub.'
+        )
+      }
+
       fs.renameSync(partPath, installerPath)
       this.activeAbort = null
 
       this.setState({ phase: 'installing', error: null })
-      await this.launchInstallerAndQuit(installerPath)
+      if (this.deps.launchInstallerFn) {
+        this.stop()
+        await this.deps.prepareBeforeInstall()
+        await this.deps.launchInstallerFn(installerPath)
+        this.deps.quitForInstall()
+      } else {
+        await this.launchInstallerAndQuit(installerPath)
+      }
     } catch (err) {
       this.activeAbort = null
       try {
         if (fs.existsSync(partPath)) fs.unlinkSync(partPath)
+        if (fs.existsSync(installerPath)) fs.unlinkSync(installerPath)
       } catch {
         // ignore cleanup failure
       }
@@ -469,7 +607,10 @@ export class AppUpdaterService {
   }
 
   public cancel(): void {
-    if (this.activeAbort && this.state.phase === 'downloading') {
+    if (
+      this.activeAbort &&
+      (this.state.phase === 'downloading' || this.state.phase === 'verifying')
+    ) {
       this.activeAbort.abort()
     }
   }
@@ -595,6 +736,98 @@ export class AppUpdaterService {
       if (!proxyPort) throw directErr
       return await fetchWithEtag(proxyPort)
     }
+  }
+
+  private async fetchChecksumTextWithFallback(
+    rawUrl: string,
+    signal: AbortSignal
+  ): Promise<string> {
+    if (!isAllowedUpdateUrl(rawUrl)) {
+      throw new Error('Недопустимый URL файла контрольных сумм')
+    }
+    const headers: Record<string, string> = {
+      'User-Agent': `wdskClient/${this.currentVersion}`,
+      Accept: 'text/plain, application/octet-stream, */*',
+      'Cache-Control': 'no-cache'
+    }
+    try {
+      return await this.httpGetBoundedText(rawUrl, headers, null, MAX_CHECKSUM_FILE_BYTES, signal, 0)
+    } catch (directErr) {
+      if (isAbortError(directErr) || signal.aborted) throw directErr
+      const proxyPort = this.deps.getProxyPort()
+      if (!proxyPort) throw directErr
+      return await this.httpGetBoundedText(
+        rawUrl,
+        headers,
+        proxyPort,
+        MAX_CHECKSUM_FILE_BYTES,
+        signal,
+        0
+      )
+    }
+  }
+
+  private async httpGetBoundedText(
+    rawUrl: string,
+    headers: Record<string, string>,
+    proxyPort: number | null,
+    maxBytes: number,
+    signal: AbortSignal,
+    depth: number
+  ): Promise<string> {
+    if (depth > MAX_REDIRECTS) {
+      throw new Error('Слишком много перенаправлений при загрузке файла контрольных сумм')
+    }
+    const res = await this.openHttpsRequest(rawUrl, headers, proxyPort, API_TIMEOUT_MS, signal)
+    const status = res.statusCode ?? 0
+
+    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+      res.resume()
+      const nextUrl = new URL(res.headers.location, rawUrl).toString()
+      if (!isAllowedUpdateUrl(nextUrl)) {
+        throw new Error('Недопустимое перенаправление при загрузке файла контрольных сумм')
+      }
+      return this.httpGetBoundedText(nextUrl, headers, proxyPort, maxBytes, signal, depth + 1)
+    }
+
+    if (status < 200 || status >= 300) {
+      res.resume()
+      throw new Error(`Сервер вернул HTTP ${status} при загрузке контрольных сумм`)
+    }
+
+    return new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = []
+      let total = 0
+      let settled = false
+      const done = (fn: () => void): void => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        fn()
+      }
+      const onAbort = (): void => {
+        res.destroy()
+        done(() => reject(makeAbortError()))
+      }
+      if (signal.aborted) {
+        res.destroy()
+        done(() => reject(makeAbortError()))
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+
+      res.on('data', (chunk: Buffer) => {
+        total += chunk.length
+        if (total > maxBytes) {
+          res.destroy()
+          done(() => reject(new Error('Файл контрольных сумм превышает допустимый размер (64 КБ)')))
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => done(() => resolve(Buffer.concat(chunks).toString('utf8'))))
+      res.on('error', (err) => done(() => reject(err)))
+    })
   }
 
   private async downloadAssetWithFallback(

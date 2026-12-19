@@ -46,6 +46,14 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v2.6.1',
+    subtitle: 'Криптографическая проверка SHA-256 в автообновлении',
+    added: [
+      'Fail-closed проверка целостности (SHA-256) скачиваемого установщика по SHA256SUMS.txt / <name>.sha256 и GitHub asset.digest с потоковым хешированием и сравнением через timingSafeEqual.',
+      'Автогенерация файла контрольных сумм dist/SHA256SUMS.txt при сборке NSIS-установщика (scripts/generate-checksums.mjs).'
+    ]
+  },
+  {
     version: 'v2.6',
     subtitle: 'Усиление безопасности Electron, валидация конфигов и восстановление прокси после краша',
     added: [

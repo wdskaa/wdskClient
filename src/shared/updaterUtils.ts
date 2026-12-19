@@ -2,7 +2,12 @@ export interface GithubReleaseAsset {
   name: string
   browser_download_url: string
   size: number
+  digest?: string | null
 }
+
+export type ChecksumAssetKind = 'sums' | 'single'
+
+export const MAX_CHECKSUM_FILE_BYTES = 65_536
 
 export const GITHUB_REPO_OWNER = 'wdskaa'
 export const GITHUB_REPO_NAME = 'wdskClient'
@@ -128,4 +133,166 @@ export function shouldNotifyDiscoveredUpdate(
 ): boolean {
   if (manual) return false
   return prevNotifiedVersion !== discoveredDisplayVersion
+}
+
+/**
+ * Validates and normalizes a 64-character SHA-256 hex digest (lowercase).
+ */
+export function parseSha256Hex(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const s = raw.trim()
+  return /^[0-9a-f]{64}$/i.test(s) ? s.toLowerCase() : null
+}
+
+/**
+ * Parses GitHub Release asset `digest` field (`"sha256:<64-hex>"`).
+ */
+export function parseGithubAssetDigest(digest: string | null | undefined): string | null {
+  if (typeof digest !== 'string') return null
+  const trimmed = digest.trim()
+  if (!trimmed.toLowerCase().startsWith('sha256:')) return null
+  return parseSha256Hex(trimmed.slice(7))
+}
+
+/**
+ * Finds the checksum asset for a Windows installer in a GitHub Release.
+ * Priority: `<installerName>.sha256` -> `SHA256SUMS.txt` -> `checksums.txt`.
+ */
+export function selectChecksumAsset(
+  assets: GithubReleaseAsset[],
+  rawInstallerName: string
+): { asset: GithubReleaseAsset; kind: ChecksumAssetKind } | null {
+  const valid = assets.filter(
+    (a) =>
+      typeof a.name === 'string' &&
+      typeof a.size === 'number' &&
+      a.size > 0 &&
+      a.size <= MAX_CHECKSUM_FILE_BYTES &&
+      isAllowedUpdateUrl(a.browser_download_url)
+  )
+  const targetSingle = `${rawInstallerName.trim().toLowerCase()}.sha256`
+  const single = valid.find((a) => a.name.trim().toLowerCase() === targetSingle)
+  if (single) return { asset: single, kind: 'single' }
+
+  const shaSums = valid.find((a) => a.name.trim().toLowerCase() === 'sha256sums.txt')
+  if (shaSums) return { asset: shaSums, kind: 'sums' }
+
+  const generic = valid.find((a) => a.name.trim().toLowerCase() === 'checksums.txt')
+  if (generic) return { asset: generic, kind: 'sums' }
+
+  return null
+}
+
+function extractBasename(rawPath: string): string {
+  const cleaned = rawPath.trim().replace(/^\*/, '').replace(/^\.\//, '').replace(/^\.\\/, '')
+  const parts = cleaned.split(/[\\/]/)
+  return (parts[parts.length - 1] ?? '').trim()
+}
+
+function canonicalizeAssetName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '.')
+    .replace(/-v(\d)/g, '-$1')
+}
+
+/**
+ * Linear, ReDoS-safe parser for SHA256SUMS.txt / checksums.txt / `<installer>.sha256`.
+ * Fails closed (returns null) if filename does not match or if conflicting hashes exist.
+ */
+export function parseChecksumFile(
+  content: string,
+  rawInstallerName: string,
+  kind: ChecksumAssetKind
+): string | null {
+  if (typeof content !== 'string' || !content) return null
+  const targetBase = extractBasename(rawInstallerName)
+  if (!targetBase) return null
+  const targetLower = targetBase.toLowerCase()
+  const targetCanonical = canonicalizeAssetName(targetBase)
+
+  const lines = content
+    .replace(/^\uFEFF/, '')
+    .split('\n')
+    .map((l) => l.replace(/\r$/, '').trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'))
+
+  if (lines.length === 0) return null
+
+  // Single-file `.sha256` may contain a bare 64-hex digest on one line
+  if (kind === 'single' && lines.length === 1 && !/\s/.test(lines[0])) {
+    return parseSha256Hex(lines[0])
+  }
+
+  const exactMatches = new Set<string>()
+  const canonicalMatches = new Set<string>()
+
+  for (const line of lines) {
+    let sepIdx = -1
+    for (let i = 0; i < line.length; i++) {
+      const ch = line.charCodeAt(i)
+      if (ch === 32 || ch === 9) {
+        sepIdx = i
+        break
+      }
+    }
+    if (sepIdx !== 64) continue
+    const hash = parseSha256Hex(line.slice(0, 64))
+    if (!hash) continue
+
+    const rest = line.slice(sepIdx).trim()
+    if (!rest) continue
+    const entryBase = extractBasename(rest)
+    if (!entryBase) continue
+
+    if (entryBase.toLowerCase() === targetLower) {
+      exactMatches.add(hash)
+    } else if (canonicalizeAssetName(entryBase) === targetCanonical) {
+      canonicalMatches.add(hash)
+    }
+  }
+
+  if (exactMatches.size > 0) {
+    return exactMatches.size === 1 ? Array.from(exactMatches)[0] : null
+  }
+  if (canonicalMatches.size > 0) {
+    return canonicalMatches.size === 1 ? Array.from(canonicalMatches)[0] : null
+  }
+  return null
+}
+
+export type ResolveExpectedSha256Result =
+  | { ok: true; sha256: string }
+  | { ok: false; reason: 'missing' | 'conflict' | 'checksum_file_invalid' }
+
+/**
+ * Reconciles GitHub Release API `asset.digest` and a checksum file (`SHA256SUMS.txt`).
+ * Fail-closed: requires at least one valid SHA-256, rejects invalid checksum files,
+ * and rejects any conflict when both sources are present.
+ */
+export function resolveExpectedSha256(params: {
+  digestSha256: string | null
+  fileSha256: string | null
+  hasChecksumAsset: boolean
+}): ResolveExpectedSha256Result {
+  const digest = parseSha256Hex(params.digestSha256)
+  const fromFile = parseSha256Hex(params.fileSha256)
+
+  if (params.hasChecksumAsset && !fromFile) {
+    return { ok: false, reason: 'checksum_file_invalid' }
+  }
+  if (digest && fromFile) {
+    if (digest !== fromFile) {
+      return { ok: false, reason: 'conflict' }
+    }
+    return { ok: true, sha256: digest }
+  }
+  if (fromFile) {
+    return { ok: true, sha256: fromFile }
+  }
+  if (digest) {
+    return { ok: true, sha256: digest }
+  }
+  return { ok: false, reason: 'missing' }
 }

@@ -1,6 +1,6 @@
 {
   "name": "wdsk-client",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "description": "wdskClient",
   "main": "./out/main/index.js",
   "author": "wdsk",
@@ -14,7 +14,7 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
     "build:win": "npm run build && electron-builder --win --dir",
-    "build:setup": "npm run build && electron-builder --win nsis"
+    "build:setup": "npm run build && electron-builder --win nsis && node scripts/generate-checksums.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

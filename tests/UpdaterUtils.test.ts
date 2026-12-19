@@ -5,8 +5,13 @@ import {
   isAllowedReleasePageUrl,
   isAllowedUpdateUrl,
   isNewerVersion,
+  parseChecksumFile,
+  parseGithubAssetDigest,
+  parseSha256Hex,
   parseSemverTuple,
+  resolveExpectedSha256,
   sanitizeInstallerFilename,
+  selectChecksumAsset,
   selectWindowsInstallerAsset,
   shouldNotifyDiscoveredUpdate,
   shouldTriggerStaleUpdateCheck
@@ -135,5 +140,76 @@ describe('Auto-Updater pure utilities', () => {
     expect(shouldNotifyDiscoveredUpdate('v1.10', 'v1.10', false)).toBe(false)
     expect(shouldNotifyDiscoveredUpdate('v1.10', 'v1.11', false)).toBe(true)
     expect(shouldNotifyDiscoveredUpdate(null, 'v1.10', true)).toBe(false)
+  })
+
+  it('parses SHA-256 hex digests, GitHub asset.digest, and SHA256SUMS.txt variants safely', () => {
+    const hashA = 'a'.repeat(64)
+    const hashB = 'B'.repeat(64)
+
+    expect(parseSha256Hex(hashB)).toBe('b'.repeat(64))
+    expect(parseSha256Hex('abc')).toBeNull()
+    expect(parseSha256Hex('g'.repeat(64))).toBeNull()
+
+    expect(parseGithubAssetDigest(`sha256:${hashB}`)).toBe('b'.repeat(64))
+    expect(parseGithubAssetDigest(`SHA256:${hashA}`)).toBe(hashA)
+    expect(parseGithubAssetDigest(`md5:${hashA}`)).toBeNull()
+    expect(parseGithubAssetDigest(null)).toBeNull()
+
+    // Multi-file SHA256SUMS.txt with BOM, CRLF, *binary marker, and comments
+    const sums = `\uFEFF# Release checksums\r\n${hashA}  wdskClient-v2.6.1-source.zip\r\n${hashB} *./dist/wdskClient-Setup-v2.6.1.exe\r\n`
+    expect(parseChecksumFile(sums, 'wdskClient-Setup-v2.6.1.exe', 'sums')).toBe('b'.repeat(64))
+    // Canonical match handles Setup-2.6.1.exe vs Setup-v2.6.1.exe
+    expect(parseChecksumFile(`${hashA}  wdskClient-Setup-2.6.1.exe\n`, 'wdskClient-Setup-v2.6.1.exe', 'sums')).toBe(
+      hashA
+    )
+    // Non-matching filename -> null
+    expect(parseChecksumFile(`${hashA}  other-app.exe\n`, 'wdskClient-Setup-v2.6.1.exe', 'sums')).toBeNull()
+    // Bare 64-hex allowed only for single `.sha256` file
+    expect(parseChecksumFile(`${hashA}\n`, 'wdskClient-Setup-v2.6.1.exe', 'single')).toBe(hashA)
+    expect(parseChecksumFile(`${hashA}\n`, 'wdskClient-Setup-v2.6.1.exe', 'sums')).toBeNull()
+    // Conflicting duplicate entries for the same file -> fail-closed null
+    expect(
+      parseChecksumFile(
+        `${hashA}  wdskClient-Setup-v2.6.1.exe\n${hashB}  wdskClient-Setup-v2.6.1.exe\n`,
+        'wdskClient-Setup-v2.6.1.exe',
+        'sums'
+      )
+    ).toBeNull()
+
+    // selectChecksumAsset priority & size/host guard
+    const selected = selectChecksumAsset(
+      [
+        {
+          name: 'SHA256SUMS.txt',
+          browser_download_url: 'https://github.com/wdskaa/wdskClient/releases/download/v2.6.1/SHA256SUMS.txt',
+          size: 120
+        },
+        {
+          name: 'wdskClient-Setup-v2.6.1.exe.sha256',
+          browser_download_url: 'https://github.com/wdskaa/wdskClient/releases/download/v2.6.1/wdskClient-Setup-v2.6.1.exe.sha256',
+          size: 100
+        }
+      ],
+      'wdskClient-Setup-v2.6.1.exe'
+    )
+    expect(selected?.kind).toBe('single')
+
+    // resolveExpectedSha256 reconciliation
+    expect(resolveExpectedSha256({ digestSha256: hashA, fileSha256: hashA, hasChecksumAsset: true })).toEqual({
+      ok: true,
+      sha256: hashA
+    })
+    expect(resolveExpectedSha256({ digestSha256: hashA, fileSha256: hashB, hasChecksumAsset: true })).toEqual({
+      ok: false,
+      reason: 'conflict'
+    })
+    expect(resolveExpectedSha256({ digestSha256: null, fileSha256: null, hasChecksumAsset: false })).toEqual({
+      ok: false,
+      reason: 'missing'
+    })
+    expect(resolveExpectedSha256({ digestSha256: hashA, fileSha256: null, hasChecksumAsset: true })).toEqual({
+      ok: false,
+      reason: 'checksum_file_invalid'
+    })
   })
 })

@@ -114,8 +114,13 @@ export interface UpdateReleaseInfo {
   publishedAt: string
   releaseUrl: string
   assetName: string
+  rawAssetName?: string
   assetUrl: string
   assetSize: number
+  assetDigestSha256?: string | null
+  checksumAssetUrl?: string | null
+  checksumAssetName?: string | null
+  checksumAssetKind?: 'sums' | 'single' | null
 }
 
 export interface UpdateProgress {
