@@ -46,6 +46,13 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v2.6.2',
+    subtitle: 'Исправление маршрутизации приложений «Напрямую / Zapret»',
+    fixed: [
+      'Приложения с правилом «Напрямую / Zapret» (например, Яндекс Музыка и другие Electron/браузерные клиенты) теперь корректно обходят VPN во всех режимах маршрутизации — включая Системный прокси и Гибрид, а не только при активном TUN.'
+    ]
+  },
+  {
     version: 'v2.6.1',
     subtitle: 'Криптографическая проверка SHA-256 в автообновлении',
     added: [

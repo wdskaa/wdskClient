@@ -985,7 +985,7 @@ export function registerIpcHandlers(svc: AppServices): void {
           durationMs: Math.max(hudCfg.durationMs ?? 4200, 5200),
           titleLine: 'wdskClient · Доступно обновление',
           subtitlePrefix: 'Вышла версия',
-          serverName: latest?.displayVersion ?? 'v2.6.1',
+          serverName: latest?.displayVersion ?? 'v2.6.2',
           countryCode: 'UN',
           accentHex: accent.accentHex,
           accentRgb: accent.accentRgb,
