@@ -61,7 +61,7 @@ export class PanicResetService {
     let winInetClean = false
     let envClean = false
     try {
-      const guard = await this.networkGuard.enforceOnce(true)
+      const guard = await this.networkGuard.enforceOnce({ force: true, resetToDirect: true })
       winInetClean = guard.winInetClean
       envClean = guard.envClean
     } catch (err) {

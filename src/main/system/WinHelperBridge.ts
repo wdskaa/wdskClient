@@ -1,6 +1,7 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { normalizeProcessName } from '../../shared/processUtils'
+import type { WinInetRegistryState } from '../network/networkGuardUtils'
 
 const execFileAsync = promisify(execFile)
 
@@ -187,6 +188,75 @@ if ($ok) { 'OK' } else { 'FAIL' }
       return out === 'OK'
     } catch {
       return false
+    }
+  }
+
+  /**
+   * Reads actual Windows WinINet proxy/PAC state from HKCU Internet Settings
+   * and Connections\DefaultConnectionSettings[8] (bit 0x04 = AutoConfig enabled).
+   * Never throws when keys are absent; returns null only if PowerShell/JSON reading fails.
+   */
+  async readWinInetProxyState(): Promise<WinInetRegistryState | null> {
+    const ps = `
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$inet = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
+$props = Get-ItemProperty -Path $inet -ErrorAction SilentlyContinue
+$proxyEnable = $false
+$proxyServer = $null
+$proxyOverride = $null
+$autoConfigUrl = $null
+if ($null -ne $props) {
+  if ($null -ne $props.ProxyEnable) { $proxyEnable = ([int]$props.ProxyEnable) -ne 0 }
+  if ($null -ne $props.ProxyServer -and [string]$props.ProxyServer -ne '') { $proxyServer = [string]$props.ProxyServer }
+  if ($null -ne $props.ProxyOverride -and [string]$props.ProxyOverride -ne '') { $proxyOverride = [string]$props.ProxyOverride }
+  if ($null -ne $props.AutoConfigURL -and [string]$props.AutoConfigURL -ne '') { $autoConfigUrl = [string]$props.AutoConfigURL }
+}
+$connPath = "$inet\\Connections"
+$raw = (Get-ItemProperty -Path $connPath -Name DefaultConnectionSettings -ErrorAction SilentlyContinue).DefaultConnectionSettings
+if ($raw -is [byte[]] -and $raw.Length -ge 9) {
+  $autoConfigEnabled = (([int]$raw[8]) -band 4) -ne 0
+} else {
+  $autoConfigEnabled = [bool]$autoConfigUrl
+}
+[PSCustomObject]@{
+  proxyEnable = $proxyEnable
+  proxyServer = $proxyServer
+  proxyOverride = $proxyOverride
+  autoConfigUrl = $autoConfigUrl
+  autoConfigEnabled = $autoConfigEnabled
+} | ConvertTo-Json -Compress
+`
+    try {
+      const out = await this.runPowerShell(ps, 6000)
+      if (!out) return null
+      const parsed = JSON.parse(out) as Record<string, unknown>
+      if (!parsed || typeof parsed !== 'object') return null
+      const proxyServer =
+        typeof parsed.proxyServer === 'string' && parsed.proxyServer.trim()
+          ? parsed.proxyServer.trim()
+          : null
+      const proxyOverride =
+        typeof parsed.proxyOverride === 'string' && parsed.proxyOverride.trim()
+          ? parsed.proxyOverride.trim()
+          : null
+      const autoConfigUrl =
+        typeof parsed.autoConfigUrl === 'string' && parsed.autoConfigUrl.trim()
+          ? parsed.autoConfigUrl.trim()
+          : null
+      const autoConfigEnabled =
+        typeof parsed.autoConfigEnabled === 'boolean'
+          ? parsed.autoConfigEnabled
+          : Boolean(autoConfigUrl)
+      return {
+        proxyEnable: Boolean(parsed.proxyEnable),
+        proxyServer,
+        proxyOverride,
+        autoConfigUrl,
+        autoConfigEnabled
+      }
+    } catch {
+      return null
     }
   }
 
