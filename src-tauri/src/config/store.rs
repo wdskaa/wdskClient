@@ -160,6 +160,17 @@ impl ConfigStore {
         Ok(())
     }
 
+    pub fn append_speed_history(&self, item: Value) -> std::io::Result<Vec<Value>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("config store lock poisoned"))?;
+        guard.speed_history.insert(0, item);
+        guard.speed_history.truncate(50);
+        atomic_write_json(&self.history_path, &Value::Array(guard.speed_history.clone()))?;
+        Ok(guard.speed_history.clone())
+    }
+
     fn load_or_init_config(data_dir: &Path, config_path: &Path) -> std::io::Result<Value> {
         if !config_path.exists() {
             let fresh = default_config_value(data_dir);

@@ -3,8 +3,8 @@ import { listen } from '@tauri-apps/api/event'
 import type { PushEventMap, WdskApi } from '../../shared/types/ipc'
 import { isTauriRuntime } from './mediaUrl'
 
-function notImplemented2B(feature: string): Promise<never> {
-  return invoke<never>('stage_2b_stub', { feature })
+function notImplementedStage3(feature: string): Promise<never> {
+  return invoke<never>('stage_3_stub', { feature })
 }
 
 export function createTauriWdskApi(): WdskApi {
@@ -14,68 +14,69 @@ export function createTauriWdskApi(): WdskApi {
       patch: (partial) => invoke('config_patch', { partial }),
       exportToFile: () => invoke('config_export'),
       importFromFile: () => invoke('config_import'),
-      exportTheme: () => notImplemented2B('config:exportTheme'),
-      importTheme: () => notImplemented2B('config:importTheme'),
+      exportTheme: () => invoke('config_export_theme'),
+      importTheme: () => invoke('config_import_theme'),
       pickMediaFile: (kind) => invoke('config_pick_media', { kind }),
       setAutoStart: (enabled) => invoke('config_set_auto_start', { enabled }),
       openDataDir: () => invoke('config_open_data_dir')
     },
     core: {
-      connect: () => notImplemented2B('core:connect'),
+      connect: () => invoke('core_connect'),
       disconnect: () => invoke('core_disconnect'),
-      setMode: () => notImplemented2B('core:setMode'),
-      setRoutingMode: () => notImplemented2B('core:setRoutingMode'),
-      selectServer: () => notImplemented2B('core:selectServer'),
+      setMode: (mode) => invoke('core_set_mode', { mode }),
+      setRoutingMode: (mode) => invoke('core_set_routing_mode', { mode }),
+      selectServer: (serverId, role) => invoke('core_select_server', { serverId, role }),
       getStatus: () => invoke('core_get_status'),
-      launchHappMinimized: () => notImplemented2B('core:launchHapp')
+      launchHappMinimized: () => invoke('core_launch_happ')
     },
     servers: {
       list: () => invoke('servers_list'),
-      addSubscription: () => notImplemented2B('servers:addSubscription'),
-      upsertJsonServer: () => notImplemented2B('servers:upsertJsonServer'),
-      deleteServer: () => notImplemented2B('servers:deleteServer'),
-      removeSubscription: () => notImplemented2B('servers:removeSubscription'),
-      refreshSubscriptions: () => notImplemented2B('servers:refreshSubscriptions'),
-      autoTestAll: () => notImplemented2B('servers:autoTestAll'),
-      cancelAutoTest: () => Promise.resolve()
+      addSubscription: (url, customName) =>
+        invoke('servers_add_subscription', { url, customName }),
+      upsertJsonServer: (payload) => invoke('servers_upsert_json', { payload }),
+      deleteServer: (id) => invoke('servers_delete', { id }),
+      removeSubscription: (id) => invoke('servers_remove_subscription', { id }),
+      refreshSubscriptions: (id) => invoke('servers_refresh_subscriptions', { id }),
+      autoTestAll: () => invoke('servers_auto_test_all'),
+      cancelAutoTest: () => invoke('servers_cancel_auto_test')
     },
     routing: {
-      upsertDomainRule: () => notImplemented2B('routing:upsertDomainRule'),
-      deleteDomainRule: () => notImplemented2B('routing:deleteDomainRule'),
-      upsertAppRule: () => notImplemented2B('routing:upsertAppRule'),
-      deleteAppRule: () => notImplemented2B('routing:deleteAppRule'),
-      forceSyncAll: () => notImplemented2B('routing:forceSyncAll'),
-      getLiveConnections: () => Promise.resolve([]),
-      probeDomain: () => notImplemented2B('routing:probeDomain'),
-      probeApp: () => notImplemented2B('routing:probeApp')
+      upsertDomainRule: (rule) => invoke('routing_upsert_domain_rule', { rule }),
+      deleteDomainRule: (id) => invoke('routing_delete_domain_rule', { id }),
+      upsertAppRule: (rule) => invoke('routing_upsert_app_rule', { rule }),
+      deleteAppRule: (id) => invoke('routing_delete_app_rule', { id }),
+      forceSyncAll: () => invoke('routing_force_sync_all'),
+      getLiveConnections: () => invoke('routing_get_live_connections'),
+      probeDomain: (payload) => invoke('routing_probe_domain', { payload }),
+      probeApp: (payload) => invoke('routing_probe_app', { payload })
     },
     speedtest: {
-      runFull: () => notImplemented2B('speedtest:runFull'),
-      cancel: () => Promise.resolve(),
+      runFull: (options) => invoke('speedtest_run_full', { options }),
+      cancel: () => invoke('speedtest_cancel'),
       getHistory: () => invoke('speedtest_history'),
       clearHistory: () => invoke('speedtest_clear_history')
     },
     extras: {
-      checkZapretHealth: () => notImplemented2B('extras:checkZapretHealth'),
+      checkZapretHealth: () => invoke('extras_zapret_health'),
       getZapretServiceStatus: () => invoke('extras_zapret_service_status'),
       toggleZapretService: () => invoke('extras_zapret_toggle_service'),
-      detectOrPickZapretDir: () => notImplemented2B('extras:detectOrPickZapretDir'),
-      runZapretDoctor: () => notImplemented2B('extras:runZapretDoctor'),
-      cancelZapretDoctor: () => Promise.resolve(),
-      rollbackZapret: () => notImplemented2B('extras:rollbackZapret'),
+      detectOrPickZapretDir: (mode) => invoke('extras_detect_or_pick_zapret_dir', { mode }),
+      runZapretDoctor: (applyBest) => invoke('extras_run_zapret_doctor', { applyBest }),
+      cancelZapretDoctor: () => invoke('extras_cancel_zapret_doctor'),
+      rollbackZapret: () => invoke('extras_rollback_zapret'),
       enforceWinGuardNow: () => invoke('extras_guard_now'),
       panicResetNetwork: () => invoke('extras_panic_reset'),
-      launchAiApp: () => notImplemented2B('extras:launchAiApp')
+      launchAiApp: (profileId) => invoke('extras_launch_ai_app', { profileId })
     },
     hotkeys: {
       getStatus: () => invoke('hotkeys_get_status'),
-      setRecordingPaused: () => Promise.resolve(),
-      resetDefaults: () => notImplemented2B('hotkeys:resetDefaults')
+      setRecordingPaused: (paused) => invoke('hotkeys_set_recording_paused', { paused }),
+      resetDefaults: () => invoke('hotkeys_reset_defaults')
     },
     diagnostics: {
       getReport: () => invoke('diagnostics_run_check'),
       runCheck: () => invoke('diagnostics_run_check'),
-      openBinDir: () => notImplemented2B('diagnostics:openBinDir'),
+      openBinDir: () => invoke('diagnostics_open_bin_dir'),
       openLogs: () => invoke('diagnostics_open_logs')
     },
     window: {
@@ -93,17 +94,19 @@ export function createTauriWdskApi(): WdskApi {
       }
     },
     tray: {
+      // STAGE_3: lazy #tray popup window controls
       hide: () => undefined,
       resize: () => undefined,
       openTab: () => Promise.resolve(),
-      importClipboard: () => notImplemented2B('tray:importClipboard'),
+      importClipboard: () => invoke('tray_import_clipboard'),
       copyText: (text) => {
         void invoke('tray_copy_text', { text }).catch(() => undefined)
       },
       getLastTelemetry: () => invoke('tray_get_last_telemetry')
     },
     hud: {
-      test: () => notImplemented2B('hud:test'),
+      // STAGE_3: lazy #hud window with WS_EX_NOACTIVATE
+      test: () => notImplementedStage3('hud:test'),
       ready: () => undefined
     },
     theme: {
@@ -114,7 +117,8 @@ export function createTauriWdskApi(): WdskApi {
     updater: {
       getState: () => invoke('updater_get_state'),
       check: () => invoke('updater_get_state'),
-      downloadAndInstall: () => notImplemented2B('updater:downloadAndInstall'),
+      // STAGE_3: tauri-plugin-updater (Ed25519) + NSIS
+      downloadAndInstall: () => notImplementedStage3('updater:downloadAndInstall'),
       cancel: () => Promise.resolve(),
       openReleasePage: () => invoke('updater_open_release_page'),
       openRepoPage: () => invoke('updater_open_repo_page')

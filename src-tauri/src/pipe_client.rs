@@ -13,6 +13,16 @@ use wdsk_protocol::rpc::{
 };
 use wdsk_protocol::{PIPE_NAME, PROTOCOL_VERSION};
 
+/// Non-blocking lifecycle events emitted by `PipeClient` reader loop.
+#[derive(Debug, Clone)]
+pub enum PipeLifecycleEvent {
+    Welcome {
+        core_status: CoreStatusDto,
+        clash_secret: Option<String>,
+    },
+    Push(ServicePushEvent),
+}
+
 struct PendingCall {
     id: u64,
     method: RpcMethod,
@@ -54,6 +64,18 @@ impl PipeClient {
     where
         F: Fn(ServicePushEvent) + Send + Sync + 'static,
     {
+        Self::start_with_lifecycle(pipe_name, move |ev| match ev {
+            PipeLifecycleEvent::Welcome { core_status, .. } => {
+                on_event(ServicePushEvent::CoreState(core_status));
+            }
+            PipeLifecycleEvent::Push(push) => on_event(push),
+        })
+    }
+
+    pub fn start_with_lifecycle<F>(pipe_name: String, on_lifecycle: F) -> Arc<Self>
+    where
+        F: Fn(PipeLifecycleEvent) + Send + Sync + 'static,
+    {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = Arc::new(Self {
             pipe_name: pipe_name.clone(),
@@ -70,7 +92,7 @@ impl PipeClient {
         });
 
         let bg_client = Arc::clone(&client);
-        let cb: Arc<dyn Fn(ServicePushEvent) + Send + Sync> = Arc::new(on_event);
+        let cb: Arc<dyn Fn(PipeLifecycleEvent) + Send + Sync> = Arc::new(on_lifecycle);
         tauri::async_runtime::spawn(async move {
             bg_client.connection_loop(shutdown_rx, cb).await;
         });
@@ -156,7 +178,7 @@ impl PipeClient {
     async fn connection_loop(
         &self,
         mut shutdown_rx: watch::Receiver<bool>,
-        on_event: Arc<dyn Fn(ServicePushEvent) + Send + Sync>,
+        on_event: Arc<dyn Fn(PipeLifecycleEvent) + Send + Sync>,
     ) {
         let mut backoff_ms = 250u64;
 
@@ -210,7 +232,7 @@ impl PipeClient {
         &self,
         mut pipe: NamedPipeClient,
         shutdown_rx: &mut watch::Receiver<bool>,
-        on_event: &Arc<dyn Fn(ServicePushEvent) + Send + Sync>,
+        on_event: &Arc<dyn Fn(PipeLifecycleEvent) + Send + Sync>,
     ) -> Result<(), String> {
         // 1) Handshake: send Hello -> await Welcome
         write_frame(
@@ -259,10 +281,13 @@ impl PipeClient {
                     guard.service_available = true;
                     guard.service_version = Some(service_version);
                     guard.core_status = core_status.clone();
-                    guard.clash_secret = clash_secret;
+                    guard.clash_secret = clash_secret.clone();
                 }
                 self.connected.store(true, Ordering::SeqCst);
-                on_event(ServicePushEvent::CoreState(core_status));
+                on_event(PipeLifecycleEvent::Welcome {
+                    core_status,
+                    clash_secret,
+                });
             }
             other => {
                 return Err(format!("expected Welcome frame, got {other:?}"));
@@ -324,7 +349,7 @@ impl PipeClient {
                                     guard.core_status = st.clone();
                                 }
                             }
-                            on_event(event);
+                            on_event(PipeLifecycleEvent::Push(event));
                         }
                         Ok(Some(_)) => {
                             warn!("Ignoring unexpected envelope from wdsk-service");

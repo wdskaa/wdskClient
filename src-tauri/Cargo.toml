@@ -14,16 +14,24 @@ name = "wdskClient"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
+futures-util = "0.3"
 percent-encoding = "2"
+rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "stream", "gzip"] }
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.10"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite = "0.26"
+tokio-util = "0.7"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url = "2"
@@ -33,6 +41,3 @@ winreg.workspace = true
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-
-[dev-dependencies]
-rand.workspace = true

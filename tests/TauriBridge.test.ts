@@ -56,4 +56,30 @@ describe('tauriBridge & mediaUrl', () => {
 
     expect(unlistenSpy).toHaveBeenCalledTimes(1)
   })
+
+  it('routes Stage 2B methods to real Tauri commands and leaves only Stage 3 stubs', async () => {
+    invokeMock.mockResolvedValue({})
+    const api = createTauriWdskApi()
+
+    await api.core.connect()
+    expect(invokeMock).toHaveBeenLastCalledWith('core_connect')
+
+    await api.core.selectServer('srv-1', 'main')
+    expect(invokeMock).toHaveBeenLastCalledWith('core_select_server', {
+      serverId: 'srv-1',
+      role: 'main'
+    })
+
+    await api.routing.forceSyncAll()
+    expect(invokeMock).toHaveBeenLastCalledWith('routing_force_sync_all')
+
+    await api.servers.addSubscription('https://example.com/sub', 'MySub')
+    expect(invokeMock).toHaveBeenLastCalledWith('servers_add_subscription', {
+      url: 'https://example.com/sub',
+      customName: 'MySub'
+    })
+
+    await api.hud.test()
+    expect(invokeMock).toHaveBeenLastCalledWith('stage_3_stub', { feature: 'hud:test' })
+  })
 })
