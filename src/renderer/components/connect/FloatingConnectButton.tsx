@@ -4,7 +4,7 @@ import { DEFAULT_ANIMATION_CONFIG } from '../../../shared/animationPresets'
 import type { ConnectButtonShape } from '../../../shared/types/config'
 import type { ConnectionState } from '../../../shared/types/telemetry'
 import { useAppStore } from '../../store/useAppStore'
-import { toMediaUrl } from '../layout/WallpaperLayer'
+import { toMediaUrl } from '../../api/mediaUrl'
 import { extractImageDominantRgb } from '../../services/imageColorExtractor'
 
 export const BUTTON_SHAPES: Record<Exclude<ConnectButtonShape, 'custom'>, { label: string; path: string }> = {

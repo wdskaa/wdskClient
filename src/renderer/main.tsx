@@ -1,6 +1,9 @@
 import React, { Suspense, lazy } from 'react'
 import ReactDOM from 'react-dom/client'
 import './styles/globals.css'
+import { installTauriWdskBridge } from './api/tauriBridge'
+
+installTauriWdskBridge()
 
 const isTray = window.location.hash === '#tray'
 const isHud = window.location.hash === '#hud'

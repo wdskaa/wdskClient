@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Film, Image as ImageIcon } from 'lucide-react'
 import type { WidgetInstance } from '../../../shared/types/layout'
 import { detectWallpaperType, getFileBasename } from '../../services/mediaHistory'
-import { toMediaUrl } from './WallpaperLayer'
+import { toMediaUrl } from '../../api/mediaUrl'
 import { GlassCard } from '../common/GlassCard'
 import { useWidgetVisibility } from './WidgetVisibilityContext'
 

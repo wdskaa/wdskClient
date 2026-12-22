@@ -34,6 +34,7 @@ yarn-debug.log*
 .code-review-graph/
 .agent/rules/project-memory.md
 target/
+out-tauri/
 *.tmp
 *.bak
 *.swp

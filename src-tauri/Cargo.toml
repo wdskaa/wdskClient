@@ -1,0 +1,38 @@
+[package]
+name = "wdsk-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "wdsk_client_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wdskClient"
+path = "src/main.rs"
+
+[dependencies]
+percent-encoding = "2"
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url = "2"
+wdsk-protocol = { path = "../crates/wdsk-protocol" }
+windows.workspace = true
+winreg.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+rand.workspace = true

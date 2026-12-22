@@ -39,12 +39,59 @@ pub fn default_zapret_backup_dir() -> PathBuf {
 }
 
 /// Returns `<install_dir>\bin` resolved strictly from `std::env::current_exe()`.
+/// In debug builds only (`#[cfg(debug_assertions)]`), falls back to `WDSK_DEV_CORES_DIR`
+/// or the repository's `resources\bin` directory when `<exe_dir>\bin` does not contain the cores.
 pub fn default_bin_dir() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let parent = exe
         .parent()
         .ok_or_else(|| std::io::Error::other("cannot resolve service install directory"))?;
-    Ok(parent.join("bin"))
+
+    #[cfg(debug_assertions)]
+    {
+        Ok(resolve_debug_bin_dir(
+            parent,
+            std::env::var("WDSK_DEV_CORES_DIR").ok().as_deref(),
+        ))
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        Ok(parent.join("bin"))
+    }
+}
+
+#[cfg(debug_assertions)]
+fn resolve_debug_bin_dir(exe_dir: &Path, env_override: Option<&str>) -> PathBuf {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    let install_bin = exe_dir.join("bin");
+    if install_bin.join("sing-box.exe").is_file() {
+        return install_bin;
+    }
+
+    for ancestor in exe_dir.ancestors().take(6) {
+        let candidate = ancestor.join("resources").join("bin");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+
+    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("resources")
+        .join("bin");
+    if manifest_candidate.is_dir() {
+        return manifest_candidate;
+    }
+
+    install_bin
 }
 
 /// Verifies that neither `path` nor any of its existing ancestors is a reparse point
@@ -253,5 +300,20 @@ mod tests {
 
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_bin_dir_resolves_env_override_and_repo_resources_fallback() {
+        let custom = resolve_debug_bin_dir(Path::new(r"C:\nonexistent\target\debug"), Some(r"D:\custom\cores"));
+        assert_eq!(custom, PathBuf::from(r"D:\custom\cores"));
+
+        let fallback = resolve_debug_bin_dir(Path::new(r"C:\nonexistent\target\debug"), None);
+        assert!(
+            fallback.ends_with(Path::new("resources").join("bin")),
+            "expected resources\\bin fallback, got {}",
+            fallback.display()
+        );
+        assert!(fallback.join("sing-box.exe").is_file());
     }
 }

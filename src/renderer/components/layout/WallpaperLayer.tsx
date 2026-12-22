@@ -2,10 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { WallpaperType } from '../../../shared/types/config'
 import { useAppStore } from '../../store/useAppStore'
 import { ambilightEngine, applyAccentVars, hexToRgb } from '../../services/ambilightEngine'
+import { toMediaUrl } from '../../api/mediaUrl'
 
-export function toMediaUrl(localPath: string): string {
-  return `wdsk-media://local?path=${encodeURIComponent(localPath)}`
-}
+export { toMediaUrl }
 
 interface MediaSlot {
   type: WallpaperType
