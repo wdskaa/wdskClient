@@ -1,0 +1,30 @@
+[package]
+name = "wdsk-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "wdsk_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wdsk-service"
+path = "src/main.rs"
+
+[dependencies]
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wdsk-protocol = { path = "../wdsk-protocol" }
+windows.workspace = true
+windows-service.workspace = true
+winreg.workspace = true
+
+[build-dependencies]
+winres.workspace = true

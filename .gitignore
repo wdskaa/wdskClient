@@ -33,6 +33,7 @@ yarn-debug.log*
 .cache/
 .code-review-graph/
 .agent/rules/project-memory.md
+target/
 *.tmp
 *.bak
 *.swp
