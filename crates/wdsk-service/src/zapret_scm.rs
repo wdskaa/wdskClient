@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -132,6 +132,11 @@ impl ZapretManager {
                 detected_root_dir: None,
                 error: Some(format!("Служба «{svc_name}» не установлена в Windows")),
             });
+        }
+        if before.detected_root_dir.is_none() {
+            return Err(format!(
+                "Служба «{svc_name}» не относится к Zapret (winws.exe)"
+            ));
         }
 
         let op_res = if before.running {
@@ -302,7 +307,7 @@ impl ZapretManager {
             .await
             .ok()?
             .ok()?;
-        if !st.installed || !st.running {
+        if !st.installed || !st.running || st.detected_root_dir.is_none() {
             return None;
         }
         self.cancel_test();
@@ -365,36 +370,65 @@ fn split_bin_path_exe_and_args(raw: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Validates a service `BINARY_PATH_NAME` string and returns `(root_dir, winws_exe_path)`
+/// after checking absolute drive path, exact `winws.exe` filename, no reparse points, and file existence.
+fn verify_winws_bin_path(raw_bin_path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let (exe_path, root_dir) = extract_zapret_exe_and_root(raw_bin_path)
+        .ok_or_else(|| "service does not point to a valid winws.exe installation".to_string())?;
+    ensure_no_reparse_points(&root_dir).map_err(|e| e.to_string())?;
+    ensure_no_reparse_points(&exe_path).map_err(|e| e.to_string())?;
+    if !exe_path.is_file() {
+        return Err(format!("winws.exe not found at {}", exe_path.display()));
+    }
+    Ok((root_dir, exe_path))
+}
+
 /// Verifies that `service_name` exists in SCM, its current `BINARY_PATH_NAME` points to `winws.exe`,
 /// and neither the root dir nor `winws.exe` uses reparse points.
 fn verify_existing_zapret_service(service_name: &str) -> Result<(PathBuf, PathBuf, String), String> {
     let Some((_, Some(bin_path))) = scm_query_service(service_name)? else {
         return Err(format!("service '{service_name}' not found"));
     };
-    let root_dir = extract_zapret_root_from_bin_path(&bin_path)
-        .ok_or_else(|| "service does not point to a valid winws.exe installation".to_string())?;
-    ensure_no_reparse_points(&root_dir).map_err(|e| e.to_string())?;
-    let winws_exe = root_dir.join("bin").join("winws.exe");
-    ensure_no_reparse_points(&winws_exe).map_err(|e| e.to_string())?;
-    if !winws_exe.is_file() {
-        return Err(format!("winws.exe not found at {}", winws_exe.display()));
-    }
+    let (root_dir, winws_exe) = verify_winws_bin_path(&bin_path)?;
     Ok((root_dir, winws_exe, bin_path))
 }
 
-/// Extracts the Zapret root directory from a Windows service `BINARY_PATH_NAME` pointing to `winws.exe`.
-pub fn extract_zapret_root_from_bin_path(raw_bin_path: &str) -> Option<PathBuf> {
-    let trimmed = raw_bin_path.trim();
-    let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest.find('"')?;
-        &rest[..end]
-    } else {
-        trimmed.split_whitespace().next()?
-    };
-    if !exe_str.to_ascii_lowercase().ends_with("winws.exe") {
+/// Extracts `(winws_exe_path, zapret_root_dir)` from a Windows service `BINARY_PATH_NAME`.
+/// Enforces:
+/// - non-empty, no NUL, no UNC (`\\` / `//`), no `..` traversal
+/// - absolute path with drive prefix (e.g. `C:\...`)
+/// - exact filename `winws.exe` (case-insensitive)
+/// - root directory and `winws.exe` file exist on disk
+fn extract_zapret_exe_and_root(raw_bin_path: &str) -> Option<(PathBuf, PathBuf)> {
+    let (exe_str, _) = split_bin_path_exe_and_args(raw_bin_path)?;
+    if exe_str.is_empty()
+        || exe_str.contains('\0')
+        || exe_str.starts_with(r"\\")
+        || exe_str.starts_with("//")
+    {
         return None;
     }
     let exe_path = Path::new(exe_str);
+    if !exe_path.is_absolute() {
+        return None;
+    }
+    let mut components = exe_path.components();
+    if !matches!(components.next(), Some(Component::Prefix(_))) {
+        return None;
+    }
+    if exe_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let is_winws = exe_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("winws.exe"));
+    if !is_winws {
+        return None;
+    }
     let bin_dir = exe_path.parent()?;
     let is_bin = bin_dir
         .file_name()
@@ -402,11 +436,16 @@ pub fn extract_zapret_root_from_bin_path(raw_bin_path: &str) -> Option<PathBuf> 
         .map(|s| s.eq_ignore_ascii_case("bin"))
         .unwrap_or(false);
     let root = if is_bin { bin_dir.parent()? } else { bin_dir };
-    if root.exists() {
-        Some(root.to_path_buf())
+    if root.exists() && exe_path.is_file() {
+        Some((exe_path.to_path_buf(), root.to_path_buf()))
     } else {
         None
     }
+}
+
+/// Extracts the Zapret root directory from a Windows service `BINARY_PATH_NAME` pointing to `winws.exe`.
+pub fn extract_zapret_root_from_bin_path(raw_bin_path: &str) -> Option<PathBuf> {
+    extract_zapret_exe_and_root(raw_bin_path).map(|(_, root)| root)
 }
 
 /// Declaratively parses a Zapret `general*.bat` file WITHOUT executing `cmd.exe`.
@@ -611,6 +650,49 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     result
 }
 
+/// Queries `lpBinaryPathName` via `QueryServiceConfigW` on an already-opened `SC_HANDLE`.
+unsafe fn query_service_bin_path_on_handle(svc: SC_HANDLE) -> Option<String> {
+    let mut cfg_needed = 0u32;
+    let _ = QueryServiceConfigW(svc, None, 0, &mut cfg_needed);
+    let min_cfg = std::mem::size_of::<QUERY_SERVICE_CONFIGW>();
+    if (cfg_needed as usize) < min_cfg {
+        return None;
+    }
+    let word_len = (cfg_needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; word_len];
+    let byte_len = (buf.len() * std::mem::size_of::<usize>()) as u32;
+    if QueryServiceConfigW(
+        svc,
+        Some(buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
+        byte_len,
+        &mut cfg_needed,
+    )
+    .is_ok()
+    {
+        let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+        if !cfg.lpBinaryPathName.is_null() {
+            cfg.lpBinaryPathName.to_string().ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Verifies on the ALREADY-OPENED `SC_HANDLE` that the service's `lpBinaryPathName`
+/// points to an allowed, non-reparse `winws.exe` binary. Eliminates arbitrary-service
+/// start/stop/reconfig and TOCTOU windows.
+unsafe fn verify_winws_on_open_handle(svc: SC_HANDLE, service_name: &str) -> Result<(), String> {
+    let bin_path = query_service_bin_path_on_handle(svc).ok_or_else(|| {
+        format!("cannot query lpBinaryPathName for service '{service_name}'")
+    })?;
+    verify_winws_bin_path(&bin_path).map_err(|e| {
+        format!("refusing SCM operation on non-zapret service '{service_name}': {e}")
+    })?;
+    Ok(())
+}
+
 /// Queries service existence, running state, and `BINARY_PATH_NAME` via Win32 SCM.
 fn scm_query_service(service_name: &str) -> Result<Option<(bool, Option<String>)>, String> {
     unsafe {
@@ -637,34 +719,7 @@ fn scm_query_service(service_name: &str) -> Result<Option<(bool, Option<String>)
         QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(ssp_bytes), &mut needed)
             .map_err(|e| format!("QueryServiceStatusEx failed: {e}"))?;
         let running = ssp.dwCurrentState == SERVICE_RUNNING;
-
-        let mut cfg_needed = 0u32;
-        let _ = QueryServiceConfigW(svc, None, 0, &mut cfg_needed);
-        let min_cfg = std::mem::size_of::<QUERY_SERVICE_CONFIGW>();
-        let bin_path = if (cfg_needed as usize) >= min_cfg {
-            let word_len = (cfg_needed as usize).div_ceil(std::mem::size_of::<usize>());
-            let mut buf = vec![0usize; word_len];
-            let byte_len = (buf.len() * std::mem::size_of::<usize>()) as u32;
-            if QueryServiceConfigW(
-                svc,
-                Some(buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
-                byte_len,
-                &mut cfg_needed,
-            )
-            .is_ok()
-            {
-                let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
-                if !cfg.lpBinaryPathName.is_null() {
-                    cfg.lpBinaryPathName.to_string().ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let bin_path = query_service_bin_path_on_handle(svc);
 
         Ok(Some((running, bin_path)))
     }
@@ -681,11 +736,12 @@ async fn scm_start_service(service_name: &str) -> Result<(), String> {
         let svc = OpenServiceW(
             scm,
             PCWSTR(name_wide.as_ptr()),
-            SERVICE_START | SERVICE_QUERY_STATUS,
+            SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
         )
         .map_err(|e| format!("OpenServiceW failed: {e}"))?;
         let _svc_guard = ScHandleGuard(svc);
 
+        verify_winws_on_open_handle(svc, &svc_name)?;
         StartServiceW(svc, None).map_err(|e| format!("StartServiceW failed: {e}"))?;
         Ok::<(), String>(())
     })
@@ -712,11 +768,12 @@ async fn scm_stop_service(service_name: &str) -> Result<(), String> {
         let svc = OpenServiceW(
             scm,
             PCWSTR(name_wide.as_ptr()),
-            SERVICE_STOP | SERVICE_QUERY_STATUS,
+            SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
         )
         .map_err(|e| format!("OpenServiceW failed: {e}"))?;
         let _svc_guard = ScHandleGuard(svc);
 
+        verify_winws_on_open_handle(svc, &svc_name)?;
         let mut status = SERVICE_STATUS::default();
         let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
         Ok::<(), String>(())
@@ -765,9 +822,15 @@ fn scm_change_bin_path(service_name: &str, bin_path: &str) -> Result<(), String>
         let _scm_guard = ScHandleGuard(scm);
 
         let name_wide = to_wide_null(std::ffi::OsStr::new(service_name));
-        let svc = OpenServiceW(scm, PCWSTR(name_wide.as_ptr()), SERVICE_CHANGE_CONFIG)
-            .map_err(|e| format!("OpenServiceW failed: {e}"))?;
+        let svc = OpenServiceW(
+            scm,
+            PCWSTR(name_wide.as_ptr()),
+            SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG,
+        )
+        .map_err(|e| format!("OpenServiceW failed: {e}"))?;
         let _svc_guard = ScHandleGuard(svc);
+
+        verify_winws_on_open_handle(svc, service_name)?;
 
         let bin_wide = to_wide_null(std::ffi::OsStr::new(bin_path));
         ChangeServiceConfigW(
@@ -838,5 +901,55 @@ start "zapret" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443 ^
 
         let unknown_flag = r#"winws.exe --wf-tcp=443 --exec-hook=evil.exe"#;
         assert!(parse_zapret_bat_content(unknown_flag, root, "49152-65535").is_err());
+    }
+
+    #[test]
+    fn extract_zapret_root_enforces_exact_winws_exe_and_absolute_drive_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wdsk_zapret_binpath_test_{}",
+            std::process::id()
+        ));
+        let bin_dir = tmp.join("bin");
+        let _ = std::fs::create_dir_all(&bin_dir);
+        let winws = bin_dir.join("winws.exe");
+        let evil_winws = bin_dir.join("evilwinws.exe");
+        std::fs::write(&winws, b"stub").unwrap();
+        std::fs::write(&evil_winws, b"stub").unwrap();
+
+        let valid_cmd = format!("\"{}\" --wf-tcp=80,443", winws.display());
+        assert_eq!(
+            extract_zapret_root_from_bin_path(&valid_cmd).as_deref(),
+            Some(tmp.as_path())
+        );
+
+        let evil_cmd = format!("\"{}\" --wf-tcp=80", evil_winws.display());
+        assert!(extract_zapret_root_from_bin_path(&evil_cmd).is_none());
+
+        assert!(extract_zapret_root_from_bin_path(r"winws.exe --wf-tcp=80").is_none());
+        assert!(extract_zapret_root_from_bin_path(r"\bin\winws.exe --wf-tcp=80").is_none());
+        assert!(
+            extract_zapret_root_from_bin_path(r"\\server\share\bin\winws.exe --wf-tcp=80")
+                .is_none()
+        );
+        assert!(
+            extract_zapret_root_from_bin_path(r"C:\Windows\System32\svchost.exe -k netsvcs")
+                .is_none()
+        );
+        let traversal = format!(r#""{}\..\bin\winws.exe" --wf-tcp=80"#, bin_dir.display());
+        assert!(extract_zapret_root_from_bin_path(&traversal).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn toggle_and_restart_reject_non_zapret_windows_service() {
+        let mgr = ZapretManager::new(None, false);
+        // EventLog is a standard Windows service (svchost.exe), never winws.exe
+        let toggle_res = mgr.toggle_service("EventLog").await;
+        assert!(
+            toggle_res.is_err(),
+            "toggle_service must reject non-winws Windows service, got {toggle_res:?}"
+        );
+        assert_eq!(mgr.restart_if_running("EventLog").await, None);
     }
 }

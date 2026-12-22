@@ -10,7 +10,9 @@ use wdsk_protocol::framing::{read_frame, write_frame};
 use wdsk_protocol::rpc::{PipeEnvelope, RpcMethod, RpcValue};
 use wdsk_protocol::{MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use wdsk_service::core_manager::CoreManager;
-use wdsk_service::pipe_server::{run_pipe_server, PipeServerConfig, ServiceContext};
+use wdsk_service::pipe_server::{
+    current_process_user_sid, run_pipe_server, PipeServerConfig, ServiceContext,
+};
 use wdsk_service::zapret_scm::ZapretManager;
 
 fn unique_pipe_name(tag: &str) -> String {
@@ -51,6 +53,7 @@ async fn pipe_happy_path_oversized_reject_and_reconnect() {
         pipe_name: pipe_name.clone(),
         allowed_client_exe: current_exe,
         apply_sddl: true,
+        allowed_client_sid: None,
         require_interactive_session: false,
     };
     let ctx = build_test_context("happy");
@@ -194,6 +197,7 @@ async fn pipe_rejects_unauthorized_client_before_read() {
         // Intentionally mismatch our test runner binary
         allowed_client_exe: PathBuf::from(r"C:\Windows\System32\notepad.exe"),
         apply_sddl: true,
+        allowed_client_sid: None,
         require_interactive_session: false,
     };
     let ctx = build_test_context("unauth");
@@ -222,4 +226,78 @@ async fn pipe_rejects_unauthorized_client_before_read() {
     let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle)
         .await
         .expect("server must shut down cleanly");
+}
+
+#[tokio::test]
+async fn pipe_enforces_client_sid_binding() {
+    let current_exe = std::env::current_exe().unwrap();
+    let my_sid = current_process_user_sid().expect("must resolve current process user SID");
+
+    // 1) Mismatched allowed_client_sid -> rejected before Welcome
+    {
+        let pipe_name = unique_pipe_name("sid_reject");
+        let cfg = PipeServerConfig {
+            pipe_name: pipe_name.clone(),
+            allowed_client_exe: current_exe.clone(),
+            apply_sddl: true,
+            allowed_client_sid: Some("S-1-5-21-0-0-0-9999".to_string()),
+            require_interactive_session: false,
+        };
+        let ctx = build_test_context("sid_reject");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv_handle = tokio::spawn(run_pipe_server(cfg, Arc::clone(&ctx), shutdown_rx));
+
+        let mut client = connect_with_retry(&pipe_name).await;
+        let _ = write_frame(
+            &mut client,
+            &PipeEnvelope::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "3.0.1-test".to_string(),
+            },
+        )
+        .await;
+        let reply = read_frame::<_, PipeEnvelope>(&mut client).await;
+        assert!(
+            matches!(reply, Ok(None) | Err(_)),
+            "mismatched SID must be rejected before Welcome, got {reply:?}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle)
+            .await
+            .expect("server must shut down cleanly");
+    }
+
+    // 2) Exact matching allowed_client_sid -> Welcome + Ping succeeds
+    {
+        let pipe_name = unique_pipe_name("sid_allow");
+        let cfg = PipeServerConfig {
+            pipe_name: pipe_name.clone(),
+            allowed_client_exe: current_exe,
+            apply_sddl: true,
+            allowed_client_sid: Some(my_sid),
+            require_interactive_session: false,
+        };
+        let ctx = build_test_context("sid_allow");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv_handle = tokio::spawn(run_pipe_server(cfg, Arc::clone(&ctx), shutdown_rx));
+
+        let mut client = connect_with_retry(&pipe_name).await;
+        write_frame(
+            &mut client,
+            &PipeEnvelope::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "3.0.1-test".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let welcome: PipeEnvelope = read_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(welcome, PipeEnvelope::Welcome { .. }));
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle)
+            .await
+            .expect("server must shut down cleanly");
+    }
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -22,6 +23,60 @@ use crate::pipe_client::PipeClient;
 use crate::system::game_autoswitch::{GameAutoSwitchController, GameSwitchAction};
 use crate::system::process_watcher::{ProcessKind, ProcessPollSnapshot, ProcessStateEvent, ProcessWatcher};
 
+const ROUTING_RELOAD_DEBOUNCE_MS: u64 = 900;
+
+/// Coalesces rapid bursts of routing rule toggles into at most one deferred core reload.
+#[derive(Default)]
+pub struct RoutingReloadCoalescer {
+    seq: AtomicU64,
+}
+
+impl RoutingReloadCoalescer {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn bump(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_latest(&self, token: u64) -> bool {
+        self.seq.load(Ordering::SeqCst) == token
+    }
+}
+
+/// Computes a deterministic canonical fingerprint for a `CoreStartSpec`.
+/// Strips `selector.default` fields (which are mutated at runtime via Clash API Hot-Swap)
+/// so unchanged routing edits after a Hot-Swap never trigger an unnecessary core restart.
+pub fn compute_core_spec_fingerprint(spec: &CoreStartSpec) -> String {
+    let mut normalized_sb = spec.singbox_config.clone();
+    if let Some(outbounds) = normalized_sb
+        .get_mut("outbounds")
+        .and_then(|v| v.as_array_mut())
+    {
+        for ob in outbounds {
+            if ob.get("type").and_then(|v| v.as_str()) == Some("selector") {
+                if let Some(obj) = ob.as_object_mut() {
+                    obj.remove("default");
+                }
+            }
+        }
+    }
+    json!({
+        "mode": spec.mode,
+        "tun_active": spec.tun_active,
+        "tun_stack": spec.tun_stack,
+        "mixed_port": spec.mixed_port,
+        "clash_api_port": spec.clash_api_port,
+        "singbox_config": normalized_sb,
+        "xray_config": spec.xray_config,
+        "xray_bridge_ports": spec.xray_bridge_ports,
+    })
+    .to_string()
+}
+
 #[derive(Default)]
 struct RuntimeOverlay {
     mounted_server_ids: HashSet<String>,
@@ -29,6 +84,7 @@ struct RuntimeOverlay {
     effective_game_server_id: Option<String>,
     active_xray_ports: HashMap<String, u16>,
     active_routing_mode: String,
+    active_spec_fingerprint: Option<String>,
 }
 
 /// Central Stage 2B VPN lifecycle orchestrator.
@@ -36,6 +92,7 @@ struct RuntimeOverlay {
 pub struct VpnOrchestrator {
     op_lock: AsyncMutex<()>,
     overlay: StdMutex<RuntimeOverlay>,
+    reload_coalescer: RoutingReloadCoalescer,
     store: Arc<ConfigStore>,
     pipe: Arc<PipeClient>,
     guard: Arc<NetworkGuardService>,
@@ -61,6 +118,7 @@ impl VpnOrchestrator {
         Self {
             op_lock: AsyncMutex::new(()),
             overlay: StdMutex::new(RuntimeOverlay::default()),
+            reload_coalescer: RoutingReloadCoalescer::new(),
             store,
             pipe,
             guard,
@@ -224,6 +282,7 @@ impl VpnOrchestrator {
             xray_config: generated.xray_config,
             xray_bridge_ports: generated.xray_bridge_ports,
         };
+        let spec_fp = compute_core_spec_fingerprint(&spec);
 
         // Start PAC HTTP server and sync PAC + Zapret user list before enforcing WinINet
         let _ = self.routing_sync.start_pac_server().await;
@@ -251,6 +310,7 @@ impl VpnOrchestrator {
             ov.effective_game_server_id = game_id;
             ov.active_xray_ports = generated.xray_port_map;
             ov.active_routing_mode = routing_mode.clone();
+            ov.active_spec_fingerprint = Some(spec_fp);
         }
 
         // Enforce WinINet NetworkGuard + Chrome policies (if takeover)
@@ -294,11 +354,13 @@ impl VpnOrchestrator {
             CoreStatusDto::default()
         };
 
+        self.reload_coalescer.bump();
         if let Ok(mut ov) = self.overlay.lock() {
             ov.mounted_server_ids.clear();
             ov.effective_main_server_id = None;
             ov.effective_game_server_id = None;
             ov.active_xray_ports.clear();
+            ov.active_spec_fingerprint = None;
         }
 
         let cfg = self.store.get_config();
@@ -614,8 +676,187 @@ impl VpnOrchestrator {
         }
     }
 
+    /// Builds the effective `CoreStartSpec` for current config/servers and returns its fingerprint
+    /// without starting or restarting the core.
+    fn preview_current_spec_fingerprint(&self, force_tun: Option<bool>) -> String {
+        let cfg = self.store.get_config();
+        let servers = self.store.get_servers();
+        let mode = if cfg.get("mode").and_then(|v| v.as_str()).unwrap_or("core") == "happ-bridge" {
+            CoreModeDto::HappBridge
+        } else {
+            CoreModeDto::Core
+        };
+        let routing_mode = cfg
+            .pointer("/network/routingMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hybrid");
+        let tun_enabled = cfg
+            .pointer("/network/tunEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tun_active = force_tun.unwrap_or_else(|| {
+            routing_mode == "tun" || tun_enabled || self.process_watcher.is_app_or_game_active()
+        });
+        let tun_stack = match cfg
+            .pointer("/network/tunStack")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mixed")
+        {
+            "system" => TunStackDto::System,
+            "gvisor" => TunStackDto::Gvisor,
+            _ => TunStackDto::Mixed,
+        };
+        let mixed_port = cfg
+            .pointer("/network/mixedPort")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(12080);
+        let clash_api_port = cfg
+            .pointer("/network/clashApiPort")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(19090);
+        let main_id = cfg
+            .get("activeMainServerId")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let game_id = cfg
+            .get("defaultGameServerId")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let main_server = main_id.as_deref().and_then(|id| {
+            servers
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+        });
+        let game_server = game_id.as_deref().and_then(|id| {
+            servers
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+        });
+        let existing_xray = self
+            .overlay
+            .lock()
+            .map(|g| g.active_xray_ports.clone())
+            .unwrap_or_default();
+
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server,
+            game_server,
+            all_servers: &servers,
+            tun_active,
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port,
+            clash_api_port,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &existing_xray,
+        });
+
+        let spec = CoreStartSpec {
+            mode,
+            tun_active,
+            tun_stack,
+            mixed_port,
+            clash_api_port,
+            active_main_server_id: main_id,
+            active_game_server_id: game_id,
+            singbox_config: generated.singbox_config,
+            xray_config: generated.xray_config,
+            xray_bridge_ports: generated.xray_bridge_ports,
+        };
+        compute_core_spec_fingerprint(&spec)
+    }
+
+    /// Reloads the running core ONLY if the effective generated `CoreStartSpec` actually differs
+    /// from the currently running fingerprint. Returns `Ok(true)` if reloaded, `Ok(false)` if skipped.
+    pub async fn reload_if_spec_changed(&self, force_tun: Option<bool>) -> Result<bool, String> {
+        let _guard = self.op_lock.lock().await;
+        self.reload_if_spec_changed_locked(force_tun).await
+    }
+
+    async fn reload_if_spec_changed_locked(&self, force_tun: Option<bool>) -> Result<bool, String> {
+        let st = self.pipe.cached_core_status();
+        if !matches!(st.state, CoreStateDto::Connected | CoreStateDto::Reloading) {
+            return Ok(false);
+        }
+        let next_fp = self.preview_current_spec_fingerprint(force_tun);
+        let unchanged = self
+            .overlay
+            .lock()
+            .ok()
+            .and_then(|ov| ov.active_spec_fingerprint.clone())
+            .is_some_and(|cur| cur == next_fp);
+        if unchanged {
+            info!("Skipping sing-box reload: effective core config is unchanged");
+            return Ok(false);
+        }
+        self.connect_or_reload_locked(force_tun).await?;
+        Ok(true)
+    }
+
+    /// Applies domain-rule edits immediately to PAC, Zapret user list, NetworkGuard, and Chrome policies,
+    /// then schedules a coalesced/debounced (~900ms) core reload so rapid toggles ("on -> off")
+    /// coalesce into 0 restarts if the effective core config returns to its running fingerprint.
+    pub async fn sync_domain_rules_change(self: &Arc<Self>) -> Value {
+        let (pac_ok, zapret_ok, chrome_ok, is_connected) = {
+            let _guard = self.op_lock.lock().await;
+            let cfg = self.store.get_config();
+            let st = self.pipe.cached_core_status();
+            let is_connected = matches!(st.state, CoreStateDto::Connected | CoreStateDto::Reloading);
+            let mixed_port = if is_connected && st.mixed_port > 0 {
+                st.mixed_port
+            } else {
+                cfg.pointer("/network/mixedPort")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(12080) as u16
+            };
+
+            let _ = self.routing_sync.start_pac_server().await;
+            let pac_ok = self.routing_sync.sync_zen_pac(&cfg, mixed_port, false);
+            let zapret_ok = self.routing_sync.sync_zapret_user_list(&cfg);
+            self.enforce_network_guard(&cfg, is_connected, mixed_port, false)
+                .await;
+            let chrome_ok = self
+                .sync_chrome_policies_if_takeover(&cfg, is_connected, mixed_port)
+                .await;
+            (pac_ok, zapret_ok, chrome_ok, is_connected)
+        };
+
+        if is_connected {
+            let token = self.reload_coalescer.bump();
+            let orch = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ROUTING_RELOAD_DEBOUNCE_MS)).await;
+                if !orch.reload_coalescer.is_latest(token) {
+                    return;
+                }
+                let _guard = orch.op_lock.lock().await;
+                if !orch.reload_coalescer.is_latest(token) {
+                    return;
+                }
+                if let Err(err) = orch.reload_if_spec_changed_locked(None).await {
+                    warn!("Debounced routing core reload failed: {err}");
+                }
+            });
+        }
+
+        json!({
+            "pac": pac_ok,
+            "singBox": true,
+            "zapretList": zapret_ok,
+            "chromePolicy": chrome_ok
+        })
+    }
+
     pub async fn force_sync_all(&self) -> Value {
         let _guard = self.op_lock.lock().await;
+        self.reload_coalescer.bump();
         let cfg = self.store.get_config();
         let st = self.pipe.cached_core_status();
         let is_connected = matches!(st.state, CoreStateDto::Connected | CoreStateDto::Reloading);
@@ -628,7 +869,7 @@ impl VpnOrchestrator {
         };
 
         let _ = self.routing_sync.start_pac_server().await;
-        let pac_ok = self.routing_sync.sync_zen_pac(&cfg, mixed_port, true);
+        let pac_ok = self.routing_sync.sync_zen_pac(&cfg, mixed_port, false);
         let zapret_ok = self.routing_sync.sync_zapret_user_list(&cfg);
         self.enforce_network_guard(&cfg, is_connected, mixed_port, true)
             .await;
@@ -638,7 +879,7 @@ impl VpnOrchestrator {
 
         let mut singbox_ok = true;
         if is_connected {
-            singbox_ok = self.connect_or_reload_locked(None).await.is_ok();
+            singbox_ok = self.reload_if_spec_changed_locked(None).await.is_ok();
         }
 
         json!({
@@ -798,4 +1039,136 @@ pub fn status_to_frontend_json(st: &CoreStatusDto, happ_alive: bool) -> Value {
         "startedAt": st.started_at,
         "error": st.error
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::config::sanitizer::default_config_value;
+
+    use super::*;
+
+    fn make_spec_for_config(cfg: &Value, servers: &[Value], tun_active: bool) -> CoreStartSpec {
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: cfg,
+            main_server: servers.first(),
+            game_server: servers.get(1),
+            all_servers: servers,
+            tun_active,
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &HashMap::new(),
+        });
+        CoreStartSpec {
+            mode: CoreModeDto::Core,
+            tun_active,
+            tun_stack: TunStackDto::Mixed,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            active_main_server_id: cfg
+                .get("activeMainServerId")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            active_game_server_id: None,
+            singbox_config: generated.singbox_config,
+            xray_config: generated.xray_config,
+            xray_bridge_ports: generated.xray_bridge_ports,
+        }
+    }
+
+    #[test]
+    fn spec_fingerprint_unchanged_for_disabled_or_zapret_only_rule_and_hot_swap_default() {
+        let servers = vec![
+            json!({
+                "id": "srv-1",
+                "name": "NL-1",
+                "outboundSpec": { "type": "socks", "server": "1.2.3.4", "server_port": 1080 }
+            }),
+            json!({
+                "id": "srv-2",
+                "name": "DE-2",
+                "outboundSpec": { "type": "socks", "server": "5.6.7.8", "server_port": 1080 }
+            }),
+        ];
+
+        let mut base_cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        base_cfg["activeMainServerId"] = json!("srv-1");
+        base_cfg["domainRules"] = json!([
+            {
+                "id": "r1",
+                "pattern": "youtube.com",
+                "matchType": "domain_suffix",
+                "action": "direct_zapret",
+                "enabled": true,
+                "syncToZapret": false
+            }
+        ]);
+        let fp_base = compute_core_spec_fingerprint(&make_spec_for_config(&base_cfg, &servers, false));
+
+        // 1) Toggling syncToZapret does NOT alter sing-box config -> identical fingerprint (0 restarts)
+        let mut zapret_sync_cfg = base_cfg.clone();
+        zapret_sync_cfg["domainRules"][0]["syncToZapret"] = json!(true);
+        assert_eq!(
+            fp_base,
+            compute_core_spec_fingerprint(&make_spec_for_config(&zapret_sync_cfg, &servers, false))
+        );
+
+        // 2) Adding a disabled rule does NOT alter sing-box config -> identical fingerprint
+        let mut disabled_rule_cfg = base_cfg.clone();
+        disabled_rule_cfg["domainRules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": "r2",
+                "pattern": "example.org",
+                "matchType": "domain_suffix",
+                "action": "vpn",
+                "enabled": false
+            }));
+        assert_eq!(
+            fp_base,
+            compute_core_spec_fingerprint(&make_spec_for_config(&disabled_rule_cfg, &servers, false))
+        );
+
+        // 3) Switching selector.default (Hot-Swap) does NOT trigger a false-positive full reload
+        let mut swapped_spec = make_spec_for_config(&base_cfg, &servers, false);
+        if let Some(obs) = swapped_spec
+            .singbox_config
+            .get_mut("outbounds")
+            .and_then(|v| v.as_array_mut())
+        {
+            for ob in obs {
+                if ob.get("type").and_then(|v| v.as_str()) == Some("selector") {
+                    ob["default"] = json!("node-srv-2");
+                }
+            }
+        }
+        assert_eq!(fp_base, compute_core_spec_fingerprint(&swapped_spec));
+
+        // 4) Actually changing an enabled domain rule (direct_zapret -> vpn) MUST change fingerprint
+        let mut changed_cfg = base_cfg.clone();
+        changed_cfg["domainRules"][0]["action"] = json!("vpn");
+        assert_ne!(
+            fp_base,
+            compute_core_spec_fingerprint(&make_spec_for_config(&changed_cfg, &servers, false))
+        );
+    }
+
+    #[test]
+    fn reload_coalescer_coalesces_rapid_toggles_to_latest_token() {
+        let coalescer = RoutingReloadCoalescer::new();
+        let t1 = coalescer.bump();
+        assert!(coalescer.is_latest(t1));
+
+        // Rapid second toggle ("on -> off") supersedes t1
+        let t2 = coalescer.bump();
+        assert!(!coalescer.is_latest(t1));
+        assert!(coalescer.is_latest(t2));
+    }
 }

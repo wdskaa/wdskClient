@@ -60,14 +60,13 @@ fs.writeFileSync(sumsPath, sumsLine, { encoding: 'utf8' })
 const notesText = [
   `## wdskClient ${shortTag}`,
   '',
-  'Полный переход на **Rust + Tauri v2 + системную службу `wdsk-service`**.',
+  'Релиз безопасности и стабильности для **wdskClient v3** (Rust + Tauri v2 + `wdsk-service`).',
   '',
   '### Что нового',
-  '- **Разделение привилегий и песочница WebView2:** UI работает от обычного пользователя (`Elevation: No`), а привилегированные операции (`sing-box`, `xray`, WinTUN, `SetTcpEntry`, Zapret SCM) вынесены в службу `wdsk-service` (Session 0, `JobObject`).',
-  '- **Экономия ОЗУ в трее (`0` процессов `msedgewebview2.exe` в простое):** выгрузка главного окна через 3.5с после сворачивания с бесшовным восстановлением координат и вкладки; ленивые `#tray` и `#hud` с `WS_EX_NOACTIVATE`.',
-  '- **Подписанное автообновление Ed25519 (minisign):** fail-closed проверка подписи до остановки ядра и запуска per-machine NSIS.',
-  '- **Бесшовный апгрейд поверх `v2.6.x`:** автоматическое удаление старой копии в `%LOCALAPPDATA%\\Programs\\wdskClient` и `wdskClientAutoStart` с 100% сохранением `%APPDATA%\\wdskClient`.',
-  '- **Исправления:** Live Ambilight и автосинхрон цвета HUD на кастомных обоях (`crossOrigin` + allowlisted CORS), убрана 16px тёмная полоса справа от обоев.',
+  '- **Авторизация Named Pipe (`wdsk-service`):** проверка токена, SID, уровня целостности (`Medium+`), запрет AppContainer/системных SID и требование членства в `BUILTIN\\Administrators` (с поддержкой UAC split-token) или `BUILTIN\\Network Configuration Operators`.',
+  '- **Валидация Zapret SCM:** все операции запуска, остановки, переключения и изменения конфигурации службы проверяют `lpBinaryPathName` через `QueryServiceConfigW` на открытом `SC_HANDLE`, допуская только валидный `winws.exe`.',
+  '- **Автозапуск после миграции `v2.6.x → v3.0+`:** идемпотентная синхронизация `HKCU\\...\\Run` при запуске клиента и импорте конфигурации.',
+  '- **Стабильность соединений при правке правил маршрутизации:** пропуск рестарта `sing-box` при неизменном конфиге ядра, debounce/coalescing (900 мс) для быстрых переключений тумблеров и пропуск лишней перезаписи PAC/Zapret.',
   '',
   '### Контрольная сумма (SHA-256)',
   '```text',
@@ -89,7 +88,7 @@ if (fs.existsSync(rawSigPath)) {
 
   const latestJson = {
     version,
-    notes: `wdskClient ${shortTag} — Rust + Tauri v2 + wdsk-service`,
+    notes: `wdskClient ${shortTag} — Security hardening & stability`,
     pub_date: new Date().toISOString(),
     platforms: {
       'windows-x86_64': {

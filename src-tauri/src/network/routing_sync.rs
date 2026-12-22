@@ -576,19 +576,24 @@ impl RoutingSyncService {
             .filter(|s| !s.trim().is_empty())
         {
             let target = Path::new(pac_path);
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = format!("{}.{}.tmp", pac_path, std::process::id());
-            // Strictly UTF-8 WITHOUT BOM
-            if std::fs::write(&tmp, content.as_bytes()).is_ok() {
-                if std::fs::rename(&tmp, target).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                    warn!("Failed to atomically replace PAC file {}", pac_path);
+            let unchanged = std::fs::read_to_string(target)
+                .ok()
+                .is_some_and(|existing| existing == content);
+            if !unchanged {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = format!("{}.{}.tmp", pac_path, std::process::id());
+                // Strictly UTF-8 WITHOUT BOM
+                if std::fs::write(&tmp, content.as_bytes()).is_ok() {
+                    if std::fs::rename(&tmp, target).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                        warn!("Failed to atomically replace PAC file {}", pac_path);
+                        return false;
+                    }
+                } else {
                     return false;
                 }
-            } else {
-                return false;
             }
         }
 
@@ -604,9 +609,10 @@ impl RoutingSyncService {
             return false;
         };
 
+        let existing_raw = std::fs::read_to_string(list_path).ok();
         let mut seen = HashSet::new();
         let mut lines = Vec::new();
-        if let Ok(existing) = std::fs::read_to_string(list_path) {
+        if let Some(ref existing) = existing_raw {
             for line in existing.lines() {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
@@ -635,14 +641,17 @@ impl RoutingSyncService {
         }
 
         let target = Path::new(list_path);
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let body = if lines.is_empty() {
             String::new()
         } else {
             format!("{}\n", lines.join("\n"))
         };
+        if existing_raw.as_deref() == Some(body.as_str()) {
+            return true;
+        }
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         std::fs::write(target, body.as_bytes()).is_ok()
     }
 }
@@ -709,5 +718,40 @@ mod tests {
         assert_eq!(r404.status(), 404);
 
         svc.stop_pac_server();
+    }
+
+    #[test]
+    fn sync_zapret_user_list_skips_rewrite_when_unchanged() {
+        let svc = RoutingSyncService::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "wdsk_zapret_list_test_{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let cfg = json!({
+            "zapret": { "userListPath": tmp.display().to_string() },
+            "domainRules": [
+                {
+                    "pattern": "youtube.com",
+                    "matchType": "domain_suffix",
+                    "action": "direct_zapret",
+                    "enabled": true,
+                    "syncToZapret": true
+                }
+            ]
+        });
+
+        assert!(svc.sync_zapret_user_list(&cfg));
+        let content1 = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(content1, "youtube.com\n");
+
+        // Second sync with identical content must succeed without altering the file
+        let meta1 = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert!(svc.sync_zapret_user_list(&cfg));
+        let meta2 = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        assert_eq!(meta1, meta2);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

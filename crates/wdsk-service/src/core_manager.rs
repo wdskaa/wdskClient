@@ -24,6 +24,34 @@ struct RunningCore {
     _job: JobObject,
     xray_child: Option<Child>,
     tun_active: bool,
+    spec_fingerprint: String,
+}
+
+fn compute_service_spec_fingerprint(spec: &CoreStartSpec) -> String {
+    let mut normalized_sb = spec.singbox_config.clone();
+    if let Some(outbounds) = normalized_sb
+        .get_mut("outbounds")
+        .and_then(|v| v.as_array_mut())
+    {
+        for ob in outbounds {
+            if ob.get("type").and_then(|v| v.as_str()) == Some("selector") {
+                if let Some(obj) = ob.as_object_mut() {
+                    obj.remove("default");
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "mode": spec.mode,
+        "tun_active": spec.tun_active,
+        "tun_stack": spec.tun_stack,
+        "mixed_port": spec.mixed_port,
+        "clash_api_port": spec.clash_api_port,
+        "singbox_config": normalized_sb,
+        "xray_config": spec.xray_config,
+        "xray_bridge_ports": spec.xray_bridge_ports,
+    })
+    .to_string()
 }
 
 struct SharedState {
@@ -126,6 +154,24 @@ impl CoreManager {
             return Err("mixed_port and clash_api_port must be >= 1".to_string());
         }
         let _guard = self.op_lock.lock().await;
+        let spec_fp = compute_service_spec_fingerprint(&spec);
+
+        // Skip full restart if an identical core configuration is already running and healthy.
+        {
+            let running_guard = self.running.lock().await;
+            if let Some(ref active) = *running_guard {
+                let cur_status = self.get_status();
+                if active.spec_fingerprint == spec_fp
+                    && cur_status.state == CoreStateDto::Connected
+                {
+                    if let Some(secret) = self.get_clash_secret() {
+                        info!("CoreManager::start skipped: running core already matches spec");
+                        return Ok((cur_status, secret));
+                    }
+                }
+            }
+        }
+
         self.clear_logs();
 
         prepare_secure_dir(&self.runtime_dir, self.restrict_runtime_acl)
@@ -163,7 +209,14 @@ impl CoreManager {
         inject_clash_api_settings(&mut first_attempt_cfg, spec.clash_api_port, &clash_secret);
 
         let attempt1 = self
-            .try_launch_once(&singbox_bin, &spec, &first_attempt_cfg, &clash_secret, my_gen)
+            .try_launch_once(
+                &singbox_bin,
+                &spec,
+                &first_attempt_cfg,
+                &clash_secret,
+                my_gen,
+                spec_fp.clone(),
+            )
             .await;
 
         match attempt1 {
@@ -192,6 +245,7 @@ impl CoreManager {
                             &fallback_cfg,
                             &clash_secret,
                             fallback_gen,
+                            spec_fp.clone(),
                         )
                         .await
                     {
@@ -263,6 +317,7 @@ impl CoreManager {
         singbox_cfg: &Value,
         clash_secret: &str,
         my_gen: u64,
+        spec_fingerprint: String,
     ) -> Result<RunningCore, String> {
         if spec.tun_active {
             let _ = tokio::task::spawn_blocking(cleanup_ghost_wintun_adapters).await;
@@ -385,6 +440,7 @@ impl CoreManager {
             _job: job,
             xray_child,
             tun_active: spec.tun_active,
+            spec_fingerprint,
         })
     }
 

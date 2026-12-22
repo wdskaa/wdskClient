@@ -46,6 +46,18 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.0.1',
+    subtitle: 'Усиление безопасности Named Pipe, Zapret SCM и автозапуск после миграции',
+    changed: [
+      'Авторизация Named Pipe службы wdsk-service усилена проверкой токена, SID, уровня целостности (Medium+), запретом AppContainer/сервисных SID и членством в группах BUILTIN\\Administrators (с поддержкой UAC split-token) или BUILTIN\\Network Configuration Operators.',
+      'Все операции управления службой Zapret (включая переключение и аварийный перезапуск) теперь проверяют lpBinaryPathName через QueryServiceConfigW непосредственно на открытом SC_HANDLE, разрешая только валидный winws.exe.'
+    ],
+    fixed: [
+      'Добавлена идемпотентная синхронизация автозапуска (HKCU\\...\\Run) при старте клиента и импорте конфигурации — автозапуск больше не сбрасывается после миграции с Electron v2.6.x.',
+      'Исправлен лишний разрыв сторонних TCP-соединений при переключении правил маршрутизации: добавлена дедупликация конфига ядра по слепку (пропуск рестарта sing-box при неизменном конфиге), debounce/coalescing быстрых переключений (900 мс) и пропуск лишней перезаписи PAC/Zapret.'
+    ]
+  },
+  {
     version: 'v3.0',
     subtitle: 'Полный переход на Rust + Tauri v2 + системную службу wdsk-service',
     added: [

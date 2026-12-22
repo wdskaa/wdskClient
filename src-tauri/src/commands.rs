@@ -147,6 +147,13 @@ pub async fn config_import(
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid JSON file: {e}"))?;
     let updated = state.store.import_config(parsed)?;
+    let auto_start = updated
+        .get("autoStartMinimized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if let Err(err) = crate::system::autostart::sync_user_autostart_on_boot(auto_start) {
+        tracing::warn!("Failed to sync user autostart after config import: {err}");
+    }
     let _ = app.emit("config:updated", &updated);
     Ok(Some(updated))
 }
@@ -780,7 +787,7 @@ pub async fn routing_upsert_domain_rule(
         .store
         .patch_config(json!({ "domainRules": rules }))?;
     let _ = app.emit("config:updated", &updated);
-    let _ = state.orchestrator.force_sync_all().await;
+    let _ = state.orchestrator.sync_domain_rules_change().await;
     Ok(updated["domainRules"].clone())
 }
 
@@ -804,7 +811,7 @@ pub async fn routing_delete_domain_rule(
         .store
         .patch_config(json!({ "domainRules": rules }))?;
     let _ = app.emit("config:updated", &updated);
-    let _ = state.orchestrator.force_sync_all().await;
+    let _ = state.orchestrator.sync_domain_rules_change().await;
     Ok(updated["domainRules"].clone())
 }
 
@@ -842,6 +849,10 @@ pub async fn routing_upsert_app_rule(
         obj.insert("processName".into(), json!(norm_proc));
     }
 
+    let rule_enabled = rule
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     if let Some(pos) = rules
         .iter()
         .position(|r| r.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
@@ -861,8 +872,12 @@ pub async fn routing_upsert_app_rule(
 
     let st = state.pipe.cached_core_status();
     if st.state == CoreStateDto::Connected {
-        let _ = state.orchestrator.connect_or_reload(None).await;
-        if state.pipe.is_service_available() {
+        let reloaded = state
+            .orchestrator
+            .reload_if_spec_changed(None)
+            .await
+            .unwrap_or(false);
+        if reloaded && rule_enabled && state.pipe.is_service_available() {
             let _ = state
                 .pipe
                 .call(
@@ -905,7 +920,7 @@ pub async fn routing_delete_app_rule(
 
     let st = state.pipe.cached_core_status();
     if st.state == CoreStateDto::Connected {
-        let _ = state.orchestrator.connect_or_reload(None).await;
+        let _ = state.orchestrator.reload_if_spec_changed(None).await;
     }
 
     Ok(updated["appTunRules"].clone())

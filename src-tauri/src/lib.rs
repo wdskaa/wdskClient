@@ -404,8 +404,15 @@ pub fn run() {
                 },
             );
 
-            // 3) Sync global hotkeys
+            // 3) Sync global hotkeys and reconcile HKCU Run autostart (e.g. after 2.6.x -> 3.0 migration)
             let initial_cfg = store.get_config();
+            let auto_start = initial_cfg
+                .get("autoStartMinimized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Err(err) = crate::system::autostart::sync_user_autostart_on_boot(auto_start) {
+                tracing::warn!("Failed to sync user autostart on boot: {err}");
+            }
             let app_hk = app.handle().clone();
             let _ = hotkeys.sync(app.handle(), &initial_cfg, move |action| {
                 dispatch_hotkey_action(&app_hk, action);
