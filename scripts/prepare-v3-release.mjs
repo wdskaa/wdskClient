@@ -60,13 +60,12 @@ fs.writeFileSync(sumsPath, sumsLine, { encoding: 'utf8' })
 const notesText = [
   `## wdskClient ${shortTag}`,
   '',
-  'Релиз безопасности и стабильности для **wdskClient v3** (Rust + Tauri v2 + `wdsk-service`).',
+  'Патч оптимизации производительности открытого окна WebView2 (особенно на 2K/4K мониторах 144–425 Гц).',
   '',
   '### Что нового',
-  '- **Авторизация Named Pipe (`wdsk-service`):** проверка токена, SID, уровня целостности (`Medium+`), запрет AppContainer/системных SID и требование членства в `BUILTIN\\Administrators` (с поддержкой UAC split-token) или `BUILTIN\\Network Configuration Operators`.',
-  '- **Валидация Zapret SCM:** все операции запуска, остановки, переключения и изменения конфигурации службы проверяют `lpBinaryPathName` через `QueryServiceConfigW` на открытом `SC_HANDLE`, допуская только валидный `winws.exe`.',
-  '- **Автозапуск после миграции `v2.6.x → v3.0+`:** идемпотентная синхронизация `HKCU\\...\\Run` при запуске клиента и импорте конфигурации.',
-  '- **Стабильность соединений при правке правил маршрутизации:** пропуск рестарта `sing-box` при неизменном конфиге ядра, debounce/coalescing (900 мс) для быстрых переключений тумблеров и пропуск лишней перезаписи PAC/Zapret.',
+  '- **Снижение нагрузки GPU 3D и `gpu-process`:** убрана ежекадровая инвалидация `backdrop-filter` стеклянных карточек под движущимися орбами, переведены фильтры пульсации кнопки и плашки обновления на чистый GPU-композитинг, добавлена пауза декоративных анимаций при потере фокуса окна.',
+  '- **Эффекты курсора и счётчики на 144–425 Гц:** добавлен кап 60 FPS, адаптивный DPR для 2K/4K, авто-освобождение VRAM canvas в простое и троттлинг анимированных счётчиков трафика до ~30 FPS.',
+  '- **Live Ambilight и график трафика:** однократный сэмплинг статичных обоев без постоянного GPU→CPU readback, пропуск перезаписи неизменного акцента, удаление лишнего `filter: blur(0px)` и ежесекундной переаллокации canvas графика.',
   '',
   '### Контрольная сумма (SHA-256)',
   '```text',
@@ -88,7 +87,7 @@ if (fs.existsSync(rawSigPath)) {
 
   const latestJson = {
     version,
-    notes: `wdskClient ${shortTag} — Security hardening & stability`,
+    notes: `wdskClient ${shortTag} — WebView2 CPU/GPU/RAM performance optimizations`,
     pub_date: new Date().toISOString(),
     platforms: {
       'windows-x86_64': {
