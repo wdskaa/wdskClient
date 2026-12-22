@@ -31,6 +31,8 @@ npm-debug.log*
 yarn-debug.log*
 .vite/
 .cache/
+.code-review-graph/
+.agent/rules/project-memory.md
 *.tmp
 *.bak
 *.swp
