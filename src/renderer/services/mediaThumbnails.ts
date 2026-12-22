@@ -1,5 +1,5 @@
 import type { WallpaperType } from '../../shared/types/config'
-import { toMediaUrl } from '../components/layout/WallpaperLayer'
+import { toMediaUrl } from '../api/mediaUrl'
 
 const THUMB_W = 160
 const THUMB_H = 90

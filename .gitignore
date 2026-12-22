@@ -11,6 +11,8 @@ release/
 !.env.example
 *.pem
 *.key
+*.key.pub
+.tauri-keys/
 *.pfx
 *.p12
 *.crt
@@ -33,6 +35,8 @@ yarn-debug.log*
 .cache/
 .code-review-graph/
 .agent/rules/project-memory.md
+target/
+out-tauri/
 *.tmp
 *.bak
 *.swp

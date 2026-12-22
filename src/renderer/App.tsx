@@ -351,7 +351,10 @@ export const App: React.FC = () => {
       <CursorEffectsLayer />
 
       {/* Frameless Custom Titlebar */}
-      <header className="wdsk-shell-chrome relative z-20 drag-region flex items-center justify-between gap-3 px-4 py-2.5 border-b border-white/10 bg-black/35 backdrop-blur-md shrink-0">
+      <header
+        data-tauri-drag-region
+        className="wdsk-shell-chrome relative z-20 drag-region flex items-center justify-between gap-3 px-4 py-2.5 border-b border-white/10 bg-black/35 backdrop-blur-md shrink-0"
+      >
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src={appIconUrl}

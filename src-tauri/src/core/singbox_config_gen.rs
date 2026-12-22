@@ -1,0 +1,862 @@
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Map, Value};
+
+use crate::network::routing_sync::{clean_domain_pattern, expand_with_companion_domains};
+
+pub const MAX_HOT_SWAP_SERVERS: usize = 64;
+pub const MAX_XRAY_BRIDGE_NODES: usize = 8;
+pub const XRAY_BRIDGE_BASE_PORT: u16 = 12088;
+
+/// Normalizes a Windows executable / process identifier (100% compatible with `src/shared/processUtils.ts`):
+/// - trims whitespace and surrounding quotes
+/// - strips any directory prefix (`\` or `/`)
+/// - ensures `.exe` suffix (preserving original basename casing)
+pub fn normalize_process_name(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed
+        .split(['\\', '/'])
+        .rfind(|s| !s.is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    if base.is_empty() {
+        return String::new();
+    }
+    if base.to_ascii_lowercase().ends_with(".exe") {
+        base.to_string()
+    } else {
+        format!("{base}.exe")
+    }
+}
+
+pub fn process_name_key(raw: &str) -> String {
+    normalize_process_name(raw).to_ascii_lowercase()
+}
+
+pub fn server_outbound_tag(server_id: &str) -> String {
+    format!("node-{server_id}")
+}
+
+fn app_dns_domains_for(proc_key: &str) -> &'static [&'static str] {
+    match proc_key {
+        "telegram.exe" => &[
+            "telegram.org",
+            "t.me",
+            "cdn-telegram.org",
+            "telesco.pe",
+            "tdesktop.com",
+        ],
+        "ayugram.exe" | "unigram.exe" => &["telegram.org", "t.me", "cdn-telegram.org", "telesco.pe"],
+        "discord.exe" | "discordptb.exe" | "discordcanary.exe" => &[
+            "discord.com",
+            "discord.gg",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.media",
+        ],
+        "spotify.exe" => &["spotify.com", "scdn.co", "spotifycdn.com"],
+        "robloxplayerbeta.exe" => &["roblox.com", "rbxcdn.com"],
+        _ => &[],
+    }
+}
+
+fn expand_game_process(name: &str) -> Vec<String> {
+    let norm = normalize_process_name(name);
+    if norm.is_empty() {
+        return vec![];
+    }
+    if norm.eq_ignore_ascii_case("rocketleague.exe") {
+        return vec![
+            "RocketLeague.exe".to_string(),
+            "EOSOverlayRenderer-Win64-Shipping.exe".to_string(),
+            "EpicOnlineServicesUserHelper.exe".to_string(),
+        ];
+    }
+    vec![norm]
+}
+
+fn to_win_process_regex(name: &str) -> String {
+    let norm = normalize_process_name(name);
+    let mut escaped = String::with_capacity(norm.len() + 8);
+    for ch in norm.chars() {
+        if matches!(
+            ch,
+            '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    format!(r"(?i)(?:^|[\\/]){escaped}$")
+}
+
+fn unique_regexes(names: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for n in names {
+        let norm = normalize_process_name(n);
+        if norm.is_empty() {
+            continue;
+        }
+        let re = to_win_process_regex(&norm);
+        if seen.insert(re.clone()) {
+            out.push(re);
+        }
+    }
+    out
+}
+
+pub struct GenerateCoreConfigsInput<'a> {
+    pub config: &'a Value,
+    pub main_server: Option<&'a Value>,
+    pub game_server: Option<&'a Value>,
+    pub all_servers: &'a [Value],
+    pub tun_active: bool,
+    pub enable_tun_ipv6: bool,
+    pub tun_stack_override: Option<&'a str>,
+    pub tun_interface_name: Option<&'a str>,
+    pub mixed_port: u16,
+    pub clash_api_port: u16,
+    pub compat_socks_port: Option<u16>,
+    pub compat_http_port: Option<u16>,
+    /// Existing Xray bridge ports to reuse on reload so ports do not drift.
+    pub existing_xray_ports: &'a HashMap<String, u16>,
+}
+
+pub struct GeneratedCoreConfigs {
+    pub singbox_config: Value,
+    pub xray_config: Option<Value>,
+    pub xray_bridge_ports: Vec<u16>,
+    pub xray_port_map: HashMap<String, u16>,
+    pub mounted_server_ids: HashSet<String>,
+}
+
+fn is_xray_json_server(srv: &Value) -> bool {
+    srv.get("protocol").and_then(|v| v.as_str()) == Some("xray-json")
+        && srv
+            .get("xrayOutbound")
+            .map(|v| v.is_object())
+            .unwrap_or(false)
+}
+
+fn server_id(srv: &Value) -> Option<&str> {
+    srv.get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// Generates `sing-box` 1.12.12 JSON config + optional `xray.exe` bridge config
+/// for `xray-json` nodes (with `auth: noauth, udp: true` SOCKS5 inbounds).
+pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedCoreConfigs {
+    let config = input.config;
+    let mode = config
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("core");
+    let routing_mode = config
+        .pointer("/network/routingMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("hybrid");
+    let full_tun_mode = input.tun_active && routing_mode == "tun";
+    let tun_mtu = config
+        .pointer("/network/tunMtu")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1280);
+    let tun_stack = input.tun_stack_override.unwrap_or_else(|| {
+        config
+            .pointer("/network/tunStack")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mixed")
+    });
+    let happ_socks_port = config
+        .pointer("/network/happSocksPort")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10808) as u16;
+
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut mounted_server_ids = HashSet::new();
+    let mut xray_port_map: HashMap<String, u16> = HashMap::new();
+    let mut xray_inbounds: Vec<Value> = Vec::new();
+    let mut xray_outbounds: Vec<Value> = Vec::new();
+    let mut xray_rules: Vec<Value> = Vec::new();
+    let mut xray_bridge_ports: Vec<u16> = Vec::new();
+    let mut game_outbound_tag = "proxy-main";
+
+    if mode == "happ-bridge" {
+        outbounds.push(json!({
+            "type": "socks",
+            "tag": "proxy-main",
+            "server": "127.0.0.1",
+            "server_port": happ_socks_port,
+            "version": "5",
+            "udp_fragment": true
+        }));
+    } else {
+        let mut mounted_nodes: Vec<&Value> = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut used_xray_ports: HashSet<u16> = HashSet::from([
+            input.mixed_port,
+            input.clash_api_port,
+            happ_socks_port,
+        ]);
+        if let Some(p) = input.compat_socks_port {
+            used_xray_ports.insert(p);
+        }
+        if let Some(p) = input.compat_http_port {
+            used_xray_ports.insert(p);
+        }
+        let mut next_xray_port = XRAY_BRIDGE_BASE_PORT;
+
+        let candidates = input
+            .main_server
+            .into_iter()
+            .chain(input.game_server)
+            .chain(input.all_servers.iter());
+
+        for srv in candidates {
+            if mounted_nodes.len() >= MAX_HOT_SWAP_SERVERS {
+                break;
+            }
+            let Some(sid) = server_id(srv) else {
+                continue;
+            };
+            if seen_ids.contains(sid) {
+                continue;
+            }
+            if is_xray_json_server(srv) {
+                if xray_port_map.len() >= MAX_XRAY_BRIDGE_NODES {
+                    continue;
+                }
+                let port = if let Some(&existing) = input.existing_xray_ports.get(sid) {
+                    if !used_xray_ports.contains(&existing) {
+                        used_xray_ports.insert(existing);
+                        existing
+                    } else {
+                        while used_xray_ports.contains(&next_xray_port) {
+                            next_xray_port = next_xray_port.saturating_add(1);
+                        }
+                        let p = next_xray_port;
+                        used_xray_ports.insert(p);
+                        next_xray_port = next_xray_port.saturating_add(1);
+                        p
+                    }
+                } else {
+                    while used_xray_ports.contains(&next_xray_port) {
+                        next_xray_port = next_xray_port.saturating_add(1);
+                    }
+                    let p = next_xray_port;
+                    used_xray_ports.insert(p);
+                    next_xray_port = next_xray_port.saturating_add(1);
+                    p
+                };
+                xray_port_map.insert(sid.to_string(), port);
+            } else {
+                let valid_spec = srv
+                    .get("outboundSpec")
+                    .and_then(|v| v.as_object())
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if !valid_spec {
+                    continue;
+                }
+            }
+            seen_ids.insert(sid.to_string());
+            mounted_nodes.push(srv);
+        }
+
+        if !mounted_nodes.is_empty() {
+            let mut node_tags = Vec::new();
+            for srv in &mounted_nodes {
+                let sid = server_id(srv).unwrap();
+                let tag = server_outbound_tag(sid);
+                node_tags.push(tag.clone());
+                mounted_server_ids.insert(sid.to_string());
+
+                if is_xray_json_server(srv) {
+                    let port = *xray_port_map.get(sid).unwrap();
+                    xray_bridge_ports.push(port);
+                    let in_tag = format!("socks-in-{port}");
+                    let out_tag = format!("proxy-{port}");
+                    xray_inbounds.push(json!({
+                        "tag": in_tag,
+                        "listen": "127.0.0.1",
+                        "port": port,
+                        "protocol": "socks",
+                        "settings": {
+                            "auth": "noauth",
+                            "udp": true
+                        }
+                    }));
+                    let mut xob = srv
+                        .get("xrayOutbound")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(obj) = xob.as_object_mut() {
+                        obj.insert("tag".into(), json!(out_tag));
+                    }
+                    xray_outbounds.push(xob);
+                    xray_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [in_tag],
+                        "outboundTag": out_tag
+                    }));
+
+                    outbounds.push(json!({
+                        "type": "socks",
+                        "tag": tag,
+                        "server": "127.0.0.1",
+                        "server_port": port,
+                        "version": "5",
+                        "udp_fragment": true
+                    }));
+                } else {
+                    let mut spec = srv
+                        .get("outboundSpec")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    if let Some(obj) = spec.as_object_mut() {
+                        obj.insert("tag".into(), json!(tag));
+                        obj.insert("udp_fragment".into(), Value::Bool(true));
+                    }
+                    outbounds.push(spec);
+                }
+            }
+
+            let default_main_tag = input
+                .main_server
+                .and_then(server_id)
+                .filter(|id| seen_ids.contains(*id))
+                .map(server_outbound_tag)
+                .unwrap_or_else(|| node_tags[0].clone());
+            let default_game_tag = input
+                .game_server
+                .and_then(server_id)
+                .filter(|id| seen_ids.contains(*id))
+                .map(server_outbound_tag)
+                .unwrap_or_else(|| default_main_tag.clone());
+
+            outbounds.push(json!({
+                "type": "selector",
+                "tag": "proxy-main",
+                "outbounds": node_tags,
+                "default": default_main_tag,
+                "interrupt_exist_connections": true
+            }));
+            outbounds.push(json!({
+                "type": "selector",
+                "tag": "proxy-game",
+                "outbounds": node_tags,
+                "default": default_game_tag,
+                "interrupt_exist_connections": true
+            }));
+            game_outbound_tag = "proxy-game";
+        } else {
+            outbounds.push(json!({
+                "type": "direct",
+                "tag": "proxy-main",
+                "udp_fragment": true
+            }));
+        }
+    }
+
+    outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct",
+        "udp_fragment": true
+    }));
+
+    // Put tun-in FIRST in inbounds so sing-box only opens mixed-in / Clash API AFTER wdsk-tun succeeds
+    let mut inbounds: Vec<Value> = Vec::new();
+    if input.tun_active {
+        let addresses = if input.enable_tun_ipv6 {
+            json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+        } else {
+            json!(["172.19.0.1/30"])
+        };
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": input.tun_interface_name.unwrap_or("wdsk-tun"),
+            "address": addresses,
+            "mtu": tun_mtu,
+            "auto_route": true,
+            "strict_route": full_tun_mode,
+            "stack": tun_stack,
+            "udp_timeout": "5m"
+        }));
+    }
+
+    inbounds.push(json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": input.mixed_port,
+        "set_system_proxy": false
+    }));
+
+    if let Some(p) = input.compat_socks_port {
+        inbounds.push(json!({
+            "type": "socks",
+            "tag": "compat-socks-in",
+            "listen": "127.0.0.1",
+            "listen_port": p
+        }));
+    }
+    if let Some(p) = input.compat_http_port {
+        inbounds.push(json!({
+            "type": "http",
+            "tag": "compat-http-in",
+            "listen": "127.0.0.1",
+            "listen_port": p,
+            "set_system_proxy": false
+        }));
+    }
+
+    // Extract domain rules
+    let mut vpn_suffix_raw = Vec::new();
+    let mut vpn_exact = Vec::new();
+    let mut vpn_keywords = Vec::new();
+    let mut direct_suffixes = Vec::new();
+    let mut direct_exact = Vec::new();
+    let mut direct_keywords = Vec::new();
+    let mut block_suffixes = Vec::new();
+    let mut block_exact = Vec::new();
+    let mut block_keywords = Vec::new();
+
+    if let Some(rules) = config.get("domainRules").and_then(|v| v.as_array()) {
+        for r in rules {
+            if !r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let pat = r
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if pat.is_empty() {
+                continue;
+            }
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let mt = r
+                .get("matchType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("domain_suffix");
+            match (action, mt) {
+                ("vpn", "domain_suffix") => vpn_suffix_raw.push(pat),
+                ("vpn", "domain") => vpn_exact.push(pat),
+                ("vpn", "domain_keyword") => vpn_keywords.push(pat),
+                ("direct" | "direct_zapret", "domain_suffix") => direct_suffixes.push(pat),
+                ("direct" | "direct_zapret", "domain") => direct_exact.push(pat),
+                ("direct" | "direct_zapret", "domain_keyword") => direct_keywords.push(pat),
+                ("block", "domain_suffix") => block_suffixes.push(pat),
+                ("block", "domain") => block_exact.push(pat),
+                ("block", "domain_keyword") => block_keywords.push(pat),
+                _ => {}
+            }
+        }
+    }
+    let vpn_suffixes = expand_with_companion_domains(&vpn_suffix_raw);
+
+    // Extract game & app process rules
+    let mut game_process_names = Vec::new();
+    if let Some(games) = config.get("gameRules").and_then(|v| v.as_array()) {
+        for r in games {
+            if r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(pn) = r.get("processName").and_then(|v| v.as_str()) {
+                    game_process_names.extend(expand_game_process(pn));
+                }
+            }
+        }
+    }
+
+    let mut app_vpn_process_names = Vec::new();
+    let mut direct_process_names = Vec::new();
+    if let Some(apps) = config.get("appTunRules").and_then(|v| v.as_array()) {
+        for r in apps {
+            if !r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(pn) = r.get("processName").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("vpn");
+            if action == "direct_zapret" {
+                direct_process_names.push(pn.to_string());
+            } else {
+                app_vpn_process_names.extend(expand_game_process(pn));
+            }
+        }
+    }
+
+    let mut rules: Vec<Value> = vec![
+        json!({ "action": "sniff" }),
+        json!({ "protocol": "dns", "action": "hijack-dns" }),
+    ];
+
+    if input.tun_active {
+        let loop_procs: Vec<String> = [
+            "Happ.exe",
+            "xray.exe",
+            "sing-box.exe",
+            "winws.exe",
+            "wdskClient.exe",
+            "wdsk-service.exe",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "process_path_regex": unique_regexes(&loop_procs),
+            "outbound": "direct"
+        }));
+    }
+
+    if !direct_process_names.is_empty() {
+        rules.push(json!({
+            "process_path_regex": unique_regexes(&direct_process_names),
+            "outbound": "direct"
+        }));
+    }
+
+    rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+
+    if !block_suffixes.is_empty() {
+        rules.push(json!({ "domain_suffix": block_suffixes, "action": "reject" }));
+    }
+    if !block_exact.is_empty() {
+        rules.push(json!({ "domain": block_exact, "action": "reject" }));
+    }
+    if !block_keywords.is_empty() {
+        rules.push(json!({ "domain_keyword": block_keywords, "action": "reject" }));
+    }
+
+    if input.tun_active && !game_process_names.is_empty() {
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "process_path_regex": unique_regexes(&game_process_names),
+            "outbound": game_outbound_tag
+        }));
+    }
+
+    if input.tun_active && !app_vpn_process_names.is_empty() {
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "process_path_regex": unique_regexes(&app_vpn_process_names),
+            "outbound": "proxy-main"
+        }));
+        let has_telegram = app_vpn_process_names.iter().any(|n| {
+            let low = n.to_ascii_lowercase();
+            low.contains("telegram") || low.contains("ayugram") || low.contains("unigram")
+        });
+        if has_telegram {
+            rules.push(json!({
+                "inbound": ["tun-in"],
+                "ip_cidr": [
+                    "149.154.160.0/20",
+                    "91.108.4.0/22",
+                    "91.108.8.0/22",
+                    "91.108.12.0/22",
+                    "91.108.16.0/22",
+                    "91.108.20.0/22",
+                    "91.108.56.0/22",
+                    "95.161.64.0/20",
+                    "2001:b28:f23d::/48",
+                    "2001:b28:f23f::/48",
+                    "2001:67c:4e8::/48"
+                ],
+                "outbound": "proxy-main"
+            }));
+        }
+    }
+
+    if !direct_suffixes.is_empty() {
+        rules.push(json!({ "domain_suffix": direct_suffixes, "outbound": "direct" }));
+    }
+    if !direct_exact.is_empty() {
+        rules.push(json!({ "domain": direct_exact, "outbound": "direct" }));
+    }
+    if !direct_keywords.is_empty() {
+        rules.push(json!({ "domain_keyword": direct_keywords, "outbound": "direct" }));
+    }
+    if !vpn_suffixes.is_empty() {
+        rules.push(json!({ "domain_suffix": vpn_suffixes, "outbound": "proxy-main" }));
+    }
+    if !vpn_exact.is_empty() {
+        rules.push(json!({ "domain": vpn_exact, "outbound": "proxy-main" }));
+    }
+    if !vpn_keywords.is_empty() {
+        rules.push(json!({ "domain_keyword": vpn_keywords, "outbound": "proxy-main" }));
+    }
+
+    let mut proxy_inbounds = vec!["mixed-in"];
+    if input.compat_socks_port.is_some() {
+        proxy_inbounds.push("compat-socks-in");
+    }
+    if input.compat_http_port.is_some() {
+        proxy_inbounds.push("compat-http-in");
+    }
+    rules.push(json!({
+        "inbound": proxy_inbounds,
+        "outbound": "proxy-main"
+    }));
+
+    if full_tun_mode {
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "outbound": "proxy-main"
+        }));
+    }
+
+    // DNS rules
+    let mut dns_rules: Vec<Value> = Vec::new();
+    if !direct_process_names.is_empty() {
+        dns_rules.push(json!({
+            "process_path_regex": unique_regexes(&direct_process_names),
+            "server": "dns-local"
+        }));
+    }
+    let mut all_tun_remote_dns: Vec<String> = game_process_names.clone();
+    all_tun_remote_dns.extend(app_vpn_process_names.iter().cloned());
+    if input.tun_active && !all_tun_remote_dns.is_empty() {
+        dns_rules.push(json!({
+            "process_path_regex": unique_regexes(&all_tun_remote_dns),
+            "server": "dns-remote"
+        }));
+    }
+    if !direct_suffixes.is_empty() {
+        dns_rules.push(json!({ "domain_suffix": direct_suffixes, "server": "dns-local" }));
+    }
+    if !direct_exact.is_empty() {
+        dns_rules.push(json!({ "domain": direct_exact, "server": "dns-local" }));
+    }
+    if !vpn_suffixes.is_empty() {
+        dns_rules.push(json!({ "domain_suffix": vpn_suffixes, "server": "dns-remote" }));
+    }
+    if !vpn_exact.is_empty() {
+        dns_rules.push(json!({ "domain": vpn_exact, "server": "dns-remote" }));
+    }
+    if !vpn_keywords.is_empty() {
+        dns_rules.push(json!({ "domain_keyword": vpn_keywords, "server": "dns-remote" }));
+    }
+
+    if input.tun_active && !app_vpn_process_names.is_empty() {
+        let direct_domain_set: HashSet<String> = direct_suffixes
+            .iter()
+            .chain(direct_exact.iter())
+            .map(|d| clean_domain_pattern(d))
+            .collect();
+        let mut app_dns_seen = HashSet::new();
+        let mut app_dns = Vec::new();
+        for name in &app_vpn_process_names {
+            for dom in app_dns_domains_for(&process_name_key(name)) {
+                if !direct_domain_set.contains(*dom) && app_dns_seen.insert((*dom).to_string()) {
+                    app_dns.push((*dom).to_string());
+                }
+            }
+        }
+        if !app_dns.is_empty() {
+            dns_rules.push(json!({ "domain_suffix": app_dns, "server": "dns-remote" }));
+        }
+    }
+    if full_tun_mode {
+        dns_rules.push(json!({ "inbound": ["tun-in"], "server": "dns-remote" }));
+    }
+
+    let singbox_config = json!({
+        "log": { "level": "warn", "timestamp": true },
+        "dns": {
+            "servers": [
+                {
+                    "tag": "dns-remote",
+                    "type": "https",
+                    "server": "1.1.1.1",
+                    "detour": "proxy-main"
+                },
+                {
+                    "tag": "dns-local",
+                    "type": "local"
+                }
+            ],
+            "rules": dns_rules,
+            "final": "dns-local",
+            "independent_cache": true
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-local",
+            "rules": rules,
+            "final": "direct"
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{}", input.clash_api_port),
+                "secret": ""
+            }
+        }
+    });
+
+    let xray_config = if xray_inbounds.is_empty() {
+        None
+    } else {
+        Some(json!({
+            "log": { "loglevel": "warning" },
+            "inbounds": xray_inbounds,
+            "outbounds": xray_outbounds,
+            "routing": {
+                "rules": xray_rules
+            }
+        }))
+    };
+
+    GeneratedCoreConfigs {
+        singbox_config,
+        xray_config,
+        xray_bridge_ports,
+        xray_port_map,
+        mounted_server_ids,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::config::sanitizer::default_config_value;
+
+    use super::*;
+
+    #[test]
+    fn generates_dual_outbound_per_app_tun_and_xray_bridge_and_passes_singbox_check() {
+        let mut cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        cfg["network"]["routingMode"] = json!("hybrid");
+        cfg["domainRules"] = json!([
+            { "id": "1", "pattern": "claude.ai", "matchType": "domain_suffix", "action": "vpn", "enabled": true },
+            { "id": "2", "pattern": "youtube.com", "matchType": "domain_suffix", "action": "direct_zapret", "enabled": true }
+        ]);
+        cfg["appTunRules"] = json!([
+            { "id": "a1", "processName": "C:\\Apps\\Telegram.exe", "action": "vpn", "enabled": true, "autoActivateTun": true },
+            { "id": "a2", "processName": "YandexMusic", "action": "direct_zapret", "enabled": true, "autoActivateTun": false }
+        ]);
+        cfg["gameRules"] = json!([
+            { "id": "g1", "processName": "RocketLeague.exe", "displayName": "Rocket League", "enabled": true }
+        ]);
+
+        let main_srv = json!({
+            "id": "srv-vless-1",
+            "name": "NL Main",
+            "protocol": "vless",
+            "address": "1.2.3.4",
+            "port": 443,
+            "outboundSpec": {
+                "type": "vless",
+                "server": "1.2.3.4",
+                "server_port": 443,
+                "uuid": "11111111-2222-3333-4444-555555555555"
+            }
+        });
+        let xray_srv = json!({
+            "id": "srv-xray-1",
+            "name": "DE Game Xray",
+            "protocol": "xray-json",
+            "address": "5.6.7.8",
+            "port": 443,
+            "outboundSpec": { "type": "socks", "server": "127.0.0.1", "server_port": 12088, "version": "5" },
+            "xrayOutbound": {
+                "protocol": "vless",
+                "settings": { "vnext": [{ "address": "5.6.7.8", "port": 443, "users": [{ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "encryption": "none" }] }] }
+            }
+        });
+
+        let all = vec![main_srv.clone(), xray_srv.clone()];
+        let existing_ports = HashMap::new();
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server: Some(&main_srv),
+            game_server: Some(&xray_srv),
+            all_servers: &all,
+            tun_active: true,
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &existing_ports,
+        });
+
+        // 1) tun-in must be first inbound, set_system_proxy must be false
+        let inbounds = generated.singbox_config["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds[0]["tag"], "tun-in");
+        assert_eq!(inbounds[1]["tag"], "mixed-in");
+        assert_eq!(inbounds[1]["set_system_proxy"], false);
+
+        // 2) Dual selectors proxy-main & proxy-game mounted
+        assert!(generated.mounted_server_ids.contains("srv-vless-1"));
+        assert!(generated.mounted_server_ids.contains("srv-xray-1"));
+
+        // 3) Xray bridge generated with auth: noauth, udp: true
+        let xray = generated.xray_config.as_ref().expect("xray config must exist");
+        assert_eq!(generated.xray_bridge_ports, vec![12088]);
+        assert_eq!(xray["inbounds"][0]["port"], 12088);
+        assert_eq!(xray["inbounds"][0]["settings"]["auth"], "noauth");
+        assert_eq!(xray["inbounds"][0]["settings"]["udp"], true);
+
+        // 4) direct_zapret app rule has NO inbound restriction
+        let rules = generated.singbox_config["route"]["rules"].as_array().unwrap();
+        let has_global_direct_app = rules.iter().any(|r| {
+            r.get("outbound").and_then(|v| v.as_str()) == Some("direct")
+                && r.get("inbound").is_none()
+                && r.get("process_path_regex")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|x| x.as_str().unwrap_or("").contains("YandexMusic\\.exe"))
+                    })
+                    .unwrap_or(false)
+        });
+        assert!(has_global_direct_app);
+
+        // 5) Validate generated config with real bundled sing-box.exe if present
+        let singbox_exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join("sing-box.exe");
+        if singbox_exe.is_file() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wdsk_singbox_check_{}_{}.json",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&generated.singbox_config).unwrap(),
+            )
+            .unwrap();
+            let output = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "sing-box check failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

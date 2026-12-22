@@ -46,6 +46,24 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.0',
+    subtitle: 'Полный переход на Rust + Tauri v2 + системную службу wdsk-service',
+    added: [
+      'Новая архитектура на Rust + Tauri v2: клиент UI работает от обычного пользователя (Elevation: No) с полноценной OS-песочницей WebView2, а все привилегированные операции (WinTUN, ResetTcp, Zapret SCM, очистка ghost Wintun) вынесены в системную службу wdsk-service (Session 0, JobObject).',
+      'Экономия ОЗУ в трее (0 процессов msedgewebview2.exe в простое): главное окно автоматически выгружается через 3.5 сек после сворачивания в трей и бесшовно восстанавливает позицию и активную вкладку; окна #tray и #hud создаются лениво и выгружаются по idle-таймеру.',
+      'Криптографически подписанное автообновление Ed25519 (minisign) через tauri-plugin-updater с graceful-остановкой ядра и восстановлением WinINet перед установкой.',
+      'Per-machine NSIS-установщик (%ProgramFiles%\\wdskClient) с бесшовной миграцией поверх Electron v2.6.x и 100% сохранением данных %APPDATA%\\wdskClient.'
+    ],
+    changed: [
+      'Полный отказ от вызовов PowerShell / sc.exe / tasklist.exe / schtasks.exe в рантайме — все системные вызовы переведены на нативный Win32 API в Rust (< 1 мс).',
+      'Раздельные Tauri v2 Capabilities для окон main, #tray и #hud + серверная проверка window.label() по принципу наименьших привилегий.'
+    ],
+    fixed: [
+      'Live Ambilight и автосинхрон цвета плашки HUD теперь корректно извлекают цвет с кастомных обоев (crossOrigin + allowlisted CORS/OPTIONS в wdsk-media) и сохраняют живой акцент даже когда главное окно выгружено в трее.',
+      'Исправлена 16px тёмная полоса справа от кастомных обоев (добавлен max-w-none поверх Tailwind Preflight).'
+    ]
+  },
+  {
     version: 'v2.6.2',
     subtitle: 'Исправление маршрутизации приложений «Напрямую / Zapret»',
     fixed: [

@@ -2,10 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { WallpaperType } from '../../../shared/types/config'
 import { useAppStore } from '../../store/useAppStore'
 import { ambilightEngine, applyAccentVars, hexToRgb } from '../../services/ambilightEngine'
+import { toMediaUrl } from '../../api/mediaUrl'
 
-export function toMediaUrl(localPath: string): string {
-  return `wdsk-media://local?path=${encodeURIComponent(localPath)}`
-}
+export { toMediaUrl }
 
 interface MediaSlot {
   type: WallpaperType
@@ -415,7 +414,7 @@ export const WallpaperLayer: React.FC = () => {
             src={placeholderUrl}
             alt=""
             aria-hidden="true"
-            className="absolute -inset-6 w-[calc(100%+48px)] h-[calc(100%+48px)] object-cover"
+            className="absolute -inset-6 max-w-none max-h-none w-[calc(100%+48px)] h-[calc(100%+48px)] object-cover"
             style={{ filter: 'blur(18px)', zIndex: 1 }}
           />
         )}
@@ -443,6 +442,7 @@ export const WallpaperLayer: React.FC = () => {
                       queueMicrotask(() => handleMediaReady(idx))
                     }
                   }}
+                  crossOrigin="anonymous"
                   src={slot.src}
                   autoPlay
                   loop
@@ -451,7 +451,7 @@ export const WallpaperLayer: React.FC = () => {
                   onLoadedData={() => handleMediaReady(idx)}
                   onCanPlay={() => handleMediaReady(idx)}
                   onError={() => handleMediaError(idx)}
-                  className="absolute -inset-4 w-[calc(100%+32px)] h-[calc(100%+32px)] object-cover"
+                  className="absolute -inset-4 max-w-none max-h-none w-[calc(100%+32px)] h-[calc(100%+32px)] object-cover"
                   style={{ filter: 'blur(var(--bg-blur))' }}
                 />
               ) : (
@@ -463,11 +463,12 @@ export const WallpaperLayer: React.FC = () => {
                       queueMicrotask(() => handleMediaReady(idx))
                     }
                   }}
+                  crossOrigin="anonymous"
                   src={slot.src}
                   alt="Wallpaper"
                   onLoad={() => handleMediaReady(idx)}
                   onError={() => handleMediaError(idx)}
-                  className="absolute -inset-4 w-[calc(100%+32px)] h-[calc(100%+32px)] object-cover"
+                  className="absolute -inset-4 max-w-none max-h-none w-[calc(100%+32px)] h-[calc(100%+32px)] object-cover"
                   style={{ filter: 'blur(var(--bg-blur))' }}
                 />
               )}

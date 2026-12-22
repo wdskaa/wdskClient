@@ -25,6 +25,22 @@ import {
   round5
 } from '../../shared/layoutPresets'
 import { computeSaveConfigSummary } from '../../shared/saveConfigSummary'
+import { syncActiveTabToTauri } from '../api/tauriBridge'
+
+const VALID_NAV_TABS: ReadonlySet<string> = new Set([
+  'dashboard',
+  'servers',
+  'rules',
+  'speed',
+  'extras',
+  'settings'
+])
+
+function resolveInitialNavTab(): NavTab {
+  if (typeof window === 'undefined') return 'dashboard'
+  const raw = new URLSearchParams(window.location.search).get('tab')
+  return raw && VALID_NAV_TABS.has(raw) ? (raw as NavTab) : 'dashboard'
+}
 
 export type NavTab = 'dashboard' | 'servers' | 'rules' | 'speed' | 'extras' | 'settings'
 
@@ -179,7 +195,7 @@ let appStoreListenersAttached = false
 
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
-  activeTab: 'dashboard',
+  activeTab: resolveInitialNavTab(),
   config: DEFAULT_CONFIG,
   servers: [],
   coreStatus: {
@@ -220,7 +236,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   serverToast: null,
   noticeToast: null,
 
-  setActiveTab: (tab) => set({ activeTab: tab, selectedWidgetId: null, inspectorTarget: null }),
+  setActiveTab: (tab) => {
+    syncActiveTabToTauri(tab)
+    set({ activeTab: tab, selectedWidgetId: null, inspectorTarget: null })
+  },
   setOnboardingOpen: (open) => set({ onboardingOpen: open }),
   setUpdateModalOpen: (open) =>
     set((s) => ({

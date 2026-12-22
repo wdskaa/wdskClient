@@ -1,0 +1,801 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{info, warn};
+use wdsk_protocol::dto::{ChromePolicySpec, CoreModeDto, CoreStartSpec, CoreStateDto, CoreStatusDto, TunStackDto};
+use wdsk_protocol::rpc::{RpcMethod, RpcValue};
+
+use crate::config::store::ConfigStore;
+use crate::core::happ_bridge::is_port_alive;
+use crate::core::singbox_config_gen::{
+    generate_core_configs, server_outbound_tag, GenerateCoreConfigsInput,
+};
+use crate::network::clash_api::{fetch_mounted_selector_state, put_selector_outbound};
+use crate::network::guard::{GuardEnforceInput, NetworkGuardService};
+use crate::network::routing_sync::RoutingSyncService;
+use crate::network::telemetry::TelemetryService;
+use crate::pipe_client::PipeClient;
+use crate::system::game_autoswitch::{GameAutoSwitchController, GameSwitchAction};
+use crate::system::process_watcher::{ProcessKind, ProcessPollSnapshot, ProcessStateEvent, ProcessWatcher};
+
+#[derive(Default)]
+struct RuntimeOverlay {
+    mounted_server_ids: HashSet<String>,
+    effective_main_server_id: Option<String>,
+    effective_game_server_id: Option<String>,
+    active_xray_ports: HashMap<String, u16>,
+    active_routing_mode: String,
+}
+
+/// Central Stage 2B VPN lifecycle orchestrator.
+/// Enforces strict lock ordering: `op_lock (tokio::Mutex)` -> short `StdMutex` (never held across `.await`).
+pub struct VpnOrchestrator {
+    op_lock: AsyncMutex<()>,
+    overlay: StdMutex<RuntimeOverlay>,
+    store: Arc<ConfigStore>,
+    pipe: Arc<PipeClient>,
+    guard: Arc<NetworkGuardService>,
+    routing_sync: Arc<RoutingSyncService>,
+    telemetry: Arc<TelemetryService>,
+    process_watcher: Arc<ProcessWatcher>,
+    game_autoswitch: Arc<GameAutoSwitchController>,
+    app: AppHandle,
+}
+
+impl VpnOrchestrator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        app: AppHandle,
+        store: Arc<ConfigStore>,
+        pipe: Arc<PipeClient>,
+        guard: Arc<NetworkGuardService>,
+        routing_sync: Arc<RoutingSyncService>,
+        telemetry: Arc<TelemetryService>,
+        process_watcher: Arc<ProcessWatcher>,
+        game_autoswitch: Arc<GameAutoSwitchController>,
+    ) -> Self {
+        Self {
+            op_lock: AsyncMutex::new(()),
+            overlay: StdMutex::new(RuntimeOverlay::default()),
+            store,
+            pipe,
+            guard,
+            routing_sync,
+            telemetry,
+            process_watcher,
+            game_autoswitch,
+            app,
+        }
+    }
+
+    pub async fn effective_status_json(&self) -> Value {
+        let mut st = self.pipe.cached_core_status();
+        if let Ok(ov) = self.overlay.lock() {
+            if st.state == CoreStateDto::Connected {
+                if ov.effective_main_server_id.is_some() {
+                    st.active_main_server_id = ov.effective_main_server_id.clone();
+                }
+                if ov.effective_game_server_id.is_some() {
+                    st.active_game_server_id = ov.effective_game_server_id.clone();
+                }
+            }
+        }
+        let happ_port = self
+            .store
+            .get_config()
+            .pointer("/network/happSocksPort")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10808) as u16;
+        let happ_alive = is_port_alive(happ_port, 250).await;
+        status_to_frontend_json(&st, happ_alive)
+    }
+
+    /// Manual connect / autoConnectOnLaunch entry point (`connectWithInitialWatcherSync`):
+    /// 1) Silently syncs ProcessWatcher so already-running games/apps are detected without racing.
+    /// 2) Marks user intent (`mark_user_connected`) so closing an already-open game restores main server instead of disconnecting.
+    /// 3) Starts/reloads the core with the right TUN state.
+    pub async fn connect_with_initial_watcher_sync(&self) -> Result<Value, String> {
+        let _guard = self.op_lock.lock().await;
+        let cfg = self.store.get_config();
+        let snap = self.process_watcher.sync_now_silent(&cfg);
+        self.game_autoswitch.sync_active_apps(&snap.active_apps);
+        self.game_autoswitch.mark_user_connected();
+
+        let routing_mode = cfg
+            .pointer("/network/routingMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hybrid");
+        let tun_enabled = cfg
+            .pointer("/network/tunEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let desired_tun = routing_mode == "tun"
+            || tun_enabled
+            || snap.active_game.is_some()
+            || !snap.active_apps.is_empty();
+
+        self.connect_or_reload_locked(Some(desired_tun)).await
+    }
+
+    pub async fn connect_or_reload(&self, force_tun: Option<bool>) -> Result<Value, String> {
+        let _guard = self.op_lock.lock().await;
+        self.connect_or_reload_locked(force_tun).await
+    }
+
+    async fn connect_or_reload_locked(&self, force_tun: Option<bool>) -> Result<Value, String> {
+        let cfg = self.store.get_config();
+        let servers = self.store.get_servers();
+
+        let mode_str = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or("core");
+        let mode = if mode_str == "happ-bridge" {
+            CoreModeDto::HappBridge
+        } else {
+            CoreModeDto::Core
+        };
+        let routing_mode = cfg
+            .pointer("/network/routingMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hybrid")
+            .to_string();
+        let tun_enabled = cfg
+            .pointer("/network/tunEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tun_active = force_tun.unwrap_or_else(|| {
+            routing_mode == "tun" || tun_enabled || self.process_watcher.is_app_or_game_active()
+        });
+        let tun_stack_str = cfg
+            .pointer("/network/tunStack")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mixed");
+        let tun_stack = match tun_stack_str {
+            "system" => TunStackDto::System,
+            "gvisor" => TunStackDto::Gvisor,
+            _ => TunStackDto::Mixed,
+        };
+
+        let mixed_port = cfg
+            .pointer("/network/mixedPort")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(12080);
+        let clash_api_port = cfg
+            .pointer("/network/clashApiPort")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(19090);
+
+        let main_id = cfg
+            .get("activeMainServerId")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let game_id = cfg
+            .get("defaultGameServerId")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let main_server = main_id.as_deref().and_then(|id| {
+            servers
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+        });
+        let game_server = game_id.as_deref().and_then(|id| {
+            servers
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+        });
+
+        let existing_xray = self
+            .overlay
+            .lock()
+            .map(|g| g.active_xray_ports.clone())
+            .unwrap_or_default();
+
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server,
+            game_server,
+            all_servers: &servers,
+            tun_active,
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port,
+            clash_api_port,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &existing_xray,
+        });
+
+        let spec = CoreStartSpec {
+            mode,
+            tun_active,
+            tun_stack,
+            mixed_port,
+            clash_api_port,
+            active_main_server_id: main_id.clone(),
+            active_game_server_id: game_id.clone(),
+            singbox_config: generated.singbox_config,
+            xray_config: generated.xray_config,
+            xray_bridge_ports: generated.xray_bridge_ports,
+        };
+
+        // Start PAC HTTP server and sync PAC + Zapret user list before enforcing WinINet
+        let _ = self.routing_sync.start_pac_server().await;
+        self.routing_sync.sync_zen_pac(&cfg, mixed_port, false);
+        self.routing_sync.sync_zapret_user_list(&cfg);
+
+        // Call privileged wdsk-service with >=30s timeout (allows 3-step readiness + gvisor fallback)
+        let rpc_res = self
+            .pipe
+            .call(RpcMethod::CoreStart(Box::new(spec)), Duration::from_secs(35))
+            .await
+            .map_err(|e| e.message)?;
+
+        let (status, clash_secret) = match rpc_res {
+            RpcValue::CoreStarted {
+                status,
+                clash_secret,
+            } => (status, clash_secret),
+            other => return Err(format!("unexpected CoreStart response: {other:?}")),
+        };
+
+        if let Ok(mut ov) = self.overlay.lock() {
+            ov.mounted_server_ids = generated.mounted_server_ids;
+            ov.effective_main_server_id = main_id;
+            ov.effective_game_server_id = game_id;
+            ov.active_xray_ports = generated.xray_port_map;
+            ov.active_routing_mode = routing_mode.clone();
+        }
+
+        // Enforce WinINet NetworkGuard + Chrome policies (if takeover)
+        self.enforce_network_guard(&cfg, true, status.mixed_port, false)
+            .await;
+        self.sync_chrome_policies_if_takeover(&cfg, true, status.mixed_port)
+            .await;
+
+        // Start live Clash WS telemetry
+        self.telemetry
+            .start(status.mixed_port, status.clash_api_port, clash_secret);
+
+        let happ_port = cfg
+            .pointer("/network/happSocksPort")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10808) as u16;
+        let happ_alive = is_port_alive(happ_port, 250).await;
+        let payload = status_to_frontend_json(&status, happ_alive);
+        let _ = self.app.emit("core:state", &payload);
+        Ok(payload)
+    }
+
+    pub async fn disconnect(&self) -> Result<Value, String> {
+        let _guard = self.op_lock.lock().await;
+        self.disconnect_locked().await
+    }
+
+    async fn disconnect_locked(&self) -> Result<Value, String> {
+        self.telemetry.stop();
+
+        let status = if self.pipe.is_service_available() {
+            match self
+                .pipe
+                .call(RpcMethod::CoreStop, Duration::from_secs(15))
+                .await
+            {
+                Ok(RpcValue::CoreStatus(s)) => s,
+                _ => CoreStatusDto::default(),
+            }
+        } else {
+            CoreStatusDto::default()
+        };
+
+        if let Ok(mut ov) = self.overlay.lock() {
+            ov.mounted_server_ids.clear();
+            ov.effective_main_server_id = None;
+            ov.effective_game_server_id = None;
+            ov.active_xray_ports.clear();
+        }
+
+        let cfg = self.store.get_config();
+        self.enforce_network_guard(&cfg, false, status.mixed_port, false)
+            .await;
+        self.sync_chrome_policies_if_takeover(&cfg, false, status.mixed_port)
+            .await;
+
+        let payload = status_to_frontend_json(&status, false);
+        let _ = self.app.emit("core:state", &payload);
+        Ok(payload)
+    }
+
+    /// Zero-downtime Hot-Swap via Clash API `PUT /proxies/<selector>`, enforcing all 5 safety invariants
+    /// and falling back to full `CoreStart` reload if any invariant is not met.
+    pub async fn hot_switch_server(
+        &self,
+        role: &str,
+        server_id: &str,
+        also_sync_game: bool,
+    ) -> Result<(bool, Value), String> {
+        let _guard = self.op_lock.lock().await;
+        self.hot_switch_server_locked(role, server_id, also_sync_game)
+            .await
+    }
+
+    async fn hot_switch_server_locked(
+        &self,
+        role: &str,
+        server_id: &str,
+        also_sync_game: bool,
+    ) -> Result<(bool, Value), String> {
+        let cfg = self.store.get_config();
+        let st = self.pipe.cached_core_status();
+        let clash_secret = self.pipe.cached_clash_secret();
+        let routing_mode = cfg
+            .pointer("/network/routingMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hybrid");
+
+        let (is_mounted, mode_unchanged) = self
+            .overlay
+            .lock()
+            .map(|ov| {
+                (
+                    ov.mounted_server_ids.contains(server_id),
+                    ov.active_routing_mode.is_empty() || ov.active_routing_mode == routing_mode,
+                )
+            })
+            .unwrap_or((false, false));
+
+        if st.state == CoreStateDto::Connected
+            && st.mode == CoreModeDto::Core
+            && is_mounted
+            && mode_unchanged
+        {
+            if let Some(secret) = clash_secret {
+                let target_tag = server_outbound_tag(server_id);
+                let selectors: Vec<&str> = match role {
+                    "game" => vec!["proxy-game"],
+                    _ if also_sync_game => vec!["proxy-main", "proxy-game"],
+                    _ => vec!["proxy-main"],
+                };
+                let mut all_ok = true;
+                for sel in selectors {
+                    if !put_selector_outbound(st.clash_api_port, &secret, sel, &target_tag).await {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    if let Ok(mut ov) = self.overlay.lock() {
+                        if role == "game" {
+                            ov.effective_game_server_id = Some(server_id.to_string());
+                        } else {
+                            ov.effective_main_server_id = Some(server_id.to_string());
+                            if also_sync_game {
+                                ov.effective_game_server_id = Some(server_id.to_string());
+                            }
+                        }
+                    }
+                    self.telemetry.on_hot_swapped();
+                    let status_json = self.effective_status_json().await;
+                    let _ = self.app.emit("core:state", &status_json);
+                    info!("Zero-downtime Hot-Swap succeeded: role={role} server={server_id}");
+                    return Ok((true, status_json));
+                }
+            }
+        }
+
+        // Fallback to full reload when connected
+        if st.state == CoreStateDto::Connected {
+            let status_json = self.connect_or_reload_locked(None).await?;
+            return Ok((false, status_json));
+        }
+
+        Ok((false, self.effective_status_json().await))
+    }
+
+    /// Rehydrates UI state when connecting/reconnecting to an already-running `wdsk-service`
+    /// without interrupting an active VPN tunnel.
+    pub async fn rehydrate_from_service(&self, status: CoreStatusDto, clash_secret: Option<String>) {
+        let _guard = self.op_lock.lock().await;
+        let cfg = self.store.get_config();
+
+        if status.state == CoreStateDto::Connected {
+            let _ = self.routing_sync.start_pac_server().await;
+            self.routing_sync.sync_zen_pac(&cfg, status.mixed_port, false);
+            self.enforce_network_guard(&cfg, true, status.mixed_port, false)
+                .await;
+
+            if let Some(ref secret) = clash_secret {
+                if let Some((mounted, now_main)) =
+                    fetch_mounted_selector_state(status.clash_api_port, secret, "proxy-main").await
+                {
+                    if let Ok(mut ov) = self.overlay.lock() {
+                        ov.mounted_server_ids = mounted;
+                        ov.effective_main_server_id =
+                            now_main.or_else(|| status.active_main_server_id.clone());
+                        ov.effective_game_server_id = status.active_game_server_id.clone();
+                        ov.active_routing_mode = cfg
+                            .pointer("/network/routingMode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("hybrid")
+                            .to_string();
+                    }
+                }
+                self.telemetry
+                    .start(status.mixed_port, status.clash_api_port, secret.clone());
+            }
+            let snap = self.process_watcher.sync_now_silent(&cfg);
+            self.game_autoswitch.sync_active_apps(&snap.active_apps);
+            self.game_autoswitch.mark_user_connected();
+        } else {
+            self.telemetry.stop();
+        }
+
+        let payload = self.effective_status_json().await;
+        let _ = self.app.emit("core:state", &payload);
+    }
+
+    pub async fn handle_process_events(&self, events: Vec<ProcessStateEvent>) {
+        let _guard = self.op_lock.lock().await;
+        for ev in events {
+            let cfg = self.store.get_config();
+            let servers = self.store.get_servers();
+            let status = self.pipe.cached_core_status();
+            let plan = self
+                .game_autoswitch
+                .plan_transition(&ev, &cfg, &servers, &status);
+
+            if let Some(next_main) = plan.set_active_main_server {
+                if let Ok(updated) = self
+                    .store
+                    .patch_config(json!({ "activeMainServerId": next_main }))
+                {
+                    let _ = self.app.emit("config:updated", &updated);
+                }
+            }
+            if let Some(gd) = plan.game_detected_event {
+                let _ = self.app.emit("process:gameDetected", &gd);
+            }
+            if let Some(notice) = plan.notice {
+                let _ = self.app.emit("app:notice", &notice);
+            }
+
+            match plan.action {
+                GameSwitchAction::None => {}
+                GameSwitchAction::ConnectOrReload { force_tun } => {
+                    if let Err(err) = self.connect_or_reload_locked(Some(force_tun)).await {
+                        warn!("GameAutoSwitch connect/reload failed: {err}");
+                    } else if ev.active && ev.kind == ProcessKind::App && force_tun {
+                        // Reset external TCP sockets so newly started VPN app immediately enters TUN
+                        let _ = self
+                            .pipe
+                            .call(
+                                RpcMethod::ResetTcp {
+                                    process_names: vec![ev.process_name.clone()],
+                                    flush_dns: true,
+                                },
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
+                GameSwitchAction::HotSwapOrReload {
+                    server_id,
+                    force_tun,
+                    ..
+                } => {
+                    if self
+                        .hot_switch_server_locked("main", &server_id, false)
+                        .await
+                        .is_err()
+                    {
+                        let _ = self.connect_or_reload_locked(Some(force_tun)).await;
+                    }
+                }
+                GameSwitchAction::Disconnect { .. } => {
+                    let _ = self.disconnect_locked().await;
+                }
+            }
+
+            // Show non-activating Game HUD overlay using cached Live Ambilight accent (works even when main window is destroyed in tray)
+            if ev.kind == ProcessKind::Game
+                && cfg
+                    .pointer("/gameHud/enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            {
+                if let Some(app_state) = self.app.try_state::<crate::state::AppState>() {
+                    let live_accent = app_state
+                        .last_live_accent
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let accent =
+                        crate::windows::hud_window::resolve_hud_accent(&cfg, live_accent.as_ref());
+                    let corner = cfg
+                        .pointer("/gameHud/corner")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("top-right")
+                        .to_string();
+                    let duration_ms = cfg
+                        .pointer("/gameHud/durationMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(4200);
+                    let kind = if ev.active { "enter" } else { "exit" }.to_string();
+                    let game_name = ev
+                        .process_name
+                        .trim_end_matches(".exe")
+                        .trim_end_matches(".EXE");
+                    let target_srv_id = cfg
+                        .get("activeMainServerId")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| cfg.get("defaultGameServerId").and_then(|v| v.as_str()));
+                    let srv = target_srv_id.and_then(|tid| {
+                        servers
+                            .iter()
+                            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(tid))
+                    });
+                    let server_name = srv
+                        .and_then(|s| s.get("name").and_then(|v| v.as_str()))
+                        .unwrap_or("VPN")
+                        .to_string();
+                    let country_code = srv
+                        .and_then(|s| s.get("countryCode").and_then(|v| v.as_str()))
+                        .unwrap_or("UN")
+                        .to_string();
+                    let latency_ms = srv
+                        .and_then(|s| s.get("lastLatencyMs").and_then(|v| v.as_u64()))
+                        .map(|ms| ms as u32);
+                    let title_line = if ev.active {
+                        format!("{game_name} · Игровой сервер")
+                    } else {
+                        format!("{game_name} · Игра закрыта")
+                    };
+                    let subtitle_prefix = if ev.active {
+                        None
+                    } else {
+                        Some("Возврат:".to_string())
+                    };
+                    let payload = crate::windows::hud_window::GameHudPayload {
+                        id: 0,
+                        kind,
+                        corner,
+                        duration_ms,
+                        title_line,
+                        subtitle_prefix,
+                        server_name,
+                        country_code,
+                        latency_ms,
+                        badge_text: None,
+                        accent_hex: accent.accent_hex,
+                        accent_rgb: accent.accent_rgb,
+                        use_brand_gradient: accent.use_brand_gradient,
+                        is_disconnected: Some(
+                            self.pipe.cached_core_status().state == CoreStateDto::Disconnected,
+                        ),
+                    };
+                    let hud_mgr = Arc::clone(&app_state.hud_window);
+                    let app_h = self.app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        hud_mgr.show(app_h, payload).await;
+                    });
+                }
+            }
+        }
+    }
+
+    pub async fn handle_reconcile(&self, snap: ProcessPollSnapshot) {
+        let _guard = self.op_lock.lock().await;
+        let st = self.pipe.cached_core_status();
+        if st.state != CoreStateDto::Connected {
+            return;
+        }
+        let cfg = self.store.get_config();
+        let routing_mode = cfg
+            .pointer("/network/routingMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hybrid");
+        let tun_enabled = cfg
+            .pointer("/network/tunEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let desired_tun = routing_mode == "tun"
+            || tun_enabled
+            || snap.active_game.is_some()
+            || !snap.active_apps.is_empty();
+        if st.tun_active != desired_tun {
+            info!("ProcessWatcher reconcile detected TUN drift ({} -> {})", st.tun_active, desired_tun);
+            let _ = self.connect_or_reload_locked(Some(desired_tun)).await;
+        }
+    }
+
+    pub async fn force_sync_all(&self) -> Value {
+        let _guard = self.op_lock.lock().await;
+        let cfg = self.store.get_config();
+        let st = self.pipe.cached_core_status();
+        let is_connected = matches!(st.state, CoreStateDto::Connected | CoreStateDto::Reloading);
+        let mixed_port = if is_connected && st.mixed_port > 0 {
+            st.mixed_port
+        } else {
+            cfg.pointer("/network/mixedPort")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(12080) as u16
+        };
+
+        let _ = self.routing_sync.start_pac_server().await;
+        let pac_ok = self.routing_sync.sync_zen_pac(&cfg, mixed_port, true);
+        let zapret_ok = self.routing_sync.sync_zapret_user_list(&cfg);
+        self.enforce_network_guard(&cfg, is_connected, mixed_port, true)
+            .await;
+        let chrome_ok = self
+            .sync_chrome_policies_if_takeover(&cfg, is_connected, mixed_port)
+            .await;
+
+        let mut singbox_ok = true;
+        if is_connected {
+            singbox_ok = self.connect_or_reload_locked(None).await.is_ok();
+        }
+
+        json!({
+            "pac": pac_ok,
+            "singBox": singbox_ok,
+            "zapretList": zapret_ok,
+            "chromePolicy": chrome_ok
+        })
+    }
+
+    async fn enforce_network_guard(
+        &self,
+        cfg: &Value,
+        is_connected: bool,
+        mixed_port: u16,
+        force: bool,
+    ) {
+        let guard = Arc::clone(&self.guard);
+        let pac_url = self.routing_sync.get_pac_url();
+        let configured_port = cfg
+            .pointer("/network/mixedPort")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(12080) as u16;
+        let input = GuardEnforceInput {
+            guard_mode: cfg
+                .pointer("/network/guardMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("coexist")
+                .to_string(),
+            routing_mode: cfg
+                .pointer("/network/routingMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hybrid")
+                .to_string(),
+            configured_port,
+            active_port: if mixed_port > 0 { mixed_port } else { configured_port },
+            is_connected,
+            pac_url,
+            bypass_string: build_bypass_string(cfg),
+            force,
+            reset_to_direct: false,
+        };
+        let _ = tokio::task::spawn_blocking(move || guard.enforce_once(&input)).await;
+    }
+
+    async fn sync_chrome_policies_if_takeover(
+        &self,
+        cfg: &Value,
+        is_connected: bool,
+        mixed_port: u16,
+    ) -> bool {
+        let guard_mode = cfg
+            .pointer("/network/guardMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("coexist");
+        let sync_chrome = cfg
+            .pointer("/network/syncChromePolicies")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if guard_mode != "takeover" || !sync_chrome || !self.pipe.is_service_available() {
+            return true;
+        }
+
+        let routing_mode = cfg
+            .pointer("/network/routingMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hybrid");
+        let spec = if !is_connected || routing_mode == "tun" {
+            ChromePolicySpec::Clear
+        } else if routing_mode == "hybrid" {
+            match self.routing_sync.get_pac_url() {
+                Some(pac_url) => ChromePolicySpec::PacScript { pac_url },
+                None => ChromePolicySpec::Clear,
+            }
+        } else {
+            ChromePolicySpec::FixedServers {
+                proxy_server: format!("127.0.0.1:{mixed_port}"),
+                bypass_list: build_bypass_string(cfg),
+            }
+        };
+
+        self.pipe
+            .call(RpcMethod::SyncChromePolicies(spec), Duration::from_secs(5))
+            .await
+            .is_ok()
+    }
+}
+
+pub fn build_bypass_string(cfg: &Value) -> String {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    let mut push = |item: String| {
+        if !item.is_empty() && seen.insert(item.clone()) {
+            entries.push(item);
+        }
+    };
+
+    for base in [
+        "localhost",
+        "127.0.0.1",
+        "*.local",
+        "10.*",
+        "192.168.*",
+        "*.ru",
+        "*.su",
+        "*.xn--p1ai",
+        "*.youtube.com",
+        "*.googlevideo.com",
+        "*.ytimg.com",
+        "*.ggpht.com",
+    ] {
+        push(base.to_string());
+    }
+
+    if let Some(rules) = cfg.get("domainRules").and_then(|v| v.as_array()) {
+        for r in rules {
+            if !r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if action != "direct" && action != "direct_zapret" {
+                continue;
+            }
+            let pat = crate::network::routing_sync::clean_domain_pattern(
+                r.get("pattern").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            if pat.is_empty() || pat.contains(';') {
+                continue;
+            }
+            let mt = r
+                .get("matchType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("domain_suffix");
+            if mt == "domain" {
+                push(pat);
+            } else {
+                push(pat.clone());
+                push(format!("*.{pat}"));
+            }
+        }
+    }
+
+    push("<local>".to_string());
+    entries.join(";")
+}
+
+pub fn status_to_frontend_json(st: &CoreStatusDto, happ_alive: bool) -> Value {
+    json!({
+        "state": st.state,
+        "mode": st.mode,
+        "tunActive": st.tun_active,
+        "happAlive": happ_alive,
+        "mixedPort": st.mixed_port,
+        "clashApiPort": st.clash_api_port,
+        "activeMainServerId": st.active_main_server_id,
+        "activeGameServerId": st.active_game_server_id,
+        "startedAt": st.started_at,
+        "error": st.error
+    })
+}

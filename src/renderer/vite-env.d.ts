@@ -1,3 +1,12 @@
 /// <reference types="vite/client" />
+import type { WdskApi } from '../shared/types/ipc'
 
-declare const __APP_VERSION__: string
+declare global {
+  const __APP_VERSION__: string
+
+  interface Window {
+    wdsk: WdskApi
+  }
+}
+
+export {}
