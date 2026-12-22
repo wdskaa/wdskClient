@@ -49,7 +49,10 @@ const MAX_PARTICLES = 180
 const MAX_RIBBON = 36
 const MAX_BURSTS = 8
 const MAX_CONSTELLATION_NEAR = 18
-const DPR_CAP = 1.5
+const DPR_CAP = 1.25
+const LARGE_VIEWPORT_PIXELS = 1_500_000
+const TARGET_FRAME_INTERVAL_MS = 1000 / 60 // Cap canvas updates at 60 FPS on 144-425Hz displays
+const IDLE_VRAM_RELEASE_MS = 4000
 
 const ANTIGRAVITY_STOPS: ReadonlyArray<readonly [number, number, number]> = [
   [244, 63, 94], // coral red
@@ -185,6 +188,8 @@ export class CursorEffectsEngine {
   private destroyed = false
   private rafId: number | null = null
   private lastFrameAt = 0
+  private lastRenderAt = 0
+  private idleReleaseTimer: number | null = null
 
   // Pointer tracking
   private mx = -9999
@@ -318,7 +323,8 @@ export class CursorEffectsEngine {
     const rect = this.canvas.getBoundingClientRect()
     const w = Math.max(1, Math.round(rect.width || window.innerWidth))
     const h = Math.max(1, Math.round(rect.height || window.innerHeight))
-    const dpr = Math.min(window.devicePixelRatio || 1, this.dprCap)
+    const effectiveCap = w * h >= LARGE_VIEWPORT_PIXELS ? 1 : this.dprCap
+    const dpr = Math.min(window.devicePixelRatio || 1, effectiveCap)
 
     if (w !== this.width || h !== this.height || dpr !== this.dpr || this.canvas.width === 0) {
       this.width = w
@@ -442,6 +448,8 @@ export class CursorEffectsEngine {
     this.mouseVy = 0
     if (this.presence > 0.01) {
       this.wake()
+    } else if (this.rafId === null) {
+      this.scheduleIdleVramRelease()
     }
   }
 
@@ -641,17 +649,39 @@ export class CursorEffectsEngine {
     return this.tmpRgb
   }
 
+  private cancelIdleVramRelease(): void {
+    if (this.idleReleaseTimer !== null) {
+      window.clearTimeout(this.idleReleaseTimer)
+      this.idleReleaseTimer = null
+    }
+  }
+
+  private scheduleIdleVramRelease(): void {
+    this.cancelIdleVramRelease()
+    this.idleReleaseTimer = window.setTimeout(() => {
+      this.idleReleaseTimer = null
+      if (this.destroyed || this.suspended || this.rafId !== null || this.pointerInside) return
+      // Release full-screen GPU backing store when pointer is outside & canvas is blank
+      this.canvas.width = 0
+      this.canvas.height = 0
+    }, IDLE_VRAM_RELEASE_MS)
+  }
+
   private wake(): void {
     if (this.destroyed || this.suspended) return
+    this.cancelIdleVramRelease()
     if (this.rafId !== null) return
     if (this.canvas.width === 0 || this.canvas.height === 0) {
       this.syncCanvasSize()
     }
-    this.lastFrameAt = performance.now()
+    const now = performance.now()
+    this.lastFrameAt = now
+    this.lastRenderAt = 0
     this.rafId = window.requestAnimationFrame(this.tick)
   }
 
   private stopLoop(): void {
+    this.cancelIdleVramRelease()
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId)
       this.rafId = null
@@ -661,6 +691,13 @@ export class CursorEffectsEngine {
   private readonly tick = (now: number): void => {
     this.rafId = null
     if (this.destroyed || this.suspended || !this.ctx) return
+
+    // Cap to ~60 FPS so 240-425Hz monitors do not multiply Canvas CPU/GPU cost by 4-7x
+    if (this.lastRenderAt > 0 && now - this.lastRenderAt < TARGET_FRAME_INTERVAL_MS - 1.2) {
+      this.rafId = window.requestAnimationFrame(this.tick)
+      return
+    }
+    this.lastRenderAt = now
 
     const rawDelta = now - this.lastFrameAt
     // Auto-adapt DPR to 1.0 on low-end GPUs (e.g. GT 440) if frames consistently take >38ms
@@ -725,6 +762,8 @@ export class CursorEffectsEngine {
 
     if (keepAlive) {
       this.rafId = window.requestAnimationFrame(this.tick)
+    } else if (!this.pointerInside) {
+      this.scheduleIdleVramRelease()
     }
   }
 

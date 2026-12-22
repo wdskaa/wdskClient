@@ -348,11 +348,15 @@ export const WallpaperLayer: React.FC = () => {
       return
     }
 
+    const isAnimatedMedia =
+      activeSlotType === 'video' || /\.gif(\?|$)/i.test(activeSlotSrc)
+
     ambilightEngine.start(
       () =>
         activeSlotType === 'video' ? videoRefs.current[activeSlot] : imgRefs.current[activeSlot],
       ambilight.intervalMs,
-      ambilight.smoothingAlpha
+      ambilight.smoothingAlpha,
+      isAnimatedMedia
     )
     return () => ambilightEngine.stop()
   }, [
@@ -452,7 +456,7 @@ export const WallpaperLayer: React.FC = () => {
                   onCanPlay={() => handleMediaReady(idx)}
                   onError={() => handleMediaError(idx)}
                   className="absolute -inset-4 max-w-none max-h-none w-[calc(100%+32px)] h-[calc(100%+32px)] object-cover"
-                  style={{ filter: 'blur(var(--bg-blur))' }}
+                  style={wallpaper.blurPx > 0 ? { filter: 'blur(var(--bg-blur))' } : undefined}
                 />
               ) : (
                 <img
@@ -464,12 +468,13 @@ export const WallpaperLayer: React.FC = () => {
                     }
                   }}
                   crossOrigin="anonymous"
+                  decoding="async"
                   src={slot.src}
                   alt="Wallpaper"
                   onLoad={() => handleMediaReady(idx)}
                   onError={() => handleMediaError(idx)}
                   className="absolute -inset-4 max-w-none max-h-none w-[calc(100%+32px)] h-[calc(100%+32px)] object-cover"
-                  style={{ filter: 'blur(var(--bg-blur))' }}
+                  style={wallpaper.blurPx > 0 ? { filter: 'blur(var(--bg-blur))' } : undefined}
                 />
               )}
             </div>

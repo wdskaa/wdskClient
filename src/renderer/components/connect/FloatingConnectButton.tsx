@@ -175,31 +175,41 @@ export const FloatingConnectButton: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Pulsing silhouette outline for custom PNG/image */}
+      {/* Pulsing silhouette outline for custom PNG/image (pre-rasterized static filter inside GPU-composited wrapper) */}
       {showPulse && activeImageSrc && (
         <div
           className="absolute inset-0 flex items-center justify-center pointer-events-none"
           style={{ opacity: idlePulseOpacity }}
         >
-          <img
-            src={activeImageSrc}
-            alt=""
-            aria-hidden="true"
-            className={`${pulseClass} absolute w-[172px] h-[172px] object-contain pointer-events-none select-none`}
-            style={{
-              filter: `brightness(1.25) drop-shadow(0 0 calc(var(--pulse-glow-px) * 0.5) rgba(${pulseRgbExpr}, 0.95)) drop-shadow(0 0 var(--pulse-glow-px) rgba(${pulseRgbExpr}, 0.72))`
-            }}
-          />
-          {isDoubleWave && (
+          <div
+            className={`${pulseClass} absolute inset-0 flex items-center justify-center pointer-events-none`}
+            style={{ willChange: 'transform, opacity', contain: 'layout style' }}
+          >
             <img
               src={activeImageSrc}
               alt=""
               aria-hidden="true"
-              className={`${pulseClass} wdsk-pulse-wave-2 absolute w-[172px] h-[172px] object-contain pointer-events-none select-none`}
+              className="w-[172px] h-[172px] object-contain pointer-events-none select-none"
               style={{
-                filter: `brightness(1.2) drop-shadow(0 0 var(--pulse-glow-px) rgba(${pulseRgbExpr}, 0.65))`
+                filter: `brightness(1.22) drop-shadow(0 0 var(--pulse-glow-px) rgba(${pulseRgbExpr}, 0.88))`
               }}
             />
+          </div>
+          {isDoubleWave && (
+            <div
+              className={`${pulseClass} wdsk-pulse-wave-2 absolute inset-0 flex items-center justify-center pointer-events-none`}
+              style={{ willChange: 'transform, opacity', contain: 'layout style' }}
+            >
+              <img
+                src={activeImageSrc}
+                alt=""
+                aria-hidden="true"
+                className="w-[172px] h-[172px] object-contain pointer-events-none select-none"
+                style={{
+                  filter: `brightness(1.18) drop-shadow(0 0 var(--pulse-glow-px) rgba(${pulseRgbExpr}, 0.65))`
+                }}
+              />
+            </div>
           )}
         </div>
       )}
@@ -207,7 +217,10 @@ export const FloatingConnectButton: React.FC<Props> = ({
       {/* Pulsing SVG outline matching the exact preset shape */}
       {showPulse && !activeImageSrc && (
         <div className="absolute inset-0 pointer-events-none" style={{ opacity: idlePulseOpacity }}>
-          <div className={`${pulseClass} absolute inset-0 pointer-events-none`}>
+          <div
+            className={`${pulseClass} absolute inset-0 pointer-events-none`}
+            style={{ willChange: 'transform, opacity', contain: 'layout style' }}
+          >
             <svg viewBox="0 0 200 200" className="w-full h-full overflow-visible">
               <path
                 d={preset.path}
@@ -220,7 +233,10 @@ export const FloatingConnectButton: React.FC<Props> = ({
             </svg>
           </div>
           {isDoubleWave && (
-            <div className={`${pulseClass} wdsk-pulse-wave-2 absolute inset-0 pointer-events-none`}>
+            <div
+              className={`${pulseClass} wdsk-pulse-wave-2 absolute inset-0 pointer-events-none`}
+              style={{ willChange: 'transform, opacity', contain: 'layout style' }}
+            >
               <svg viewBox="0 0 200 200" className="w-full h-full overflow-visible">
                 <path
                   d={preset.path}

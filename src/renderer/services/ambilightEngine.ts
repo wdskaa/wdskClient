@@ -16,6 +16,7 @@ export function hexToRgb(hex: string): [number, number, number] {
 }
 
 let lastSyncedAccent: { r: number; g: number; b: number; at: number } | null = null
+let lastAppliedHex: string | null = null
 const ACCENT_SYNC_INTERVAL_MS = 1000
 const ACCENT_SYNC_DELTA_THRESHOLD = 18
 
@@ -31,9 +32,12 @@ export function applyAccentVars(
   const hex =
     '#' + [rr, gg, bb].map((x) => x.toString(16).padStart(2, '0')).join('')
   const rgb = `${rr}, ${gg}, ${bb}`
-  const root = document.documentElement.style
-  root.setProperty('--acc', hex)
-  root.setProperty('--acc-rgb', rgb)
+  if (lastAppliedHex !== hex) {
+    lastAppliedHex = hex
+    const root = document.documentElement.style
+    root.setProperty('--acc', hex)
+    root.setProperty('--acc-rgb', rgb)
+  }
 
   if (!syncLiveToMain) return
 
@@ -75,15 +79,19 @@ export class AmbilightEngine {
   start(
     getSource: () => HTMLImageElement | HTMLVideoElement | null,
     intervalMs: number,
-    alpha: number
+    alpha: number,
+    isAnimated = true
   ): void {
     this.stop()
-    const tick = (): void => {
-      if (document.hidden) return
+    const sampleOnce = (effectiveAlpha: number): boolean => {
+      if (document.hidden) return false
+      if (isAnimated && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+        return false
+      }
       const src = getSource()
-      if (!src || !this.ctx) return
-      if (src instanceof HTMLVideoElement && src.readyState < 2) return
-      if (src instanceof HTMLImageElement && (!src.complete || src.naturalWidth === 0)) return
+      if (!src || !this.ctx) return false
+      if (src instanceof HTMLVideoElement && src.readyState < 2) return false
+      if (src instanceof HTMLImageElement && (!src.complete || src.naturalWidth === 0)) return false
 
       try {
         this.ctx.drawImage(src, 0, 0, 16, 16)
@@ -119,18 +127,36 @@ export class AmbilightEngine {
           const targetG = Math.min(255, bestG * boost)
           const targetB = Math.min(255, bestB * boost)
 
-          this.smoothR += (targetR - this.smoothR) * alpha
-          this.smoothG += (targetG - this.smoothG) * alpha
-          this.smoothB += (targetB - this.smoothB) * alpha
+          this.smoothR += (targetR - this.smoothR) * effectiveAlpha
+          this.smoothG += (targetG - this.smoothG) * effectiveAlpha
+          this.smoothB += (targetB - this.smoothB) * effectiveAlpha
           applyAccentVars(this.smoothR, this.smoothG, this.smoothB, true)
         }
+        return true
       } catch {
         // Ignore cross-origin or transient decode errors
+        return false
       }
     }
 
-    tick()
-    this.timer = window.setInterval(tick, Math.max(250, intervalMs))
+    if (!isAnimated) {
+      // Static image: sample once immediately (no continuous GPU->CPU readback interval)
+      if (!sampleOnce(1)) {
+        let attempts = 0
+        this.timer = window.setInterval(() => {
+          attempts += 1
+          if (sampleOnce(1) || attempts >= 10) {
+            this.stop()
+          }
+        }, 250)
+      }
+      return
+    }
+
+    sampleOnce(alpha)
+    this.timer = window.setInterval(() => {
+      sampleOnce(alpha)
+    }, Math.max(350, intervalMs))
   }
 
   stop(): void {

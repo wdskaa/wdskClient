@@ -84,6 +84,7 @@ export const App: React.FC = () => {
   const [windowHidden, setWindowHidden] = useState<boolean>(
     () => document.hidden || new URLSearchParams(window.location.search).get('minimized') === '1'
   )
+  const [windowFocused, setWindowFocused] = useState<boolean>(() => !document.hidden && document.hasFocus())
   const [whatsNewOpen, setWhatsNewOpen] = useState(false)
   const whatsNewAutoShownRef = useRef(false)
   const notifiedUpdateToastRef = useRef<string | null>(null)
@@ -121,12 +122,21 @@ export const App: React.FC = () => {
     const offVisibility = window.wdsk.onEvent('window:visibility', ({ hidden }) => {
       setWindowHidden(hidden)
     })
-    const onVisChange = (): void => setWindowHidden(document.hidden)
+    const onVisChange = (): void => {
+      setWindowHidden(document.hidden)
+      setWindowFocused(!document.hidden && document.hasFocus())
+    }
+    const onFocus = (): void => setWindowFocused(true)
+    const onBlur = (): void => setWindowFocused(false)
     document.addEventListener('visibilitychange', onVisChange)
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('blur', onBlur)
     return () => {
       offTick()
       offVisibility()
       document.removeEventListener('visibilitychange', onVisChange)
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('blur', onBlur)
     }
   }, [init, pushTick])
 
@@ -302,7 +312,8 @@ export const App: React.FC = () => {
     anim.enabled && anim.microInteractions ? 'micro-anim-on' : '',
     anim.enabled && anim.ambientOrbs ? '' : 'orbs-off',
     surface.cleanMode ? 'clean-mode' : '',
-    surface.glassBlur ? 'glass-blur-on' : 'glass-blur-off'
+    surface.glassBlur ? 'glass-blur-on' : 'glass-blur-off',
+    windowHidden || !windowFocused ? 'window-unfocused' : ''
   ].join(' ')
 
   const handleSidebarResizeStart = (e: React.PointerEvent): void => {

@@ -8,8 +8,26 @@ interface Props {
 export const RealtimeTrafficCanvas: React.FC<Props> = ({ accentKey }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const accentCacheRef = useRef<{ acc: string; accRgb: string }>({
+    acc: '#22d3ee',
+    accRgb: '34, 211, 238'
+  })
   const history = useTelemetryStore((s) => s.history)
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const cs = getComputedStyle(canvas)
+    const acc = cs.getPropertyValue('--acc').trim()
+    const accRgb = cs.getPropertyValue('--acc-rgb').trim()
+    if (acc || accRgb) {
+      accentCacheRef.current = {
+        acc: acc || '#22d3ee',
+        accRgb: accRgb || '34, 211, 238'
+      }
+    }
+  }, [accentKey])
 
   useEffect(() => {
     const el = wrapRef.current
@@ -30,9 +48,13 @@ export const RealtimeTrafficCanvas: React.FC<Props> = ({ accentKey }) => {
     const { w, h } = size
     if (!canvas || w < 10 || h < 10) return
 
-    const dpr = window.devicePixelRatio || 1
-    canvas.width = Math.max(1, Math.floor(w * dpr))
-    canvas.height = Math.max(1, Math.floor(h * dpr))
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+    const targetW = Math.max(1, Math.floor(w * dpr))
+    const targetH = Math.max(1, Math.floor(h * dpr))
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW
+      canvas.height = targetH
+    }
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -53,10 +75,14 @@ export const RealtimeTrafficCanvas: React.FC<Props> = ({ accentKey }) => {
     const pts = history.length >= 2 ? history : Array.from({ length: 24 }, () => ({ downBps: 0, upBps: 0 }))
     const maxBps = Math.max(125_000, ...pts.map((p) => Math.max(p.downBps, p.upBps)))
 
-    // Read local --acc from canvas element so per-widget Inspector accentColor applies
-    const cs = getComputedStyle(canvas)
-    const acc = cs.getPropertyValue('--acc').trim() || '#22d3ee'
-    const accRgb = cs.getPropertyValue('--acc-rgb').trim() || '34, 211, 238'
+    // Use cached per-widget Inspector color or live root Ambilight var without per-tick getComputedStyle
+    const rootStyle = document.documentElement.style
+    const acc = accentKey
+      ? accentCacheRef.current.acc
+      : rootStyle.getPropertyValue('--acc').trim() || accentCacheRef.current.acc
+    const accRgb = accentKey
+      ? accentCacheRef.current.accRgb
+      : rootStyle.getPropertyValue('--acc-rgb').trim() || accentCacheRef.current.accRgb
 
     const padTop = Math.min(8, Math.max(3, h * 0.1))
     const padBottom = Math.min(6, Math.max(2, h * 0.08))

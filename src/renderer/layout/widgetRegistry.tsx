@@ -112,9 +112,10 @@ const ConnectStatusTextWidget: React.FC<{ widget: WidgetInstance }> = ({ widget 
   const [now, setNow] = useState(Date.now())
 
   useEffect(() => {
+    if (coreStatus.state !== 'connected') return
     const id = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(id)
-  }, [])
+  }, [coreStatus.state])
 
   const connected = coreStatus.state === 'connected'
   const busy = coreStatus.state === 'connecting' || coreStatus.state === 'reloading'
