@@ -1,49 +1,44 @@
-# Подпись обновлений wdskClient v3.0 (Ed25519 / minisign)
+# Подпись обновлений и публикация релиза wdskClient v3.0+ (Ed25519 / minisign)
 
-Автообновление в `wdskClient v3.0` использует `tauri-plugin-updater` с криптографической проверкой подписи **Ed25519 (minisign)** (fail-closed до остановки VPN и запуска NSIS).
+Автообновление в `wdskClient v3.0+` использует `tauri-plugin-updater` с криптографической проверкой подписи **Ed25519 (minisign)** (fail-closed до остановки VPN и запуска NSIS).
 
 ## 1. Первичная генерация пары ключей
-
-Запустите скрипт из корня репозитория:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/generate-updater-keys.ps1
 ```
 
-Скрипт вызовет `npx.cmd tauri signer generate -w "$env:USERPROFILE\.tauri-keys\wdskClient.key"`:
 - Приватный ключ сохраняется **строго вне репозитория** (`%USERPROFILE%\.tauri-keys\wdskClient.key`).
-- В `.gitignore` дополнительно заблокированы `*.key`, `*.key.pub` и `.tauri-keys/`.
-- Скопируйте содержимое `%USERPROFILE%\.tauri-keys\wdskClient.key.pub` в `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`.
+- В `.gitignore` заблокированы `*.key`, `*.key.pub` и `.tauri-keys/`.
+- Публичный ключ из `%USERPROFILE%\.tauri-keys\wdskClient.key.pub` зашивается в `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`.
 
-> **Важно:** В репозитории до локальной генерации хранится синтаксически валидный placeholder-ключ (`WDSK_PLACEHOLDER_REPLACE_BEFORE_RELEASE`), к которому **не существует** приватного ключа. Перед публикацией боевого релиза v3.0 обязательно замените его на ваш реальный `pubkey`.
-
-## 2. Сборка подписанного релиза
+## 2. Сборка подписанного релиза и подготовка переходного комплекта (`v2.6.x` → `v3.0`)
 
 ```powershell
 $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -Raw "$env:USERPROFILE\.tauri-keys\wdskClient.key")
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<ваш пароль>"
+
 cargo build --release -p wdsk-service
-npx.cmd tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'
+npx.cmd tauri build --config src-tauri/tauri.release.conf.json --config '{"bundle":{"createUpdaterArtifacts":true}}'
+node scripts/prepare-v3-release.mjs --require-sig
 ```
 
-После сборки Tauri создаст в `target/release/bundle/nsis/`:
-- `wdskClient_<version>_x64-setup.exe`
-- `wdskClient_<version>_x64-setup.exe.sig`
+Скрипт `scripts/prepare-v3-release.mjs` сформирует в `dist/release-v3.0/` единый комплект артефактов, совместимый **одновременно** с апдейтером `v2.6.x` и Ed25519-апдейтером `v3.0+`:
+- `wdskClient-Setup-v3.0.exe` — подписанный per-machine NSIS-установщик (единый бинарник для `v2.6.x` и `v3.0+`);
+- `SHA256SUMS.txt` — контрольная сумма SHA-256 для fail-closed апдейтера `v2.6.1`/`v2.6.2`;
+- `wdskClient-Setup-v3.0.exe.sig` — Ed25519 подпись установщика;
+- `latest.json` — манифест `tauri-plugin-updater` для `v3.0+`;
+- `release-notes.md` — готовые заметки релиза в UTF-8 без BOM для `gh release create`.
 
-## 3. Формат `latest.json` для GitHub Releases
+## 3. Загрузка на GitHub Releases
 
-Загрузите `.exe`, `.exe.sig` и `latest.json` в GitHub Release (`https://github.com/wdskaa/wdskClient/releases/latest/download/latest.json`):
-
-```json
-{
-  "version": "3.0.0",
-  "notes": "Описание изменений релиза",
-  "pub_date": "2026-12-23T00:00:00Z",
-  "platforms": {
-    "windows-x86_64": {
-      "signature": "<содержимое .exe.sig>",
-      "url": "https://github.com/wdskaa/wdskClient/releases/download/v3.0.0/wdskClient_3.0.0_x64-setup.exe"
-    }
-  }
-}
+```powershell
+gh release create v3.0 `
+  "dist\release-v3.0\wdskClient-Setup-v3.0.exe" `
+  "dist\release-v3.0\SHA256SUMS.txt" `
+  "dist\release-v3.0\wdskClient-Setup-v3.0.exe.sig" `
+  "dist\release-v3.0\latest.json" `
+  --title "wdskClient v3.0" `
+  --notes-file "dist\release-v3.0\release-notes.md" `
+  --latest
 ```

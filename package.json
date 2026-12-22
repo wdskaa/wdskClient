@@ -1,27 +1,21 @@
 {
   "name": "wdsk-client",
-  "version": "2.6.2",
+  "version": "3.0.0",
   "description": "wdskClient",
-  "main": "./out/main/index.js",
   "author": "wdsk",
   "license": "MIT",
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "npm run typecheck && electron-vite build",
-    "start": "electron-vite preview",
-    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
-    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
-    "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "dev": "tauri dev",
+    "build": "npm run typecheck && vite build --config vite.tauri.config.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.web.json --composite false",
     "test": "vitest run",
-    "build:win": "npm run build && electron-builder --win --dir",
-    "build:setup": "npm run build && electron-builder --win nsis && node scripts/generate-checksums.mjs",
     "tauri:dev": "tauri dev",
-    "tauri:build": "cargo build --release -p wdsk-service && tauri build --config src-tauri/tauri.release.conf.json"
+    "tauri:build": "cargo build --release -p wdsk-service && tauri build --config src-tauri/tauri.release.conf.json",
+    "release:prepare": "node scripts/prepare-v3-release.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
     "lucide-react": "^0.475.0",
-    "ws": "^8.18.0",
     "zod": "^3.24.2",
     "zustand": "^5.0.3"
   },
@@ -31,64 +25,12 @@
     "@types/node": "^22.13.4",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
-    "@types/ws": "^8.5.14",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^34.2.0",
-    "electron-builder": "^25.1.8",
-    "electron-vite": "^3.1.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.1.1",
     "vitest": "^3.0.7"
-  },
-  "build": {
-    "appId": "com.wdsk.client",
-    "productName": "wdskClient",
-    "directories": {
-      "buildResources": "resources",
-      "output": "dist"
-    },
-    "files": [
-      "out/**/*",
-      "resources/icons/**/*"
-    ],
-    "extraResources": [
-      {
-        "from": "resources/icons",
-        "to": "icons"
-      },
-      {
-        "from": "resources/bin",
-        "to": "bin"
-      }
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "requestedExecutionLevel": "requireAdministrator",
-      "icon": "resources/icons/app.ico"
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "wdskClient",
-      "installerIcon": "resources/icons/app.ico",
-      "uninstallerIcon": "resources/icons/app.ico",
-      "installerHeaderIcon": "resources/icons/app.ico",
-      "runAfterFinish": true,
-      "deleteAppDataOnUninstall": false,
-      "artifactName": "wdskClient-Setup-${version}.exe"
-    }
   }
 }

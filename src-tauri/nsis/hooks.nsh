@@ -57,7 +57,13 @@
 
   ; 4. Seamless migration from Electron v2.6.x (per-user %LOCALAPPDATA%\Programs\wdskClient)
   ;    Strictly preserves user data in %APPDATA%\wdskClient!
+  ;    Also guard against v2.6.x updater passing `/S /D=%LOCALAPPDATA%\Programs\wdskClient`:
+  ;    v3.0 MUST always install into per-machine `$PROGRAMFILES64\wdskClient` so `wdsk-service`
+  ;    can verify `wdskClient.exe` in a non-user-writable directory.
   SetShellVarContext current
+  StrCmp $INSTDIR "$LOCALAPPDATA\Programs\wdskClient" 0 _wdsk_instdir_ok
+    StrCpy $INSTDIR "$PROGRAMFILES64\wdskClient"
+  _wdsk_instdir_ok:
   IfFileExists "$LOCALAPPDATA\Programs\wdskClient\Uninstall wdskClient.exe" 0 _wdsk_skip_v2_uninst
     ExecWait '"$LOCALAPPDATA\Programs\wdskClient\Uninstall wdskClient.exe" /S'
     Sleep 1500
@@ -123,6 +129,14 @@
   nsExec::ExecToStack '"$SYSDIR\sc.exe" start wdsk-service'
   Pop $0
   Pop $1
+
+  ; 5. During silent upgrade (e.g. from Electron v2.6.x `/S /D=...`), relaunch the new
+  ;    per-machine UI via explorer.exe (de-elevated) because v2.6.x's apply-update.ps1
+  ;    only checks the old per-user path which was removed in PREINSTALL.
+  ;    `tauri-plugin-single-instance` guarantees no duplicate windows if passive updater also launches.
+  IfSilent 0 _wdsk_skip_silent_relaunch
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\wdskClient.exe"'
+  _wdsk_skip_silent_relaunch:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
