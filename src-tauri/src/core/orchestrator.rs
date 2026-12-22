@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use wdsk_protocol::dto::{ChromePolicySpec, CoreModeDto, CoreStartSpec, CoreStateDto, CoreStatusDto, TunStackDto};
@@ -499,6 +499,91 @@ impl VpnOrchestrator {
                 }
                 GameSwitchAction::Disconnect { .. } => {
                     let _ = self.disconnect_locked().await;
+                }
+            }
+
+            // Show non-activating Game HUD overlay using cached Live Ambilight accent (works even when main window is destroyed in tray)
+            if ev.kind == ProcessKind::Game
+                && cfg
+                    .pointer("/gameHud/enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            {
+                if let Some(app_state) = self.app.try_state::<crate::state::AppState>() {
+                    let live_accent = app_state
+                        .last_live_accent
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let accent =
+                        crate::windows::hud_window::resolve_hud_accent(&cfg, live_accent.as_ref());
+                    let corner = cfg
+                        .pointer("/gameHud/corner")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("top-right")
+                        .to_string();
+                    let duration_ms = cfg
+                        .pointer("/gameHud/durationMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(4200);
+                    let kind = if ev.active { "enter" } else { "exit" }.to_string();
+                    let game_name = ev
+                        .process_name
+                        .trim_end_matches(".exe")
+                        .trim_end_matches(".EXE");
+                    let target_srv_id = cfg
+                        .get("activeMainServerId")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| cfg.get("defaultGameServerId").and_then(|v| v.as_str()));
+                    let srv = target_srv_id.and_then(|tid| {
+                        servers
+                            .iter()
+                            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(tid))
+                    });
+                    let server_name = srv
+                        .and_then(|s| s.get("name").and_then(|v| v.as_str()))
+                        .unwrap_or("VPN")
+                        .to_string();
+                    let country_code = srv
+                        .and_then(|s| s.get("countryCode").and_then(|v| v.as_str()))
+                        .unwrap_or("UN")
+                        .to_string();
+                    let latency_ms = srv
+                        .and_then(|s| s.get("lastLatencyMs").and_then(|v| v.as_u64()))
+                        .map(|ms| ms as u32);
+                    let title_line = if ev.active {
+                        format!("{game_name} · Игровой сервер")
+                    } else {
+                        format!("{game_name} · Игра закрыта")
+                    };
+                    let subtitle_prefix = if ev.active {
+                        None
+                    } else {
+                        Some("Возврат:".to_string())
+                    };
+                    let payload = crate::windows::hud_window::GameHudPayload {
+                        id: 0,
+                        kind,
+                        corner,
+                        duration_ms,
+                        title_line,
+                        subtitle_prefix,
+                        server_name,
+                        country_code,
+                        latency_ms,
+                        badge_text: None,
+                        accent_hex: accent.accent_hex,
+                        accent_rgb: accent.accent_rgb,
+                        use_brand_gradient: accent.use_brand_gradient,
+                        is_disconnected: Some(
+                            self.pipe.cached_core_status().state == CoreStateDto::Disconnected,
+                        ),
+                    };
+                    let hud_mgr = Arc::clone(&app_state.hud_window);
+                    let app_h = self.app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        hud_mgr.show(app_h, payload).await;
+                    });
                 }
             }
         }

@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../target/release/wdsk-service.exe": "wdsk-service.exe",
+      "../resources/bin/*": "bin/"
+    }
+  }
+}

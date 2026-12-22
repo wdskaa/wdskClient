@@ -16,7 +16,7 @@
     "build:win": "npm run build && electron-builder --win --dir",
     "build:setup": "npm run build && electron-builder --win nsis && node scripts/generate-checksums.mjs",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "cargo build --release -p wdsk-service && tauri build --config src-tauri/tauri.release.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

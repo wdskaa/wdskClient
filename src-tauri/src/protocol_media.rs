@@ -20,16 +20,37 @@ pub struct MediaResponse {
     pub content_type: &'static str,
     pub content_range: Option<String>,
     pub csp: Option<&'static str>,
+    pub allow_origin: Option<&'static str>,
+    pub is_preflight: bool,
     pub body: Vec<u8>,
 }
 
+/// Maps a request `Origin` header to an allowed CORS origin for WebView2 canvas extraction.
+/// Rejects arbitrary untrusted web origins (`None`), while permitting Tauri's app origins
+/// (`http://tauri.localhost`, `https://tauri.localhost`, `tauri://localhost`) and dev server in debug builds.
+pub fn resolve_cors_origin(origin: Option<&str>) -> Option<&'static str> {
+    match origin.map(str::trim) {
+        None | Some("") => Some("http://tauri.localhost"),
+        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
+        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        Some("tauri://localhost") => Some("tauri://localhost"),
+        #[cfg(debug_assertions)]
+        Some("http://localhost:1420") => Some("http://localhost:1420"),
+        #[cfg(debug_assertions)]
+        Some("http://127.0.0.1:1420") => Some("http://127.0.0.1:1420"),
+        _ => None,
+    }
+}
+
 impl MediaResponse {
-    fn text(status: u16, msg: &'static str) -> Self {
+    fn text(status: u16, msg: &'static str, allow_origin: Option<&'static str>) -> Self {
         Self {
             status,
             content_type: "text/plain; charset=utf-8",
             content_range: None,
             csp: None,
+            allow_origin,
+            is_preflight: false,
             body: msg.as_bytes().to_vec(),
         }
     }
@@ -39,10 +60,25 @@ impl MediaResponse {
             .status(self.status)
             .header("Content-Type", self.content_type)
             .header("Accept-Ranges", "bytes")
-            .header("Access-Control-Allow-Origin", "*")
             .header("Cross-Origin-Resource-Policy", "cross-origin")
             .header("Cache-Control", "no-store")
+            .header("Vary", "Origin")
             .header("Content-Length", self.body.len().to_string());
+
+        if let Some(origin) = self.allow_origin {
+            builder = builder
+                .header("Access-Control-Allow-Origin", origin)
+                .header(
+                    "Access-Control-Expose-Headers",
+                    "Content-Range, Content-Length, Accept-Ranges",
+                );
+            if self.is_preflight {
+                builder = builder
+                    .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                    .header("Access-Control-Allow-Headers", "Range")
+                    .header("Access-Control-Max-Age", "86400");
+            }
+        }
 
         if let Some(cr) = self.content_range {
             builder = builder.header("Content-Range", cr);
@@ -113,12 +149,36 @@ fn parse_byte_range(header: &str, file_len: u64) -> Option<(u64, u64)> {
     Some((start, clamped_end))
 }
 
+/// Convenience wrapper defaulting to `GET` with `http://tauri.localhost` origin.
+pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> MediaResponse {
+    serve_media_request_with_cors("GET", uri, range_header, Some("http://tauri.localhost")).await
+}
+
 /// Pure testable handler for `wdsk-media` (`http://wdsk-media.localhost/local?path=...`).
 /// Enforces UNC/NUL/traversal blocks, canonicalization, 15-extension allowlist, HTTP `Range` (`206`/`416`),
-/// CORS `*` for Live Ambilight canvas extraction, and `sandbox` CSP for `.svg`.
-pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> MediaResponse {
+/// allowlisted CORS headers + `OPTIONS` preflight for Live Ambilight canvas extraction, and `sandbox` CSP for `.svg`.
+pub async fn serve_media_request_with_cors(
+    method: &str,
+    uri: &str,
+    range_header: Option<&str>,
+    origin_header: Option<&str>,
+) -> MediaResponse {
+    let allow_origin = resolve_cors_origin(origin_header);
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        return MediaResponse {
+            status: 204,
+            content_type: "text/plain; charset=utf-8",
+            content_range: None,
+            csp: None,
+            allow_origin,
+            is_preflight: true,
+            body: Vec::new(),
+        };
+    }
+
     let Ok(parsed) = Url::parse(uri) else {
-        return MediaResponse::text(400, "Bad Request");
+        return MediaResponse::text(400, "Bad Request", allow_origin);
     };
 
     let raw_path = parsed
@@ -139,15 +199,15 @@ pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> Media
         || has_parent_dir
         || !path.is_absolute()
     {
-        return MediaResponse::text(403, "Forbidden");
+        return MediaResponse::text(403, "Forbidden", allow_origin);
     }
 
     let Ok(canonical) = tokio::fs::canonicalize(path).await else {
-        return MediaResponse::text(404, "Not Found");
+        return MediaResponse::text(404, "Not Found", allow_origin);
     };
     let canon_str = canonical.to_string_lossy();
     if canon_str.starts_with(r"\\?\UNC\") || canon_str.starts_with(r"\\?\unc\") {
-        return MediaResponse::text(403, "Forbidden");
+        return MediaResponse::text(403, "Forbidden", allow_origin);
     }
 
     let ext = canonical
@@ -156,14 +216,14 @@ pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> Media
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if !ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
-        return MediaResponse::text(403, "Forbidden");
+        return MediaResponse::text(403, "Forbidden", allow_origin);
     }
 
     let Ok(meta) = tokio::fs::metadata(&canonical).await else {
-        return MediaResponse::text(404, "Not Found");
+        return MediaResponse::text(404, "Not Found", allow_origin);
     };
     if !meta.is_file() {
-        return MediaResponse::text(404, "Not Found");
+        return MediaResponse::text(404, "Not Found", allow_origin);
     }
 
     let file_len = meta.len();
@@ -181,20 +241,22 @@ pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> Media
                 content_type: "text/plain; charset=utf-8",
                 content_range: Some(format!("bytes */{file_len}")),
                 csp: None,
+                allow_origin,
+                is_preflight: false,
                 body: b"Range Not Satisfiable".to_vec(),
             };
         };
 
         let chunk_len = (end - start + 1) as usize;
         let Ok(mut file) = tokio::fs::File::open(&canonical).await else {
-            return MediaResponse::text(404, "Not Found");
+            return MediaResponse::text(404, "Not Found", allow_origin);
         };
         if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return MediaResponse::text(500, "Seek Failed");
+            return MediaResponse::text(500, "Seek Failed", allow_origin);
         }
         let mut buf = vec![0u8; chunk_len];
         if file.read_exact(&mut buf).await.is_err() {
-            return MediaResponse::text(500, "Read Failed");
+            return MediaResponse::text(500, "Read Failed", allow_origin);
         }
 
         return MediaResponse {
@@ -202,6 +264,8 @@ pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> Media
             content_type,
             content_range: Some(format!("bytes {start}-{end}/{file_len}")),
             csp,
+            allow_origin,
+            is_preflight: false,
             body: buf,
         };
     }
@@ -211,23 +275,25 @@ pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> Media
         let end = (MAX_RANGE_CHUNK - 1).min(file_len - 1);
         let chunk_len = (end + 1) as usize;
         let Ok(mut file) = tokio::fs::File::open(&canonical).await else {
-            return MediaResponse::text(404, "Not Found");
+            return MediaResponse::text(404, "Not Found", allow_origin);
         };
         let mut buf = vec![0u8; chunk_len];
         if file.read_exact(&mut buf).await.is_err() {
-            return MediaResponse::text(500, "Read Failed");
+            return MediaResponse::text(500, "Read Failed", allow_origin);
         }
         return MediaResponse {
             status: 206,
             content_type,
             content_range: Some(format!("bytes 0-{end}/{file_len}")),
             csp,
+            allow_origin,
+            is_preflight: false,
             body: buf,
         };
     }
 
     let Ok(body) = tokio::fs::read(&canonical).await else {
-        return MediaResponse::text(404, "Not Found");
+        return MediaResponse::text(404, "Not Found", allow_origin);
     };
 
     MediaResponse {
@@ -235,6 +301,8 @@ pub async fn serve_media_request(uri: &str, range_header: Option<&str>) -> Media
         content_type,
         content_range: None,
         csp,
+        allow_origin,
+        is_preflight: false,
         body,
     }
 }
@@ -352,5 +420,97 @@ mod tests {
         assert_eq!(r_wall.body, wall_bytes);
 
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn sets_allowlisted_cors_vary_and_handles_options_preflight() {
+        let dir = std::env::temp_dir().join(format!(
+            "wdsk_media_cors_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("wall.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let uri = media_uri(&img_path);
+
+        // 1) Production Tauri origin gets exact ACAO + Vary: Origin + Expose-Headers
+        let ok_resp = serve_media_request_with_cors(
+            "GET",
+            &uri,
+            None,
+            Some("http://tauri.localhost"),
+        )
+        .await
+        .into_http_response();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            ok_resp.headers().get("Vary").and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+        assert!(ok_resp.headers().get("Access-Control-Expose-Headers").is_some());
+
+        // 2) HTTPS Tauri origin is also allowed
+        let https_resp = serve_media_request_with_cors(
+            "GET",
+            &uri,
+            None,
+            Some("https://tauri.localhost"),
+        )
+        .await
+        .into_http_response();
+        assert_eq!(
+            https_resp
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://tauri.localhost")
+        );
+
+        // 3) OPTIONS preflight returns 204 with Allow-Methods and Allow-Headers
+        let preflight = serve_media_request_with_cors(
+            "OPTIONS",
+            &uri,
+            None,
+            Some("http://tauri.localhost"),
+        )
+        .await
+        .into_http_response();
+        assert_eq!(preflight.status().as_u16(), 204);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://tauri.localhost")
+        );
+        assert!(preflight
+            .headers()
+            .get("Access-Control-Allow-Methods")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("GET") && v.contains("OPTIONS")));
+
+        // 4) Untrusted foreign origin does NOT receive Access-Control-Allow-Origin
+        let evil_resp = serve_media_request_with_cors(
+            "GET",
+            &uri,
+            None,
+            Some("https://evil.example"),
+        )
+        .await
+        .into_http_response();
+        assert!(evil_resp
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,8 @@ release/
 !.env.example
 *.pem
 *.key
+*.key.pub
+.tauri-keys/
 *.pfx
 *.p12
 *.crt

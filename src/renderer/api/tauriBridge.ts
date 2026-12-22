@@ -1,11 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import type { PushEventMap, WdskApi } from '../../shared/types/ipc'
+import type { NavTabId, PushEventMap, WdskApi } from '../../shared/types/ipc'
 import { isTauriRuntime } from './mediaUrl'
-
-function notImplementedStage3(feature: string): Promise<never> {
-  return invoke<never>('stage_3_stub', { feature })
-}
 
 export function createTauriWdskApi(): WdskApi {
   return {
@@ -94,10 +90,13 @@ export function createTauriWdskApi(): WdskApi {
       }
     },
     tray: {
-      // STAGE_3: lazy #tray popup window controls
-      hide: () => undefined,
-      resize: () => undefined,
-      openTab: () => Promise.resolve(),
+      hide: () => {
+        void invoke('tray_hide').catch(() => undefined)
+      },
+      resize: (height) => {
+        void invoke('tray_resize', { height }).catch(() => undefined)
+      },
+      openTab: (tab) => invoke('tray_open_tab', { tab }),
       importClipboard: () => invoke('tray_import_clipboard'),
       copyText: (text) => {
         void invoke('tray_copy_text', { text }).catch(() => undefined)
@@ -105,9 +104,10 @@ export function createTauriWdskApi(): WdskApi {
       getLastTelemetry: () => invoke('tray_get_last_telemetry')
     },
     hud: {
-      // STAGE_3: lazy #hud window with WS_EX_NOACTIVATE
-      test: () => notImplementedStage3('hud:test'),
-      ready: () => undefined
+      test: (kind) => invoke('hud_test', { kind }),
+      ready: () => {
+        void invoke('hud_ready').catch(() => undefined)
+      }
     },
     theme: {
       syncLiveAccent: (hex, rgb) => {
@@ -116,10 +116,9 @@ export function createTauriWdskApi(): WdskApi {
     },
     updater: {
       getState: () => invoke('updater_get_state'),
-      check: () => invoke('updater_get_state'),
-      // STAGE_3: tauri-plugin-updater (Ed25519) + NSIS
-      downloadAndInstall: () => notImplementedStage3('updater:downloadAndInstall'),
-      cancel: () => Promise.resolve(),
+      check: (manual) => invoke('updater_check', { manual: Boolean(manual) }),
+      downloadAndInstall: () => invoke('updater_download_and_install'),
+      cancel: () => invoke('updater_cancel'),
       openReleasePage: () => invoke('updater_open_release_page'),
       openRepoPage: () => invoke('updater_open_repo_page')
     },
@@ -153,6 +152,15 @@ export function createTauriWdskApi(): WdskApi {
       }
     }
   }
+}
+
+/**
+ * Syncs active navigation tab to Rust MainWindowManager so recreating the window
+ * after destroy-on-tray restores the exact active tab seamlessly.
+ */
+export function syncActiveTabToTauri(tab: NavTabId): void {
+  if (!isTauriRuntime()) return
+  void invoke('window_set_active_tab', { tab }).catch(() => undefined)
 }
 
 /**

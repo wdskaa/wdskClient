@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -26,11 +26,27 @@ use crate::state::{AppState, LiveAccent};
 use crate::system::ai_launcher::launch_ai_app;
 use crate::system::autostart::set_user_autostart;
 use crate::system::hotkeys::default_hotkeys_config;
+use crate::system::updater::{is_allowed_release_url, UpdateStateDto};
+use crate::windows::hud_window::{parse_hex_to_rgb, resolve_hud_accent, GameHudPayload};
 
-const STAGE_3_ERR: &str = "NOT_IMPLEMENTED_STAGE_3";
 const MAX_IMPORT_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 const GITHUB_REPO_URL: &str = "https://github.com/wdskaa/wdskClient";
 const GITHUB_RELEASES_URL: &str = "https://github.com/wdskaa/wdskClient/releases";
+
+/// Pure window-label authorization check (defense-in-depth alongside Tauri capabilities).
+pub fn check_window_label(label: &str, allowed: &[&str]) -> Result<(), String> {
+    if allowed.contains(&label) {
+        Ok(())
+    } else {
+        Err(format!(
+            "forbidden: window '{label}' is not permitted to invoke this command"
+        ))
+    }
+}
+
+fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    check_window_label(window.label(), allowed)
+}
 
 fn random_hex_id(prefix: &str) -> String {
     let mut b = [0u8; 4];
@@ -41,16 +57,19 @@ fn random_hex_id(prefix: &str) -> String {
 // --- Config & Theme Presets ---
 
 #[tauri::command]
-pub fn config_get(state: State<'_, AppState>) -> Value {
-    state.store.get_config()
+pub fn config_get(window: WebviewWindow, state: State<'_, AppState>) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
+    Ok(state.store.get_config())
 }
 
 #[tauri::command]
 pub fn config_patch(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     partial: Value,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let has_hotkeys = partial.get("hotkeys").is_some();
     let updated = state.store.patch_config(partial)?;
     if has_hotkeys {
@@ -65,9 +84,11 @@ pub fn config_patch(
 
 #[tauri::command]
 pub async fn config_export(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
+    require_window(&window, &["main"])?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -94,9 +115,11 @@ pub async fn config_export(
 
 #[tauri::command]
 pub async fn config_import(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<Value>, String> {
+    require_window(&window, &["main"])?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -130,9 +153,11 @@ pub async fn config_import(
 
 #[tauri::command]
 pub async fn config_export_theme(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
+    require_window(&window, &["main"])?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -159,9 +184,11 @@ pub async fn config_export_theme(
 
 #[tauri::command]
 pub async fn config_import_theme(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<Value>, String> {
+    require_window(&window, &["main"])?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -200,7 +227,12 @@ pub async fn config_import_theme(
 }
 
 #[tauri::command]
-pub async fn config_pick_media(app: AppHandle, kind: String) -> Result<Option<String>, String> {
+pub async fn config_pick_media(
+    window: WebviewWindow,
+    app: AppHandle,
+    kind: String,
+) -> Result<Option<String>, String> {
+    require_window(&window, &["main"])?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app.dialog().file();
     dialog = match kind.as_str() {
@@ -237,12 +269,18 @@ pub async fn config_pick_media(app: AppHandle, kind: String) -> Result<Option<St
 }
 
 #[tauri::command]
-pub fn config_set_auto_start(enabled: bool) -> Result<bool, String> {
+pub fn config_set_auto_start(window: WebviewWindow, enabled: bool) -> Result<bool, String> {
+    require_window(&window, &["main"])?;
     set_user_autostart(enabled).map_err(|e| format!("autostart update failed: {e}"))
 }
 
 #[tauri::command]
-pub fn config_open_data_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub fn config_open_data_dir(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     app.opener()
         .open_path(state.store.data_dir().to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| e.to_string())
@@ -251,26 +289,40 @@ pub fn config_open_data_dir(app: AppHandle, state: State<'_, AppState>) -> Resul
 // --- Core & VPN Orchestration ---
 
 #[tauri::command]
-pub async fn core_get_status(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn core_get_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     Ok(state.orchestrator.effective_status_json().await)
 }
 
 #[tauri::command]
-pub async fn core_connect(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn core_connect(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     state.orchestrator.connect_with_initial_watcher_sync().await
 }
 
 #[tauri::command]
-pub async fn core_disconnect(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn core_disconnect(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     state.orchestrator.disconnect().await
 }
 
 #[tauri::command]
 pub async fn core_set_mode(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     mode: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let updated = state.store.patch_config(json!({ "mode": mode }))?;
     let _ = app.emit("config:updated", &updated);
     let st = state.pipe.cached_core_status();
@@ -283,10 +335,12 @@ pub async fn core_set_mode(
 
 #[tauri::command]
 pub async fn core_set_routing_mode(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     mode: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     let tun_enabled = mode == "tun";
     let updated = state.store.patch_config(json!({
         "network": {
@@ -305,11 +359,13 @@ pub async fn core_set_routing_mode(
 
 #[tauri::command]
 pub async fn core_select_server(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     server_id: String,
     role: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     let cfg = state.store.get_config();
     let patch = if role == "game" {
         json!({ "defaultGameServerId": server_id })
@@ -332,7 +388,11 @@ pub async fn core_select_server(
 }
 
 #[tauri::command]
-pub async fn core_launch_happ(state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn core_launch_happ(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let exe_path = cfg
         .pointer("/network/happExePath")
@@ -349,17 +409,20 @@ pub async fn core_launch_happ(state: State<'_, AppState>) -> Result<bool, String
 // --- Servers & Subscriptions ---
 
 #[tauri::command]
-pub fn servers_list(state: State<'_, AppState>) -> Vec<Value> {
-    state.store.get_servers()
+pub fn servers_list(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    require_window(&window, &["main", "tray"])?;
+    Ok(state.store.get_servers())
 }
 
 #[tauri::command]
 pub async fn servers_add_subscription(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     custom_name: Option<String>,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let sub_id = random_hex_id("sub");
     let fallback_name = custom_name
         .as_deref()
@@ -434,10 +497,12 @@ pub async fn servers_add_subscription(
 
 #[tauri::command]
 pub fn servers_upsert_json(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     payload: Value,
 ) -> Result<Vec<Value>, String> {
+    require_window(&window, &["main"])?;
     let raw_json = payload
         .get("rawJson")
         .and_then(|v| v.as_str())
@@ -505,10 +570,12 @@ pub fn servers_upsert_json(
 
 #[tauri::command]
 pub fn servers_delete(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Vec<Value>, String> {
+    require_window(&window, &["main"])?;
     let mut servers = state.store.get_servers();
     servers.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
     let saved = state
@@ -527,10 +594,12 @@ pub fn servers_delete(
 
 #[tauri::command]
 pub fn servers_remove_subscription(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     let mut servers = state.store.get_servers();
     servers.retain(|s| s.get("subscriptionId").and_then(|v| v.as_str()) != Some(id.as_str()));
     let saved = state.store.set_servers(servers).map_err(|e| e.to_string())?;
@@ -560,10 +629,12 @@ pub fn servers_remove_subscription(
 
 #[tauri::command]
 pub async fn servers_refresh_subscriptions(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     id: Option<String>,
 ) -> Result<Vec<Value>, String> {
+    require_window(&window, &["main", "tray"])?;
     let cfg = state.store.get_config();
     let old_servers = state.store.get_servers();
     let subs = cfg
@@ -641,9 +712,11 @@ pub async fn servers_refresh_subscriptions(
 
 #[tauri::command]
 pub async fn servers_auto_test_all(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<Value>, String> {
+    require_window(&window, &["main", "tray"])?;
     let servers = state.store.get_servers();
     let app_clone = app.clone();
     let updated = state
@@ -658,18 +731,25 @@ pub async fn servers_auto_test_all(
 }
 
 #[tauri::command]
-pub fn servers_cancel_auto_test(state: State<'_, AppState>) {
+pub fn servers_cancel_auto_test(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main", "tray"])?;
     state.latency_tester.cancel();
+    Ok(())
 }
 
 // --- Routing, PAC, Live Connections, Probes ---
 
 #[tauri::command]
 pub async fn routing_upsert_domain_rule(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     mut rule: Value,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let mut rules = cfg
         .get("domainRules")
@@ -706,10 +786,12 @@ pub async fn routing_upsert_domain_rule(
 
 #[tauri::command]
 pub async fn routing_delete_domain_rule(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let mut rules = cfg
         .get("domainRules")
@@ -728,10 +810,12 @@ pub async fn routing_delete_domain_rule(
 
 #[tauri::command]
 pub async fn routing_upsert_app_rule(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     mut rule: Value,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let mut rules = cfg
         .get("appTunRules")
@@ -797,10 +881,12 @@ pub async fn routing_upsert_app_rule(
 
 #[tauri::command]
 pub async fn routing_delete_app_rule(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let mut rules = cfg
         .get("appTunRules")
@@ -826,12 +912,20 @@ pub async fn routing_delete_app_rule(
 }
 
 #[tauri::command]
-pub async fn routing_force_sync_all(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn routing_force_sync_all(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     Ok(state.orchestrator.force_sync_all().await)
 }
 
 #[tauri::command]
-pub async fn routing_get_live_connections(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn routing_get_live_connections(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let st = state.pipe.cached_core_status();
     let Some(secret) = state.pipe.cached_clash_secret() else {
         return Ok(json!([]));
@@ -845,9 +939,11 @@ pub async fn routing_get_live_connections(state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn routing_probe_domain(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     payload: Value,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let pattern = payload
         .get("pattern")
         .and_then(|v| v.as_str())
@@ -873,9 +969,11 @@ pub async fn routing_probe_domain(
 
 #[tauri::command]
 pub async fn routing_probe_app(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     payload: Value,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let process_name = payload
         .get("processName")
         .and_then(|v| v.as_str())
@@ -898,10 +996,12 @@ pub async fn routing_probe_app(
 
 #[tauri::command]
 pub async fn speedtest_run_full(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     options: Value,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let include_udp = options
         .get("includeUdp")
         .and_then(|v| v.as_bool())
@@ -941,24 +1041,38 @@ pub async fn speedtest_run_full(
 }
 
 #[tauri::command]
-pub fn speedtest_cancel(state: State<'_, AppState>) {
+pub fn speedtest_cancel(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     state.speedtest.cancel();
+    Ok(())
 }
 
 #[tauri::command]
-pub fn speedtest_history(state: State<'_, AppState>) -> Vec<Value> {
-    state.store.get_speed_history()
+pub fn speedtest_history(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<Value>, String> {
+    require_window(&window, &["main"])?;
+    Ok(state.store.get_speed_history())
 }
 
 #[tauri::command]
-pub fn speedtest_clear_history(state: State<'_, AppState>) -> Result<(), String> {
+pub fn speedtest_clear_history(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     state.store.clear_speed_history().map_err(|e| e.to_string())
 }
 
 // --- Extras: NetworkGuard, PanicReset, Zapret, AI Launcher ---
 
 #[tauri::command]
-pub async fn extras_guard_now(state: State<'_, AppState>) -> Result<GuardEnforceResult, String> {
+pub async fn extras_guard_now(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<GuardEnforceResult, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let st = state.pipe.cached_core_status();
     let is_connected = matches!(st.state, CoreStateDto::Connected | CoreStateDto::Reloading);
@@ -992,7 +1106,11 @@ pub async fn extras_guard_now(state: State<'_, AppState>) -> Result<GuardEnforce
 }
 
 #[tauri::command]
-pub async fn extras_panic_reset(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn extras_panic_reset(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     state.telemetry.stop();
     let cfg = state.store.get_config();
     let zapret_service_name = cfg
@@ -1061,7 +1179,11 @@ pub async fn extras_panic_reset(state: State<'_, AppState>) -> Result<Value, Str
 }
 
 #[tauri::command]
-pub async fn extras_zapret_health(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn extras_zapret_health(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let active = cfg
         .pointer("/zapret/activeStrategyFile")
@@ -1074,7 +1196,11 @@ pub async fn extras_zapret_health(state: State<'_, AppState>) -> Result<Value, S
 }
 
 #[tauri::command]
-pub async fn extras_zapret_service_status(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn extras_zapret_service_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     let service_name = state
         .store
         .get_config()
@@ -1106,7 +1232,11 @@ pub async fn extras_zapret_service_status(state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
-pub async fn extras_zapret_toggle_service(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn extras_zapret_toggle_service(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     let service_name = state
         .store
         .get_config()
@@ -1140,10 +1270,12 @@ pub async fn extras_zapret_toggle_service(state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn extras_detect_or_pick_zapret_dir(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     mode: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let detected = if mode == "pick" {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.dialog()
@@ -1197,10 +1329,12 @@ pub async fn extras_detect_or_pick_zapret_dir(
 
 #[tauri::command]
 pub async fn extras_run_zapret_doctor(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     apply_best: bool,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let app_clone = app.clone();
     let res = state
@@ -1221,13 +1355,21 @@ pub async fn extras_run_zapret_doctor(
 }
 
 #[tauri::command]
-pub async fn extras_cancel_zapret_doctor(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn extras_cancel_zapret_doctor(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     state.zapret_doctor.cancel_with_service(&state.pipe).await;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn extras_rollback_zapret(state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn extras_rollback_zapret(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    require_window(&window, &["main"])?;
     let service_name = state
         .store
         .get_config()
@@ -1256,9 +1398,11 @@ pub async fn extras_rollback_zapret(state: State<'_, AppState>) -> Result<bool, 
 
 #[tauri::command]
 pub async fn extras_launch_ai_app(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let st = state.pipe.cached_core_status();
     let port = if st.mixed_port > 0 {
         st.mixed_port
@@ -1277,9 +1421,11 @@ pub async fn extras_launch_ai_app(
 
 #[tauri::command]
 pub async fn diagnostics_run_check(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1389,7 +1535,8 @@ fn degraded_diagnostics(now_ms: u64) -> Value {
 }
 
 #[tauri::command]
-pub fn diagnostics_open_bin_dir(app: AppHandle) -> Result<(), String> {
+pub fn diagnostics_open_bin_dir(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     let dir = resolve_client_bin_dir();
     app.opener()
         .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
@@ -1397,7 +1544,12 @@ pub fn diagnostics_open_bin_dir(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn diagnostics_open_logs(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub fn diagnostics_open_logs(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     let log_path = state.store.data_dir().join("app.log");
     if !log_path.exists() {
         let _ = std::fs::write(&log_path, "");
@@ -1410,12 +1562,19 @@ pub fn diagnostics_open_logs(app: AppHandle, state: State<'_, AppState>) -> Resu
 // --- Hotkeys ---
 
 #[tauri::command]
-pub fn hotkeys_get_status(state: State<'_, AppState>) -> Value {
-    state.hotkeys.get_status()
+pub fn hotkeys_get_status(window: WebviewWindow, state: State<'_, AppState>) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
+    Ok(state.hotkeys.get_status())
 }
 
 #[tauri::command]
-pub fn hotkeys_set_recording_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+pub fn hotkeys_set_recording_paused(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     let cfg = state.store.get_config();
     let app_for_hk = app.clone();
     state
@@ -1423,10 +1582,16 @@ pub fn hotkeys_set_recording_paused(app: AppHandle, state: State<'_, AppState>, 
         .set_recording_paused(&app, paused, &cfg, move |action| {
             crate::dispatch_hotkey_action(&app_for_hk, action);
         });
+    Ok(())
 }
 
 #[tauri::command]
-pub fn hotkeys_reset_defaults(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+pub fn hotkeys_reset_defaults(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main"])?;
     let updated = state
         .store
         .patch_config(json!({ "hotkeys": default_hotkeys_config() }))?;
@@ -1441,17 +1606,20 @@ pub fn hotkeys_reset_defaults(app: AppHandle, state: State<'_, AppState>) -> Res
     }))
 }
 
-// --- Window, Tray, Clipboard, Theme, Updater basics ---
+// --- Window, Tray, HUD, Theme, Updater ---
 
 #[tauri::command]
-pub fn window_minimize(app: AppHandle) {
+pub fn window_minimize(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.minimize();
     }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn window_toggle_maximize(app: AppHandle) {
+pub fn window_toggle_maximize(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     if let Some(win) = app.get_webview_window("main") {
         if win.is_maximized().unwrap_or(false) {
             let _ = win.unmaximize();
@@ -1459,10 +1627,16 @@ pub fn window_toggle_maximize(app: AppHandle) {
             let _ = win.maximize();
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn window_close_to_tray(app: AppHandle, state: State<'_, AppState>) {
+pub async fn window_close_to_tray(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     let minimize_to_tray = state
         .store
         .get_config()
@@ -1470,30 +1644,83 @@ pub fn window_close_to_tray(app: AppHandle, state: State<'_, AppState>) {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     if minimize_to_tray {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.hide();
-        }
+        let mgr = Arc::clone(&state.main_window);
+        mgr.hide_and_schedule_destroy(app).await;
     } else {
+        crate::run_graceful_teardown(&app, &state).await;
         app.exit(0);
     }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn window_quit(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.hotkeys.unregister_all(&app);
-    state.process_watcher.stop();
-    state.routing_sync.stop_pac_server();
-    let _ = state.orchestrator.disconnect().await;
-    state.pipe.shutdown();
+pub async fn window_quit(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main", "tray"])?;
+    crate::run_graceful_teardown(&app, &state).await;
     app.exit(0);
     Ok(())
 }
 
 #[tauri::command]
+pub fn window_set_active_tab(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    tab: String,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
+    state.main_window.set_active_tab(&tab);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tray_hide(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["tray"])?;
+    let mgr = Arc::clone(&state.tray_window);
+    mgr.hide(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn tray_resize(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    height: f64,
+) -> Result<(), String> {
+    require_window(&window, &["tray"])?;
+    state.tray_window.resize(&app, height);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tray_open_tab(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab: String,
+) -> Result<(), String> {
+    require_window(&window, &["tray"])?;
+    let tray_mgr = Arc::clone(&state.tray_window);
+    let main_mgr = Arc::clone(&state.main_window);
+    tray_mgr.hide(&app).await;
+    main_mgr.show_or_recreate(&app, Some(&tab)).await
+}
+
+#[tauri::command]
 pub async fn tray_import_clipboard(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
     let text = app.clipboard().read_text().unwrap_or_default();
     let st = state.pipe.cached_core_status();
     let proxy_port = if st.state == CoreStateDto::Connected && st.mixed_port > 0 {
@@ -1510,51 +1737,367 @@ pub async fn tray_import_clipboard(
 }
 
 #[tauri::command]
-pub fn tray_copy_text(app: AppHandle, text: String) -> Result<(), String> {
+pub fn tray_copy_text(
+    window: WebviewWindow,
+    app: AppHandle,
+    text: String,
+) -> Result<(), String> {
+    require_window(&window, &["main", "tray"])?;
     app.clipboard().write_text(text).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn tray_get_last_telemetry(state: State<'_, AppState>) -> Value {
-    state.telemetry.get_last_snapshot()
+pub fn tray_get_last_telemetry(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_window(&window, &["main", "tray"])?;
+    Ok(state.telemetry.get_last_snapshot())
 }
 
 #[tauri::command]
-pub fn theme_sync_live_accent(state: State<'_, AppState>, hex: String, rgb: String) {
-    if let Ok(mut guard) = state.last_live_accent.lock() {
-        *guard = Some(LiveAccent { hex, rgb });
+pub fn hud_ready(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["hud"])?;
+    let mgr = Arc::clone(&state.hud_window);
+    mgr.mark_ready(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn hud_test(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<bool, String> {
+    require_window(&window, &["main"])?;
+    let cfg = state.store.get_config();
+    let servers = state.store.get_servers();
+    let kind_str = match kind.as_deref() {
+        Some("exit") => "exit",
+        Some("already-active") => "already-active",
+        Some("auto-connect") => "auto-connect",
+        Some("update-available") => "update-available",
+        _ => "enter",
+    };
+
+    let corner = cfg
+        .pointer("/gameHud/corner")
+        .and_then(|v| v.as_str())
+        .unwrap_or("top-right")
+        .to_string();
+    let base_duration = cfg
+        .pointer("/gameHud/durationMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4200);
+    let live_accent = state
+        .last_live_accent
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let accent = resolve_hud_accent(&cfg, live_accent.as_ref());
+
+    let payload = if kind_str == "update-available" {
+        let latest_ver = state
+            .updater
+            .get_state()
+            .latest
+            .map(|l| l.display_version)
+            .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
+        GameHudPayload {
+            id: 0,
+            kind: "update-available".to_string(),
+            corner,
+            duration_ms: base_duration.max(5200),
+            title_line: "wdskClient · Доступно обновление".to_string(),
+            subtitle_prefix: Some("Вышла версия".to_string()),
+            server_name: latest_ver,
+            country_code: "UN".to_string(),
+            latency_ms: None,
+            badge_text: None,
+            accent_hex: accent.accent_hex,
+            accent_rgb: accent.accent_rgb,
+            use_brand_gradient: accent.use_brand_gradient,
+            is_disconnected: Some(false),
+        }
+    } else {
+        let first_game = cfg
+            .get("gameRules")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|r| r.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false))
+                    .or_else(|| arr.first())
+            });
+        let game_name = first_game
+            .and_then(|g| {
+                g.get("displayName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        g.get("processName")
+                            .and_then(|v| v.as_str())
+                            .map(|p| p.trim_end_matches(".exe").trim_end_matches(".EXE"))
+                    })
+            })
+            .unwrap_or("Rocket League");
+
+        let target_server_id = if kind_str == "exit" || kind_str == "auto-connect" {
+            cfg.get("activeMainServerId")
+                .and_then(|v| v.as_str())
+                .or_else(|| cfg.get("defaultGameServerId").and_then(|v| v.as_str()))
+        } else {
+            cfg.get("defaultGameServerId")
+                .and_then(|v| v.as_str())
+                .or_else(|| cfg.get("activeMainServerId").and_then(|v| v.as_str()))
+        };
+        let srv = target_server_id.and_then(|tid| {
+            servers
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(tid))
+        });
+
+        let server_name = if let Some(s) = srv {
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            cfg.get("serverCustomizations")
+                .and_then(|m| m.get(sid))
+                .and_then(|c| c.get("customName"))
+                .and_then(|v| v.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| s.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("DE Германия")
+                .to_string()
+        } else if kind_str == "exit" {
+            "NL Нидерланды".to_string()
+        } else {
+            "DE Германия".to_string()
+        };
+
+        let country_code = srv
+            .and_then(|s| s.get("countryCode").and_then(|v| v.as_str()))
+            .unwrap_or(if kind_str == "exit" { "NL" } else { "DE" })
+            .to_string();
+
+        let latency_ms = srv
+            .and_then(|s| s.get("lastLatencyMs").and_then(|v| v.as_u64()))
+            .map(|ms| ms as u32)
+            .or(Some(if kind_str == "exit" { 58 } else { 42 }));
+
+        let title_line = match kind_str {
+            "auto-connect" => "wdskClient · VPN запущен".to_string(),
+            "exit" => format!("{game_name} · Игра закрыта"),
+            "already-active" => format!("{game_name} · Актуальный сервер"),
+            _ => format!("{game_name} · Игровой сервер"),
+        };
+        let subtitle_prefix = match kind_str {
+            "exit" => Some("Возврат:".to_string()),
+            "already-active" => Some("Уже активен:".to_string()),
+            _ => None,
+        };
+
+        GameHudPayload {
+            id: 0,
+            kind: kind_str.to_string(),
+            corner,
+            duration_ms: base_duration,
+            title_line,
+            subtitle_prefix,
+            server_name,
+            country_code,
+            latency_ms,
+            badge_text: None,
+            accent_hex: accent.accent_hex,
+            accent_rgb: accent.accent_rgb,
+            use_brand_gradient: accent.use_brand_gradient,
+            is_disconnected: Some(false),
+        }
+    };
+
+    let mgr = Arc::clone(&state.hud_window);
+    mgr.show(app, payload).await;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn theme_sync_live_accent(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    hex: String,
+    rgb: String,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
+    if let Some(parsed) = parse_hex_to_rgb(&hex) {
+        let next = LiveAccent {
+            hex: parsed.hex.clone(),
+            rgb: if rgb.trim().is_empty() { parsed.rgb } else { rgb },
+        };
+        if let Ok(mut guard) = state.last_live_accent.lock() {
+            *guard = Some(next.clone());
+        }
+        // Silently persist significant accent shifts so #hud keeps Live Ambilight color
+        // across restarts and when main window is destroyed in tray.
+        let persisted = state
+            .store
+            .get_config()
+            .pointer("/theme/ambilight/lastLiveAccentHex")
+            .and_then(|v| v.as_str())
+            .and_then(parse_hex_to_rgb);
+        if crate::windows::hud_window::accent_color_delta(persisted.as_ref(), &next) >= 24 {
+            let _ = state.store.patch_config(json!({
+                "theme": { "ambilight": { "lastLiveAccentHex": next.hex } }
+            }));
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn updater_get_state() -> Value {
-    json!({
-        "phase": "idle",
-        "currentVersion": env!("CARGO_PKG_VERSION"),
-        "latest": null,
-        "progress": null,
-        "error": null,
-        "isInstalledCopy": false,
-        "checkedAt": null
-    })
+pub fn updater_get_state(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UpdateStateDto, String> {
+    require_window(&window, &["main"])?;
+    Ok(state.updater.get_state())
 }
 
 #[tauri::command]
-pub fn updater_open_release_page(app: AppHandle) -> Result<(), String> {
+pub async fn updater_check(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    _manual: Option<bool>,
+) -> Result<UpdateStateDto, String> {
+    require_window(&window, &["main"])?;
+    let st = state.pipe.cached_core_status();
+    let proxy_port = if st.state == CoreStateDto::Connected && st.mixed_port > 0 {
+        Some(st.mixed_port)
+    } else {
+        None
+    };
+    Ok(state.updater.check(&app, proxy_port).await)
+}
+
+#[tauri::command]
+pub async fn updater_download_and_install(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateStateDto, String> {
+    require_window(&window, &["main"])?;
+    let st = state.pipe.cached_core_status();
+    let proxy_port = if st.state == CoreStateDto::Connected && st.mixed_port > 0 {
+        Some(st.mixed_port)
+    } else {
+        None
+    };
+    let app_teardown = app.clone();
+    state
+        .updater
+        .download_and_install(&app, proxy_port, move || async move {
+            if let Some(st) = app_teardown.try_state::<AppState>() {
+                crate::run_graceful_teardown(&app_teardown, &st).await;
+            }
+        })
+        .await
+}
+
+#[tauri::command]
+pub fn updater_cancel(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    require_window(&window, &["main"])?;
+    state.updater.cancel();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn updater_open_release_page(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
+    let target = state
+        .updater
+        .get_state()
+        .latest
+        .map(|l| l.release_url)
+        .filter(|u| is_allowed_release_url(u))
+        .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
     app.opener()
-        .open_url(GITHUB_RELEASES_URL, None::<&str>)
+        .open_url(&target, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn updater_open_repo_page(app: AppHandle) -> Result<(), String> {
+pub fn updater_open_repo_page(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     app.opener()
         .open_url(GITHUB_REPO_URL, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
-/// Explicit Stage 3 placeholder ONLY for Stage 3 features (`hud:test`, `updater:downloadAndInstall`).
-#[tauri::command]
-pub fn stage_3_stub(feature: String) -> Result<Value, String> {
-    Err(format!("{STAGE_3_ERR}: {feature}"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn window_label_guard_enforces_least_privilege() {
+        // Privileged main-only commands reject tray & hud
+        assert!(check_window_label("main", &["main"]).is_ok());
+        assert!(check_window_label("tray", &["main"]).is_err());
+        assert!(check_window_label("hud", &["main"]).is_err());
+
+        // HUD-only command rejects main & tray
+        assert!(check_window_label("hud", &["hud"]).is_ok());
+        assert!(check_window_label("main", &["hud"]).is_err());
+        assert!(check_window_label("tray", &["hud"]).is_err());
+
+        // Shared main/tray commands still reject hud & unknown labels
+        assert!(check_window_label("main", &["main", "tray"]).is_ok());
+        assert!(check_window_label("tray", &["main", "tray"]).is_ok());
+        assert!(check_window_label("hud", &["main", "tray"]).is_err());
+        assert!(check_window_label("evil", &["main", "tray"]).is_err());
+    }
+
+    #[test]
+    fn capabilities_files_are_strictly_scoped_per_window() {
+        let cap_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let main_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(cap_dir.join("main.json")).unwrap())
+                .unwrap();
+        let tray_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(cap_dir.join("tray.json")).unwrap())
+                .unwrap();
+        let hud_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(cap_dir.join("hud.json")).unwrap())
+                .unwrap();
+
+        assert_eq!(main_json["windows"], json!(["main"]));
+        assert_eq!(tray_json["windows"], json!(["tray"]));
+        assert_eq!(hud_json["windows"], json!(["hud"]));
+
+        // main must allow dragging for frameless titlebar
+        let main_perms = main_json["permissions"].as_array().unwrap();
+        assert!(main_perms
+            .iter()
+            .any(|p| p.as_str() == Some("core:window:allow-start-dragging")));
+
+        // tray and hud must NOT have core:default or plugin permissions
+        for (name, doc) in [("tray", &tray_json), ("hud", &hud_json)] {
+            let perms = doc["permissions"].as_array().unwrap();
+            assert!(
+                perms.iter().all(|p| {
+                    matches!(
+                        p.as_str(),
+                        Some("core:event:allow-listen") | Some("core:event:allow-unlisten")
+                    )
+                }),
+                "{name}.json has unexpected elevated permissions: {perms:?}"
+            );
+        }
+    }
 }

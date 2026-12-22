@@ -11,7 +11,11 @@ use crate::pipe_client::PipeClient;
 use crate::system::game_autoswitch::GameAutoSwitchController;
 use crate::system::hotkeys::HotkeyManager;
 use crate::system::process_watcher::ProcessWatcher;
+use crate::system::updater::UpdaterService;
 use crate::system::zapret_doctor::ZapretDoctorService;
+use crate::windows::hud_window::GameHudManager;
+use crate::windows::main_window::MainWindowManager;
+use crate::windows::tray_window::TrayWindowManager;
 
 #[derive(Debug, Clone)]
 pub struct LiveAccent {
@@ -32,5 +36,9 @@ pub struct AppState {
     pub speedtest: Arc<SpeedtestService>,
     pub zapret_doctor: Arc<ZapretDoctorService>,
     pub hotkeys: Arc<HotkeyManager>,
+    pub main_window: Arc<MainWindowManager>,
+    pub tray_window: Arc<TrayWindowManager>,
+    pub hud_window: Arc<GameHudManager>,
+    pub updater: Arc<UpdaterService>,
     pub last_live_accent: Mutex<Option<LiveAccent>>,
 }

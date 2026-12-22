@@ -57,7 +57,7 @@ describe('tauriBridge & mediaUrl', () => {
     expect(unlistenSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('routes Stage 2B methods to real Tauri commands and leaves only Stage 3 stubs', async () => {
+  it('routes all Stage 2B and Stage 3 methods to real Tauri commands (zero stubs)', async () => {
     invokeMock.mockResolvedValue({})
     const api = createTauriWdskApi()
 
@@ -79,7 +79,28 @@ describe('tauriBridge & mediaUrl', () => {
       customName: 'MySub'
     })
 
-    await api.hud.test()
-    expect(invokeMock).toHaveBeenLastCalledWith('stage_3_stub', { feature: 'hud:test' })
+    await api.tray.openTab('rules')
+    expect(invokeMock).toHaveBeenLastCalledWith('tray_open_tab', { tab: 'rules' })
+
+    api.tray.resize(412)
+    expect(invokeMock).toHaveBeenLastCalledWith('tray_resize', { height: 412 })
+
+    api.tray.hide()
+    expect(invokeMock).toHaveBeenLastCalledWith('tray_hide')
+
+    await api.hud.test('enter')
+    expect(invokeMock).toHaveBeenLastCalledWith('hud_test', { kind: 'enter' })
+
+    api.hud.ready()
+    expect(invokeMock).toHaveBeenLastCalledWith('hud_ready')
+
+    await api.updater.check(true)
+    expect(invokeMock).toHaveBeenLastCalledWith('updater_check', { manual: true })
+
+    await api.updater.downloadAndInstall()
+    expect(invokeMock).toHaveBeenLastCalledWith('updater_download_and_install')
+
+    await api.updater.cancel()
+    expect(invokeMock).toHaveBeenLastCalledWith('updater_cancel')
   })
 })
