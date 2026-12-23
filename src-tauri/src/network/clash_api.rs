@@ -59,6 +59,94 @@ pub async fn put_selector_outbound(
     }
 }
 
+/// Selectively closes ONLY active Clash API connections whose `chains` pass through one of
+/// `selectors` (e.g. `proxy-main` / `proxy-game`), strictly leaving `direct` / `direct_zapret`
+/// connections (such as Discord voice/screenshare or YouTube) completely untouched.
+pub async fn close_connections_for_selectors(
+    clash_port: u16,
+    clash_secret: &str,
+    selectors: &[&str],
+) -> usize {
+    if selectors.is_empty() {
+        return 0;
+    }
+    let Ok(client) = build_local_client(Duration::from_millis(2000)) else {
+        return 0;
+    };
+    let url = format!("http://127.0.0.1:{clash_port}/connections");
+    let Ok(resp) = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {clash_secret}"))
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    if !resp.status().is_success() {
+        return 0;
+    }
+    let Ok(body) = resp.json::<Value>().await else {
+        return 0;
+    };
+    let Some(raw_list) = body.get("connections").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+
+    let target_ids: Vec<String> = raw_list
+        .iter()
+        .filter_map(|c| {
+            let id = c.get("id").and_then(|v| v.as_str())?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let chains = c.get("chains").and_then(|v| v.as_array())?;
+            let mut matches_selector = false;
+            for ch in chains {
+                if let Some(tag) = ch.as_str() {
+                    if tag.eq_ignore_ascii_case("direct") {
+                        return None;
+                    }
+                    if selectors.contains(&tag) {
+                        matches_selector = true;
+                    }
+                }
+            }
+            if matches_selector {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if target_ids.is_empty() {
+        return 0;
+    }
+
+    let mut closed = 0usize;
+    let mut handles = Vec::with_capacity(target_ids.len());
+    for id in target_ids {
+        let client_c = client.clone();
+        let secret_c = clash_secret.to_string();
+        let enc_id = utf8_percent_encode(&id, PATH_SEGMENT_SET).to_string();
+        let del_url = format!("http://127.0.0.1:{clash_port}/connections/{enc_id}");
+        handles.push(tokio::spawn(async move {
+            client_c
+                .delete(&del_url)
+                .header("Authorization", format!("Bearer {secret_c}"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        }));
+    }
+    for h in handles {
+        if matches!(h.await, Ok(true)) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
 /// Queries `GET /proxies/proxy-main` to recover currently mounted `server_id`s (`node-<id>`)
 /// and active `now` selection when the UI reconnects to an already-running `wdsk-service`.
 pub async fn fetch_mounted_selector_state(
@@ -275,5 +363,43 @@ mod tests {
         assert_eq!(conns[0].process_name, "chrome.exe");
 
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn close_connections_for_selectors_never_touches_direct_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deleted_srv = std::sync::Arc::clone(&deleted);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /connections") {
+                    let body = r#"{"connections":[{"id":"vpn-1","chains":["node-a","proxy-main"]},{"id":"discord-direct","chains":["direct"]},{"id":"game-1","chains":["node-b","proxy-game"]}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if let Some(rest) = req.strip_prefix("DELETE /connections/") {
+                    let id = rest.split_whitespace().next().unwrap_or("").to_string();
+                    deleted_srv.lock().unwrap().push(id);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let closed = close_connections_for_selectors(port, "test-secret", &["proxy-main"]).await;
+        let _ = srv.await;
+
+        assert_eq!(closed, 1);
+        assert_eq!(*deleted.lock().unwrap(), vec!["vpn-1".to_string()]);
     }
 }

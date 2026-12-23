@@ -882,7 +882,9 @@ pub async fn routing_upsert_app_rule(
                 .pipe
                 .call(
                     RpcMethod::ResetTcp {
-                        process_names: vec![norm_proc],
+                        process_names: crate::core::singbox_config_gen::expand_process_companions(
+                            &norm_proc,
+                        ),
                         flush_dns: true,
                     },
                     Duration::from_secs(5),
@@ -1775,11 +1777,10 @@ pub fn hud_ready(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<Option<GameHudPayload>, String> {
     require_window(&window, &["hud"])?;
     let mgr = Arc::clone(&state.hud_window);
-    mgr.mark_ready(app);
-    Ok(())
+    Ok(mgr.mark_ready(app))
 }
 
 #[tauri::command]

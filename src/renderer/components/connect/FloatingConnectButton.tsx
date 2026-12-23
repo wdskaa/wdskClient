@@ -187,6 +187,7 @@ export const FloatingConnectButton: React.FC<Props> = ({
           >
             <img
               src={activeImageSrc}
+              crossOrigin="anonymous"
               alt=""
               aria-hidden="true"
               className="w-[172px] h-[172px] object-contain pointer-events-none select-none"
@@ -202,6 +203,7 @@ export const FloatingConnectButton: React.FC<Props> = ({
             >
               <img
                 src={activeImageSrc}
+                crossOrigin="anonymous"
                 alt=""
                 aria-hidden="true"
                 className="w-[172px] h-[172px] object-contain pointer-events-none select-none"
@@ -273,6 +275,7 @@ export const FloatingConnectButton: React.FC<Props> = ({
             {baseSrc && (
               <img
                 src={baseSrc}
+                crossOrigin="anonymous"
                 alt="Connect"
                 onError={() => setBaseError(true)}
                 className={`absolute w-[172px] h-[172px] object-contain transition-all duration-500 ease-in-out select-none ${
@@ -289,6 +292,7 @@ export const FloatingConnectButton: React.FC<Props> = ({
             {connSrc && (
               <img
                 src={connSrc}
+                crossOrigin="anonymous"
                 alt="Connected"
                 onError={() => setConnError(true)}
                 className={`absolute w-[172px] h-[172px] object-contain transition-all duration-500 ease-in-out select-none ${

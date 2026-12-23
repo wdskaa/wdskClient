@@ -62,11 +62,25 @@ fn app_dns_domains_for(proc_key: &str) -> &'static [&'static str] {
         ],
         "spotify.exe" => &["spotify.com", "scdn.co", "spotifycdn.com"],
         "robloxplayerbeta.exe" => &["roblox.com", "rbxcdn.com"],
+        "antigravity.exe" => &[
+            "googleapis.com",
+            "google.com",
+            "gstatic.com",
+            "googleusercontent.com",
+            "generativelanguage.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aistudio.google.com",
+            "antigravity.google",
+        ],
         _ => &[],
     }
 }
 
-fn expand_game_process(name: &str) -> Vec<String> {
+/// Expands a process name to include well-known companion/backend child executables
+/// (e.g. `Antigravity.exe` -> `language_server.exe`, `RocketLeague.exe` -> EOS helpers)
+/// so both TUN routing rules and `ResetTcp` cover the actual network-owning processes.
+pub fn expand_process_companions(name: &str) -> Vec<String> {
     let norm = normalize_process_name(name);
     if norm.is_empty() {
         return vec![];
@@ -76,6 +90,13 @@ fn expand_game_process(name: &str) -> Vec<String> {
             "RocketLeague.exe".to_string(),
             "EOSOverlayRenderer-Win64-Shipping.exe".to_string(),
             "EpicOnlineServicesUserHelper.exe".to_string(),
+        ];
+    }
+    if norm.eq_ignore_ascii_case("antigravity.exe") {
+        return vec![
+            "Antigravity.exe".to_string(),
+            "language_server.exe".to_string(),
+            "language_server_windows_x64.exe".to_string(),
         ];
     }
     vec![norm]
@@ -343,19 +364,22 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
                 .map(server_outbound_tag)
                 .unwrap_or_else(|| default_main_tag.clone());
 
+            // Keep `interrupt_exist_connections: false` so Hot-Swap via Clash API never kills
+            // `direct` / `direct_zapret` connections (e.g. Discord voice/screenshare in Hybrid);
+            // stale VPN connections are closed selectively by `close_connections_for_selectors`.
             outbounds.push(json!({
                 "type": "selector",
                 "tag": "proxy-main",
                 "outbounds": node_tags,
                 "default": default_main_tag,
-                "interrupt_exist_connections": true
+                "interrupt_exist_connections": false
             }));
             outbounds.push(json!({
                 "type": "selector",
                 "tag": "proxy-game",
                 "outbounds": node_tags,
                 "default": default_game_tag,
-                "interrupt_exist_connections": true
+                "interrupt_exist_connections": false
             }));
             game_outbound_tag = "proxy-game";
         } else {
@@ -472,7 +496,7 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
         for r in games {
             if r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
                 if let Some(pn) = r.get("processName").and_then(|v| v.as_str()) {
-                    game_process_names.extend(expand_game_process(pn));
+                    game_process_names.extend(expand_process_companions(pn));
                 }
             }
         }
@@ -492,7 +516,7 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
             if action == "direct_zapret" {
                 direct_process_names.push(pn.to_string());
             } else {
-                app_vpn_process_names.extend(expand_game_process(pn));
+                app_vpn_process_names.extend(expand_process_companions(pn));
             }
         }
     }
@@ -502,18 +526,19 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
 
+    let loop_procs: Vec<String> = [
+        "Happ.exe",
+        "xray.exe",
+        "sing-box.exe",
+        "winws.exe",
+        "wdskClient.exe",
+        "wdsk-service.exe",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
     if input.tun_active {
-        let loop_procs: Vec<String> = [
-            "Happ.exe",
-            "xray.exe",
-            "sing-box.exe",
-            "winws.exe",
-            "wdskClient.exe",
-            "wdsk-service.exe",
-        ]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
         rules.push(json!({
             "inbound": ["tun-in"],
             "process_path_regex": unique_regexes(&loop_procs),
@@ -549,9 +574,18 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
     }
 
     if input.tun_active && !app_vpn_process_names.is_empty() {
+        let app_vpn_regexes = unique_regexes(&app_vpn_process_names);
+        // Reject QUIC (UDP 443) for VPN-routed apps so HTTP/3 clients (e.g. Antigravity / Chromium)
+        // cleanly fall back to HTTP/2 over TCP through proxy-main and never stick on stale UDP sessions.
         rules.push(json!({
             "inbound": ["tun-in"],
-            "process_path_regex": unique_regexes(&app_vpn_process_names),
+            "protocol": "quic",
+            "process_path_regex": app_vpn_regexes,
+            "action": "reject"
+        }));
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "process_path_regex": app_vpn_regexes,
             "outbound": "proxy-main"
         }));
         let has_telegram = app_vpn_process_names.iter().any(|n| {
@@ -611,6 +645,13 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
     }));
 
     if full_tun_mode {
+        // Reject QUIC (UDP 443) for non-excluded Full TUN traffic (placed AFTER direct_zapret
+        // domain/app rules and games) so browsers/IDEs fall back cleanly to TCP/HTTP2 via VPN.
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "protocol": "quic",
+            "action": "reject"
+        }));
         rules.push(json!({
             "inbound": ["tun-in"],
             "outbound": "proxy-main"
@@ -619,6 +660,14 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
 
     // DNS rules
     let mut dns_rules: Vec<Value> = Vec::new();
+    // Always resolve core/helper/Zapret binaries via dns-local (physical NIC UDP) so
+    // xray.exe / wdsk-service.exe never deadlock on dns-remote in Full TUN mode.
+    if input.tun_active {
+        dns_rules.push(json!({
+            "process_path_regex": unique_regexes(&loop_procs),
+            "server": "dns-local"
+        }));
+    }
     if !direct_process_names.is_empty() {
         dns_rules.push(json!({
             "process_path_regex": unique_regexes(&direct_process_names),
@@ -672,25 +721,37 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
         dns_rules.push(json!({ "inbound": ["tun-in"], "server": "dns-remote" }));
     }
 
+    // Use direct UDP resolver on physical interface (auto_detect_interface: true) instead of
+    // `"type": "local"` (Windows OS resolver), which deadlocks in Full TUN (`strict_route: true`)
+    // when resolving proxy server hostnames back into `wdsk-tun` -> `dns-remote` -> `proxy-main`.
+    let mut dns_obj = json!({
+        "servers": [
+            {
+                "tag": "dns-remote",
+                "type": "https",
+                "server": "1.1.1.1",
+                "detour": "proxy-main"
+            },
+            {
+                "tag": "dns-local",
+                "type": "udp",
+                "server": "77.88.8.8",
+                "server_port": 53
+            }
+        ],
+        "rules": dns_rules,
+        "final": "dns-local",
+        "independent_cache": true
+    });
+    if !input.enable_tun_ipv6 {
+        if let Some(obj) = dns_obj.as_object_mut() {
+            obj.insert("strategy".into(), json!("ipv4_only"));
+        }
+    }
+
     let singbox_config = json!({
         "log": { "level": "warn", "timestamp": true },
-        "dns": {
-            "servers": [
-                {
-                    "tag": "dns-remote",
-                    "type": "https",
-                    "server": "1.1.1.1",
-                    "detour": "proxy-main"
-                },
-                {
-                    "tag": "dns-local",
-                    "type": "local"
-                }
-            ],
-            "rules": dns_rules,
-            "final": "dns-local",
-            "independent_cache": true
-        },
+        "dns": dns_obj,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
@@ -747,7 +808,8 @@ mod tests {
         ]);
         cfg["appTunRules"] = json!([
             { "id": "a1", "processName": "C:\\Apps\\Telegram.exe", "action": "vpn", "enabled": true, "autoActivateTun": true },
-            { "id": "a2", "processName": "YandexMusic", "action": "direct_zapret", "enabled": true, "autoActivateTun": false }
+            { "id": "a2", "processName": "YandexMusic", "action": "direct_zapret", "enabled": true, "autoActivateTun": false },
+            { "id": "a3", "processName": "Antigravity.exe", "action": "vpn", "enabled": true, "autoActivateTun": true }
         ]);
         cfg["gameRules"] = json!([
             { "id": "g1", "processName": "RocketLeague.exe", "displayName": "Rocket League", "enabled": true }
@@ -829,6 +891,34 @@ mod tests {
         });
         assert!(has_global_direct_app);
 
+        // 4b) Antigravity.exe expands to language_server.exe in both route & DNS rules, and rejects QUIC before proxy-main
+        let quic_app_idx = rules
+            .iter()
+            .position(|r| {
+                r.get("protocol").and_then(|v| v.as_str()) == Some("quic")
+                    && r.get("action").and_then(|v| v.as_str()) == Some("reject")
+                    && r.get("process_path_regex")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|x| x.as_str().unwrap_or("").contains("language_server\\.exe"))
+                        })
+            })
+            .expect("QUIC reject rule for Antigravity/language_server must exist");
+        let vpn_app_idx = rules
+            .iter()
+            .position(|r| {
+                r.get("outbound").and_then(|v| v.as_str()) == Some("proxy-main")
+                    && r.get("process_path_regex")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|x| x.as_str().unwrap_or("").contains("language_server\\.exe"))
+                        })
+            })
+            .expect("VPN route rule for language_server.exe must exist");
+        assert!(quic_app_idx < vpn_app_idx);
+
         // 5) Validate generated config with real bundled sing-box.exe if present
         let singbox_exe = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -855,6 +945,149 @@ mod tests {
             assert!(
                 output.status.success(),
                 "sing-box check failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn generates_valid_full_tun_config_without_dns_deadlock_and_passes_singbox_check() {
+        let mut cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        cfg["network"]["routingMode"] = json!("tun");
+        cfg["network"]["tunEnabled"] = json!(true);
+        cfg["domainRules"] = json!([
+            { "id": "1", "pattern": "youtube.com", "matchType": "domain_suffix", "action": "direct_zapret", "enabled": true }
+        ]);
+
+        let main_srv = json!({
+            "id": "srv-domain-1",
+            "name": "DE Main",
+            "protocol": "vless",
+            "address": "de.example.com",
+            "port": 443,
+            "outboundSpec": {
+                "type": "vless",
+                "server": "de.example.com",
+                "server_port": 443,
+                "uuid": "11111111-2222-3333-4444-555555555555"
+            }
+        });
+        let all = vec![main_srv.clone()];
+        let existing_ports = HashMap::new();
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server: Some(&main_srv),
+            game_server: None,
+            all_servers: &all,
+            tun_active: true,
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &existing_ports,
+        });
+
+        let sb = &generated.singbox_config;
+        assert_eq!(sb["inbounds"][0]["type"], "tun");
+        assert_eq!(sb["inbounds"][0]["strict_route"], true);
+        assert_eq!(sb["route"]["auto_detect_interface"], true);
+        assert_eq!(sb["route"]["default_domain_resolver"], "dns-local");
+        assert_eq!(sb["dns"]["strategy"], "ipv4_only");
+
+        let dns_servers = sb["dns"]["servers"].as_array().unwrap();
+        let dns_local = dns_servers
+            .iter()
+            .find(|s| s["tag"] == "dns-local")
+            .expect("dns-local must exist");
+        assert_eq!(dns_local["type"], "udp");
+        assert_eq!(dns_local["server"], "77.88.8.8");
+        assert_eq!(dns_local["server_port"], 53);
+        assert!(dns_local.get("detour").is_none());
+
+        // loop_procs must sit first in dns.rules so xray/sing-box/wdsk-service never deadlock
+        let dns_rules = sb["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dns_rules[0]["server"], "dns-local");
+        let loop_regexes = dns_rules[0]["process_path_regex"].as_array().unwrap();
+        assert!(loop_regexes
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("xray\\.exe")));
+        assert!(loop_regexes
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("wdsk-service\\.exe")));
+        assert_eq!(dns_rules.last().unwrap()["inbound"], json!(["tun-in"]));
+        assert_eq!(dns_rules.last().unwrap()["server"], "dns-remote");
+
+        // route.rules ordering: hijack-dns < loop_procs < tun-in fallback
+        let route_rules = sb["route"]["rules"].as_array().unwrap();
+        let hijack_idx = route_rules
+            .iter()
+            .position(|r| r.get("action").and_then(|v| v.as_str()) == Some("hijack-dns"))
+            .unwrap();
+        let loop_idx = route_rules
+            .iter()
+            .position(|r| {
+                r.get("outbound").and_then(|v| v.as_str()) == Some("direct")
+                    && r.get("process_path_regex")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|x| x.as_str().unwrap_or("").contains("xray\\.exe"))
+                        })
+            })
+            .unwrap();
+        let full_tun_quic_idx = route_rules
+            .iter()
+            .position(|r| {
+                r.get("inbound") == Some(&json!(["tun-in"]))
+                    && r.get("protocol") == Some(&json!("quic"))
+                    && r.get("action") == Some(&json!("reject"))
+                    && r.get("process_path_regex").is_none()
+            })
+            .expect("Full TUN QUIC reject rule must exist");
+        let direct_domain_idx = route_rules
+            .iter()
+            .position(|r| {
+                r.get("outbound") == Some(&json!("direct"))
+                    && r.get("domain_suffix").is_some()
+            })
+            .unwrap();
+        let full_tun_idx = route_rules
+            .iter()
+            .position(|r| {
+                r.get("inbound") == Some(&json!(["tun-in"]))
+                    && r.get("outbound") == Some(&json!("proxy-main"))
+                    && r.get("process_path_regex").is_none()
+            })
+            .unwrap();
+        assert!(hijack_idx < loop_idx);
+        assert!(direct_domain_idx < full_tun_quic_idx);
+        assert!(full_tun_quic_idx < full_tun_idx);
+
+        // Validate generated Full TUN config with real bundled sing-box.exe
+        let singbox_exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join("sing-box.exe");
+        if singbox_exe.is_file() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wdsk_singbox_full_tun_check_{}_{}.json",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            std::fs::write(&tmp, serde_json::to_vec_pretty(sb).unwrap()).unwrap();
+            let output = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "sing-box check failed on Full TUN config: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }

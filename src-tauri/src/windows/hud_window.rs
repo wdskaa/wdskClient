@@ -2,6 +2,7 @@
 //! `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`.
 //! Never calls `win.show()` or `win.set_focus()`, so fullscreen/borderless games never lose focus.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -219,12 +220,12 @@ struct HudInner {
     phase: HudPhase,
     seq_id: i64,
     generation: u64,
-    renderer_ready: bool,
     pending_payload: Option<GameHudPayload>,
 }
 
 pub struct GameHudManager {
     op_lock: AsyncMutex<()>,
+    hud_ready: AtomicBool,
     inner: StdMutex<HudInner>,
     destroyed_notify: Arc<Notify>,
 }
@@ -239,21 +240,25 @@ impl GameHudManager {
     pub fn new() -> Self {
         Self {
             op_lock: AsyncMutex::new(()),
+            hud_ready: AtomicBool::new(false),
             inner: StdMutex::new(HudInner {
                 phase: HudPhase::Destroyed,
                 seq_id: 0,
                 generation: 0,
-                renderer_ready: false,
                 pending_payload: None,
             }),
             destroyed_notify: Arc::new(Notify::new()),
         }
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.hud_ready.load(Ordering::SeqCst)
+    }
+
     pub fn on_window_destroyed(&self) {
+        self.hud_ready.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.inner.lock() {
             g.phase = HudPhase::Destroyed;
-            g.renderer_ready = false;
         }
         self.destroyed_notify.notify_waiters();
     }
@@ -292,7 +297,8 @@ impl GameHudManager {
             g.seq_id += 1;
             g.generation = g.generation.wrapping_add(1);
             payload.id = g.seq_id;
-            let ready = g.renderer_ready && app.get_webview_window("hud").is_some();
+            let ready =
+                self.hud_ready.load(Ordering::SeqCst) && app.get_webview_window("hud").is_some();
             if !ready {
                 g.pending_payload = Some(payload.clone());
             } else {
@@ -335,20 +341,24 @@ impl GameHudManager {
         }
     }
 
-    /// Called when `#hud` WebView finishes mounting and subscribing to `hud:show` / `hud:hide`.
-    pub fn mark_ready(self: &Arc<Self>, app: AppHandle) {
+    /// Called when `#hud` WebView finishes mounting and registering its `hud:show` / `hud:hide`
+    /// listeners. Marks `hud_ready = true`, takes any pending payload, shows the overlay without
+    /// stealing focus, and returns the payload directly to the caller as a race-free handshake.
+    pub fn mark_ready(self: &Arc<Self>, app: AppHandle) -> Option<GameHudPayload> {
         let pending = {
             let Ok(mut g) = self.inner.lock() else {
-                return;
+                return None;
             };
-            g.renderer_ready = true;
+            self.hud_ready.store(true, Ordering::SeqCst);
             g.pending_payload.take().map(|p| (p, g.generation))
         };
 
         if let (Some((payload, gen_id)), Some(win)) = (pending, app.get_webview_window("hud")) {
             let id = payload.id;
-            self.deliver_and_schedule_hide(&app, &win, payload, id, gen_id);
+            self.deliver_and_schedule_hide(&app, &win, payload.clone(), id, gen_id);
+            return Some(payload);
         }
+        None
     }
 
     fn deliver_and_schedule_hide(
@@ -431,7 +441,7 @@ impl GameHudManager {
                 return;
             }
             g.phase = HudPhase::Destroying;
-            g.renderer_ready = false;
+            self.hud_ready.store(false, Ordering::SeqCst);
         }
 
         let notified = self.destroyed_notify.notified();
@@ -455,10 +465,10 @@ impl GameHudManager {
     }
 
     pub fn destroy_now(&self, app: &AppHandle) {
+        self.hud_ready.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.inner.lock() {
             g.generation = g.generation.wrapping_add(1);
             g.phase = HudPhase::Destroyed;
-            g.renderer_ready = false;
             g.pending_payload = None;
         }
         if let Some(win) = app.get_webview_window("hud") {

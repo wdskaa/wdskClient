@@ -267,7 +267,7 @@ export interface WdskApi {
   }
   hud: {
     test(kind?: GameHudKind): Promise<void>
-    ready(): void
+    ready(): Promise<GameHudPayload | null>
   }
   theme: {
     syncLiveAccent(hex: string, rgb: string): void

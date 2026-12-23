@@ -83,7 +83,7 @@ impl MainWindowManager {
         Self {
             op_lock: AsyncMutex::new(()),
             inner: StdMutex::new(MainLifecycleInner {
-                phase: MainWindowPhase::Active,
+                phase: MainWindowPhase::Destroyed,
                 generation: 0,
                 bounds: None,
                 active_tab: "dashboard".to_string(),

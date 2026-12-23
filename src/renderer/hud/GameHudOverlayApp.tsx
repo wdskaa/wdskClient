@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
 import { CheckCircle2, Gamepad2, PowerOff, RotateCcw, ShieldCheck } from 'lucide-react'
 import type { GameHudPayload } from '../../shared/types/ipc'
+import { isTauriRuntime } from '../api/mediaUrl'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
 
 type HudPhase = 'hidden' | 'enter' | 'exit'
@@ -12,11 +14,19 @@ export const GameHudOverlayApp: React.FC = () => {
   }>({ payload: null, phase: 'hidden' })
 
   useEffect(() => {
-    const offShow = window.wdsk.onEvent('hud:show', (next) => {
-      setHudState({ payload: next, phase: 'enter' })
-    })
+    let disposed = false
+    const cleanups: Array<() => void> = []
 
-    const offHide = window.wdsk.onEvent('hud:hide', ({ id }) => {
+    const onShow = (next: GameHudPayload): void => {
+      if (disposed) return
+      setHudState((current) => {
+        if (current.payload && current.payload.id > next.id) return current
+        return { payload: next, phase: 'enter' }
+      })
+    }
+
+    const onHide = ({ id }: { id: number }): void => {
+      if (disposed) return
       setHudState((current) => {
         if (id < 0) return { payload: null, phase: 'hidden' }
         if (current.payload && current.payload.id === id) {
@@ -24,13 +34,40 @@ export const GameHudOverlayApp: React.FC = () => {
         }
         return current
       })
-    })
+    }
 
-    window.wdsk.hud.ready()
+    const init = async (): Promise<void> => {
+      if (isTauriRuntime()) {
+        // Strictly await Tauri event listener registration BEFORE invoking `hud_ready`
+        // so the initial `hud:show` push can never race ahead of `listen()`.
+        const [unShow, unHide] = await Promise.all([
+          listen<GameHudPayload>('hud:show', (ev) => onShow(ev.payload)),
+          listen<{ id: number }>('hud:hide', (ev) => onHide(ev.payload))
+        ])
+        if (disposed) {
+          unShow()
+          unHide()
+          return
+        }
+        cleanups.push(unShow, unHide)
+      } else {
+        cleanups.push(window.wdsk.onEvent('hud:show', onShow))
+        cleanups.push(window.wdsk.onEvent('hud:hide', onHide))
+      }
+
+      const initialPayload = await window.wdsk.hud.ready()
+      if (!disposed && initialPayload) {
+        onShow(initialPayload)
+      }
+    }
+
+    void init().catch(() => undefined)
 
     return () => {
-      offShow()
-      offHide()
+      disposed = true
+      for (const fn of cleanups) {
+        fn()
+      }
     }
   }, [])
 

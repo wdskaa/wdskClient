@@ -42,10 +42,10 @@ describe('Changelog & display version helpers', () => {
     expect(shouldShowWhatsNew({ ...base, lastSeenVersion: '1.7.0' })).toBe(false)
   })
 
-  it('keeps complete unique release history from v3.0.2 back to v1.0', () => {
+  it('keeps complete unique release history from v3.1 back to v1.0', () => {
     const versions = CHANGELOG_RELEASES.map((r) => r.version)
     expect(new Set(versions).size).toBe(versions.length)
-    expect(versions[0]).toBe('v3.0.2')
+    expect(versions[0]).toBe('v3.1')
     expect(versions[versions.length - 1]).toBe('v1.0')
     for (const rel of CHANGELOG_RELEASES) {
       const count = (rel.added?.length ?? 0) + (rel.changed?.length ?? 0) + (rel.fixed?.length ?? 0)

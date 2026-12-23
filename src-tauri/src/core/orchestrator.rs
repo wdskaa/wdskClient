@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -13,9 +13,12 @@ use wdsk_protocol::rpc::{RpcMethod, RpcValue};
 use crate::config::store::ConfigStore;
 use crate::core::happ_bridge::is_port_alive;
 use crate::core::singbox_config_gen::{
-    generate_core_configs, server_outbound_tag, GenerateCoreConfigsInput,
+    expand_process_companions, generate_core_configs, process_name_key, server_outbound_tag,
+    GenerateCoreConfigsInput,
 };
-use crate::network::clash_api::{fetch_mounted_selector_state, put_selector_outbound};
+use crate::network::clash_api::{
+    close_connections_for_selectors, fetch_mounted_selector_state, put_selector_outbound,
+};
 use crate::network::guard::{GuardEnforceInput, NetworkGuardService};
 use crate::network::routing_sync::RoutingSyncService;
 use crate::network::telemetry::TelemetryService;
@@ -24,6 +27,90 @@ use crate::system::game_autoswitch::{GameAutoSwitchController, GameSwitchAction}
 use crate::system::process_watcher::{ProcessKind, ProcessPollSnapshot, ProcessStateEvent, ProcessWatcher};
 
 const ROUTING_RELOAD_DEBOUNCE_MS: u64 = 900;
+const STARTUP_AUTOCONNECT_BACKOFF_SECS: [u64; 2] = [2, 4];
+
+const FULL_TUN_AI_RESET_CANDIDATES: &[&str] = &[
+    "Antigravity.exe",
+    "language_server.exe",
+    "language_server_windows_x64.exe",
+    "Claude.exe",
+    "Gemini.exe",
+];
+
+/// Collects executable names whose stale direct (non-TUN, non-LAN) TCP sockets should be reset
+/// right after `CoreStart` succeeds so already-open HTTP/2 & gRPC apps (e.g. Antigravity IDE +
+/// `language_server.exe`, Telegram) immediately reconnect through `wdsk-tun` without restart.
+pub fn collect_post_connect_tcp_reset_processes(cfg: &Value, routing_mode: &str) -> Vec<String> {
+    let mut excluded: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+
+    if let Some(apps) = cfg.get("appTunRules").and_then(|v| v.as_array()) {
+        for r in apps {
+            if !r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(pn) = r.get("processName").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("vpn");
+            if action == "direct_zapret" {
+                for exp in expand_process_companions(pn) {
+                    excluded.insert(process_name_key(&exp));
+                }
+            }
+        }
+        for r in apps {
+            if !r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(pn) = r.get("processName").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("vpn");
+            if action == "vpn" {
+                for exp in expand_process_companions(pn) {
+                    let key = process_name_key(&exp);
+                    if !key.is_empty() && !excluded.contains(&key) && seen.insert(key) {
+                        out.push(exp);
+                    }
+                }
+            }
+        }
+    }
+
+    if routing_mode == "tun" {
+        for &cand in FULL_TUN_AI_RESET_CANDIDATES {
+            let key = process_name_key(cand);
+            if !excluded.contains(&key) && seen.insert(key) {
+                out.push(cand.to_string());
+            }
+        }
+    }
+
+    out
+}
+
+/// Pure predicate deciding whether startup auto-connect should be attempted on the
+/// first `Welcome` handshake from `wdsk-service`.
+pub fn should_attempt_startup_autoconnect(
+    initial_status: &CoreStatusDto,
+    cfg: &Value,
+    servers: &[Value],
+) -> bool {
+    if initial_status.state != CoreStateDto::Disconnected {
+        return false;
+    }
+    let enabled = cfg
+        .get("autoConnectOnLaunch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
+        return false;
+    }
+    let mode = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or("core");
+    mode == "happ-bridge" || !servers.is_empty()
+}
 
 /// Coalesces rapid bursts of routing rule toggles into at most one deferred core reload.
 #[derive(Default)]
@@ -93,6 +180,8 @@ pub struct VpnOrchestrator {
     op_lock: AsyncMutex<()>,
     overlay: StdMutex<RuntimeOverlay>,
     reload_coalescer: RoutingReloadCoalescer,
+    startup_autoconnect_attempted: AtomicBool,
+    user_op_epoch: AtomicU64,
     store: Arc<ConfigStore>,
     pipe: Arc<PipeClient>,
     guard: Arc<NetworkGuardService>,
@@ -119,6 +208,8 @@ impl VpnOrchestrator {
             op_lock: AsyncMutex::new(()),
             overlay: StdMutex::new(RuntimeOverlay::default()),
             reload_coalescer: RoutingReloadCoalescer::new(),
+            startup_autoconnect_attempted: AtomicBool::new(false),
+            user_op_epoch: AtomicU64::new(0),
             store,
             pipe,
             guard,
@@ -157,6 +248,11 @@ impl VpnOrchestrator {
     /// 2) Marks user intent (`mark_user_connected`) so closing an already-open game restores main server instead of disconnecting.
     /// 3) Starts/reloads the core with the right TUN state.
     pub async fn connect_with_initial_watcher_sync(&self) -> Result<Value, String> {
+        self.user_op_epoch.fetch_add(1, Ordering::SeqCst);
+        self.connect_with_initial_watcher_sync_inner().await
+    }
+
+    async fn connect_with_initial_watcher_sync_inner(&self) -> Result<Value, String> {
         let _guard = self.op_lock.lock().await;
         let cfg = self.store.get_config();
         let snap = self.process_watcher.sync_now_silent(&cfg);
@@ -179,7 +275,174 @@ impl VpnOrchestrator {
         self.connect_or_reload_locked(Some(desired_tun)).await
     }
 
+    /// Triggers `autoConnectOnLaunch` at most once per process lifetime on the first
+    /// `PipeLifecycleEvent::Welcome` from `wdsk-service`. Runs in a background task so it
+    /// never blocks the pipe event loop, retries up to 3 times on transient boot-time errors
+    /// (e.g. network adapter not yet up), and aborts immediately if the user performs any
+    /// manual connect/disconnect or the app begins shutting down.
+    pub fn maybe_spawn_startup_autoconnect(self: &Arc<Self>, initial_status: &CoreStatusDto) {
+        if self.startup_autoconnect_attempted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cfg = self.store.get_config();
+        let servers = self.store.get_servers();
+        if !should_attempt_startup_autoconnect(initial_status, &cfg, &servers) {
+            return;
+        }
+
+        let initial_epoch = self.user_op_epoch.load(Ordering::SeqCst);
+        let orch = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let max_attempts = STARTUP_AUTOCONNECT_BACKOFF_SECS.len() + 1;
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    let delay_sec = STARTUP_AUTOCONNECT_BACKOFF_SECS[attempt - 1];
+                    tokio::time::sleep(Duration::from_secs(delay_sec)).await;
+                }
+
+                if orch.user_op_epoch.load(Ordering::SeqCst) != initial_epoch {
+                    info!("Startup auto-connect cancelled due to manual user operation");
+                    return;
+                }
+                if orch
+                    .app
+                    .try_state::<crate::state::AppState>()
+                    .is_some_and(|st| st.main_window.is_quitting())
+                {
+                    return;
+                }
+                if !orch.pipe.is_service_available() {
+                    warn!("Startup auto-connect paused: wdsk-service pipe unavailable");
+                    continue;
+                }
+                if orch.pipe.cached_core_status().state != CoreStateDto::Disconnected {
+                    return;
+                }
+                let fresh_cfg = orch.store.get_config();
+                if !fresh_cfg
+                    .get("autoConnectOnLaunch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+
+                info!(
+                    "Running startup autoConnectOnLaunch (attempt {}/{})",
+                    attempt + 1,
+                    max_attempts
+                );
+                match orch.connect_with_initial_watcher_sync_inner().await {
+                    Ok(status_json) => {
+                        let connected = status_json
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s == "connected");
+                        if connected {
+                            orch.show_startup_autoconnect_hud(&status_json);
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Startup autoConnectOnLaunch attempt {}/{} failed: {err}",
+                            attempt + 1,
+                            max_attempts
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn show_startup_autoconnect_hud(&self, status_json: &Value) {
+        let cfg = self.store.get_config();
+        let show_hud = cfg
+            .pointer("/gameHud/showOnAutoConnect")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !show_hud {
+            return;
+        }
+        let Some(app_state) = self.app.try_state::<crate::state::AppState>() else {
+            return;
+        };
+        let live_accent = app_state
+            .last_live_accent
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let accent = crate::windows::hud_window::resolve_hud_accent(&cfg, live_accent.as_ref());
+        let corner = cfg
+            .pointer("/gameHud/corner")
+            .and_then(|v| v.as_str())
+            .unwrap_or("top-right")
+            .to_string();
+        let duration_ms = cfg
+            .pointer("/gameHud/durationMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4200);
+        let servers = self.store.get_servers();
+        let mode_str = status_json
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("core");
+        let active_id = status_json
+            .get("activeMainServerId")
+            .and_then(|v| v.as_str())
+            .or_else(|| cfg.get("activeMainServerId").and_then(|v| v.as_str()));
+        let srv = active_id.and_then(|id| {
+            servers
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+        });
+        let server_name = if mode_str == "happ-bridge" {
+            "Happ Bridge".to_string()
+        } else if let Some(s) = srv {
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            cfg.get("serverCustomizations")
+                .and_then(|m| m.get(sid))
+                .and_then(|c| c.get("customName"))
+                .and_then(|v| v.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| s.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("Активный сервер")
+                .to_string()
+        } else {
+            "Активный сервер".to_string()
+        };
+        let country_code = srv
+            .and_then(|s| s.get("countryCode").and_then(|v| v.as_str()))
+            .unwrap_or("UN")
+            .to_string();
+        let latency_ms = srv
+            .and_then(|s| s.get("lastLatencyMs").and_then(|v| v.as_u64()))
+            .map(|ms| ms as u32);
+        let payload = crate::windows::hud_window::GameHudPayload {
+            id: 0,
+            kind: "auto-connect".to_string(),
+            corner,
+            duration_ms,
+            title_line: "wdskClient · VPN запущен".to_string(),
+            subtitle_prefix: None,
+            server_name,
+            country_code,
+            latency_ms,
+            badge_text: None,
+            accent_hex: accent.accent_hex,
+            accent_rgb: accent.accent_rgb,
+            use_brand_gradient: accent.use_brand_gradient,
+            is_disconnected: Some(false),
+        };
+        let hud_mgr = Arc::clone(&app_state.hud_window);
+        let app_h = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            hud_mgr.show(app_h, payload).await;
+        });
+    }
+
     pub async fn connect_or_reload(&self, force_tun: Option<bool>) -> Result<Value, String> {
+        self.user_op_epoch.fetch_add(1, Ordering::SeqCst);
         let _guard = self.op_lock.lock().await;
         self.connect_or_reload_locked(force_tun).await
     }
@@ -319,6 +582,25 @@ impl VpnOrchestrator {
         self.sync_chrome_policies_if_takeover(&cfg, true, status.mixed_port)
             .await;
 
+        // Flush Windows DNS cache and reset stale direct external TCP sockets of VPN-routed apps
+        // AFTER wdsk-tun and mixed-in are ready, so persistent HTTP/2 & gRPC clients (e.g.
+        // Antigravity.exe + language_server.exe) recover online immediately without IDE restart.
+        let reset_procs = if status.tun_active {
+            collect_post_connect_tcp_reset_processes(&cfg, &routing_mode)
+        } else {
+            Vec::new()
+        };
+        let _ = self
+            .pipe
+            .call(
+                RpcMethod::ResetTcp {
+                    process_names: reset_procs,
+                    flush_dns: true,
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+
         // Start live Clash WS telemetry
         self.telemetry
             .start(status.mixed_port, status.clash_api_port, clash_secret);
@@ -334,6 +616,7 @@ impl VpnOrchestrator {
     }
 
     pub async fn disconnect(&self) -> Result<Value, String> {
+        self.user_op_epoch.fetch_add(1, Ordering::SeqCst);
         let _guard = self.op_lock.lock().await;
         self.disconnect_locked().await
     }
@@ -425,13 +708,18 @@ impl VpnOrchestrator {
                     _ => vec!["proxy-main"],
                 };
                 let mut all_ok = true;
-                for sel in selectors {
+                for &sel in &selectors {
                     if !put_selector_outbound(st.clash_api_port, &secret, sel, &target_tag).await {
                         all_ok = false;
                         break;
                     }
                 }
                 if all_ok {
+                    // Selectively close only stale connections on the swapped selector(s),
+                    // leaving all `direct` / `direct_zapret` connections (Discord voice/screenshare) untouched.
+                    let closed =
+                        close_connections_for_selectors(st.clash_api_port, &secret, &selectors)
+                            .await;
                     if let Ok(mut ov) = self.overlay.lock() {
                         if role == "game" {
                             ov.effective_game_server_id = Some(server_id.to_string());
@@ -444,8 +732,23 @@ impl VpnOrchestrator {
                     }
                     self.telemetry.on_hot_swapped();
                     let status_json = self.effective_status_json().await;
+                    let mut tray_st = st.clone();
+                    if role == "game" {
+                        tray_st.active_game_server_id = Some(server_id.to_string());
+                    } else {
+                        tray_st.active_main_server_id = Some(server_id.to_string());
+                        if also_sync_game {
+                            tray_st.active_game_server_id = Some(server_id.to_string());
+                        }
+                    }
+                    let srv_name = crate::resolve_active_server_name(&self.store, &tray_st);
+                    crate::windows::tray_icon::update_tray_status(
+                        &self.app,
+                        &tray_st,
+                        srv_name.as_deref(),
+                    );
                     let _ = self.app.emit("core:state", &status_json);
-                    info!("Zero-downtime Hot-Swap succeeded: role={role} server={server_id}");
+                    info!("Zero-downtime Hot-Swap succeeded: role={role} server={server_id} closed_vpn_conns={closed}");
                     return Ok((true, status_json));
                 }
             }
@@ -533,12 +836,13 @@ impl VpnOrchestrator {
                     if let Err(err) = self.connect_or_reload_locked(Some(force_tun)).await {
                         warn!("GameAutoSwitch connect/reload failed: {err}");
                     } else if ev.active && ev.kind == ProcessKind::App && force_tun {
-                        // Reset external TCP sockets so newly started VPN app immediately enters TUN
+                        // Reset external TCP sockets so newly started VPN app (and its companion
+                        // backend processes like language_server.exe) immediately enters TUN
                         let _ = self
                             .pipe
                             .call(
                                 RpcMethod::ResetTcp {
-                                    process_names: vec![ev.process_name.clone()],
+                                    process_names: expand_process_companions(&ev.process_name),
                                     flush_dns: true,
                                 },
                                 Duration::from_secs(5),
@@ -1170,5 +1474,75 @@ mod tests {
         let t2 = coalescer.bump();
         assert!(!coalescer.is_latest(t1));
         assert!(coalescer.is_latest(t2));
+    }
+
+    #[test]
+    fn startup_autoconnect_predicate_respects_state_flag_and_servers() {
+        let mut cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        let disconnected = CoreStatusDto::default();
+        let connected = CoreStatusDto {
+            state: CoreStateDto::Connected,
+            ..Default::default()
+        };
+        let servers = vec![json!({ "id": "srv-1", "name": "NL" })];
+
+        // Disabled by default -> false
+        assert!(!should_attempt_startup_autoconnect(
+            &disconnected,
+            &cfg,
+            &servers
+        ));
+
+        // Enabled + Disconnected + servers present -> true
+        cfg["autoConnectOnLaunch"] = json!(true);
+        assert!(should_attempt_startup_autoconnect(
+            &disconnected,
+            &cfg,
+            &servers
+        ));
+
+        // Already Connected (e.g. UI restarted while service kept tunnel up) -> false
+        assert!(!should_attempt_startup_autoconnect(
+            &connected,
+            &cfg,
+            &servers
+        ));
+
+        // Fresh install with empty servers in core mode -> false
+        assert!(!should_attempt_startup_autoconnect(
+            &disconnected,
+            &cfg,
+            &[]
+        ));
+
+        // Happ Bridge mode works even without servers -> true
+        cfg["mode"] = json!("happ-bridge");
+        assert!(should_attempt_startup_autoconnect(
+            &disconnected,
+            &cfg,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn post_connect_tcp_reset_expands_antigravity_and_respects_direct_exclusions() {
+        let mut cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        cfg["appTunRules"] = json!([
+            { "id": "a1", "processName": "Antigravity.exe", "action": "vpn", "enabled": true },
+            { "id": "a2", "processName": "Telegram.exe", "action": "vpn", "enabled": true },
+            { "id": "a3", "processName": "Claude.exe", "action": "direct_zapret", "enabled": true }
+        ]);
+
+        let hybrid_procs = collect_post_connect_tcp_reset_processes(&cfg, "hybrid");
+        assert!(hybrid_procs.iter().any(|p| p == "Antigravity.exe"));
+        assert!(hybrid_procs.iter().any(|p| p == "language_server.exe"));
+        assert!(hybrid_procs.iter().any(|p| p == "language_server_windows_x64.exe"));
+        assert!(hybrid_procs.iter().any(|p| p == "Telegram.exe"));
+        assert!(!hybrid_procs.iter().any(|p| p == "Claude.exe"));
+
+        // In Full TUN mode, AI candidates are added unless explicitly excluded by direct_zapret
+        let tun_procs = collect_post_connect_tcp_reset_processes(&cfg, "tun");
+        assert!(tun_procs.iter().any(|p| p == "Gemini.exe"));
+        assert!(!tun_procs.iter().any(|p| p == "Claude.exe"));
     }
 }

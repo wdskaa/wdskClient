@@ -98,20 +98,20 @@
   Pop $0
   Pop $1
 
-  ; 2. Register or update wdsk-service (Session 0, NT AUTHORITY\SYSTEM, delayed-auto)
+  ; 2. Register or update wdsk-service (Session 0, NT AUTHORITY\SYSTEM, auto-start)
   nsExec::ExecToStack '"$SYSDIR\sc.exe" query wdsk-service'
   Pop $0
   Pop $1
   IntCmp $0 0 _wdsk_svc_exists _wdsk_svc_create _wdsk_svc_create
 
   _wdsk_svc_exists:
-    nsExec::ExecToStack '"$SYSDIR\sc.exe" config wdsk-service binPath= "\"$INSTDIR\wdsk-service.exe\"" start= delayed-auto DisplayName= "wdskClient Core Service"'
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" config wdsk-service binPath= "\"$INSTDIR\wdsk-service.exe\"" start= auto DisplayName= "wdskClient Core Service"'
     Pop $0
     Pop $1
     Goto _wdsk_svc_configured
 
   _wdsk_svc_create:
-    nsExec::ExecToStack '"$SYSDIR\sc.exe" create wdsk-service binPath= "\"$INSTDIR\wdsk-service.exe\"" start= delayed-auto DisplayName= "wdskClient Core Service"'
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" create wdsk-service binPath= "\"$INSTDIR\wdsk-service.exe\"" start= auto DisplayName= "wdskClient Core Service"'
     Pop $0
     Pop $1
 

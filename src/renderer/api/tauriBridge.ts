@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import type { NavTabId, PushEventMap, WdskApi } from '../../shared/types/ipc'
+import type { GameHudPayload, NavTabId, PushEventMap, WdskApi } from '../../shared/types/ipc'
 import { isTauriRuntime } from './mediaUrl'
 
 export function createTauriWdskApi(): WdskApi {
@@ -105,9 +105,7 @@ export function createTauriWdskApi(): WdskApi {
     },
     hud: {
       test: (kind) => invoke('hud_test', { kind }),
-      ready: () => {
-        void invoke('hud_ready').catch(() => undefined)
-      }
+      ready: () => invoke<GameHudPayload | null>('hud_ready').catch(() => null)
     },
     theme: {
       syncLiveAccent: (hex, rgb) => {

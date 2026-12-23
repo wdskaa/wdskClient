@@ -37,7 +37,7 @@ use crate::windows::main_window::MainWindowManager;
 use crate::windows::tray_icon::{setup_tray_icon, update_tray_status};
 use crate::windows::tray_window::TrayWindowManager;
 
-fn resolve_active_server_name(store: &ConfigStore, status: &CoreStatusDto) -> Option<String> {
+pub(crate) fn resolve_active_server_name(store: &ConfigStore, status: &CoreStatusDto) -> Option<String> {
     if status.mode == CoreModeDto::HappBridge {
         return Some("Happ Bridge".to_string());
     }
@@ -332,6 +332,11 @@ pub fn run() {
                 },
             ));
 
+            // 0) Setup native System Tray icon BEFORE starting PipeClient so the very first
+            //    `PipeLifecycleEvent::Welcome` (e.g. reconnecting to an already-active tunnel)
+            //    always updates the tray icon & tooltip immediately.
+            let _ = setup_tray_icon(app.handle());
+
             // Non-blocking unbounded channel from PipeClient reader loop -> async lifecycle task
             let (pipe_tx, mut pipe_rx) = mpsc::unbounded_channel::<PipeLifecycleEvent>();
             let pipe_name = PipeClient::resolve_pipe_name();
@@ -361,11 +366,13 @@ pub fn run() {
                             core_status,
                             clash_secret,
                         } => {
+                            let welcome_status = core_status.clone();
                             let srv_name = resolve_active_server_name(&store_pipe, &core_status);
                             update_tray_status(&app_pipe, &core_status, srv_name.as_deref());
                             orch_pipe
                                 .rehydrate_from_service(core_status, clash_secret)
                                 .await;
+                            orch_pipe.maybe_spawn_startup_autoconnect(&welcome_status);
                         }
                         PipeLifecycleEvent::Push(ServicePushEvent::CoreState(st)) => {
                             let srv_name = resolve_active_server_name(&store_pipe, &st);
@@ -418,15 +425,21 @@ pub fn run() {
                 dispatch_hotkey_action(&app_hk, action);
             });
 
-            // 4) Setup native System Tray icon
-            let _ = setup_tray_icon(app.handle());
+            // 4) Sync tray icon once more with current cached status (belt-and-suspenders)
+            let cur_st = pipe.cached_core_status();
+            let cur_srv = resolve_active_server_name(&store, &cur_st);
+            update_tray_status(app.handle(), &cur_st, cur_srv.as_deref());
 
-            // 5) Handle `--minimized` autostart launch: destroy main WebView after grace period
-            if std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized")) {
-                let mgr_min = Arc::clone(&main_window);
-                let app_min = app.handle().clone();
+            // 5) Main window creation: stay completely silent (0 WebView2 processes, no flash)
+            //    when launched with `--minimized`; otherwise create, show, and focus `"main"`.
+            let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
+            if !start_minimized {
+                let mgr_show = Arc::clone(&main_window);
+                let app_show = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    mgr_min.hide_and_schedule_destroy(app_min).await;
+                    if let Err(err) = mgr_show.show_or_recreate(&app_show, None).await {
+                        tracing::error!("Failed to create initial main window: {err}");
+                    }
                 });
             }
 

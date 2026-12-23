@@ -842,12 +842,12 @@ export const SettingsPage: React.FC = () => {
               <div className="text-xs font-semibold text-white">
                 {theme.connectButton.dualModeEnabled
                   ? '🎨 Картинка кнопки при отключённом VPN (PNG / SVG)'
-                  : '🎨 Своё PNG / Персонаж (отдельно от формы)'}
+                  : '🎨 Своё PNG / GIF / Персонаж (отдельно от формы)'}
               </div>
               <div className="text-[11px] text-slate-400 truncate font-mono mt-0.5">
                 {theme.connectButton.customImagePath
                   ? theme.connectButton.customImagePath
-                  : 'Пульсация обводит силуэт PNG, а статус ON/OFF переносится над текстом'}
+                  : 'Поддерживаются PNG, GIF, WebP и SVG — пульсация обводит силуэт, а статус ON/OFF переносится над текстом'}
               </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -856,7 +856,7 @@ export const SettingsPage: React.FC = () => {
                 onClick={() => void handlePickCustomShape('base')}
                 className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer"
               >
-                Выбрать PNG / SVG
+                Выбрать PNG / GIF
               </button>
               {theme.connectButton.customImagePath && (
                 <button
@@ -884,7 +884,7 @@ export const SettingsPage: React.FC = () => {
               <div>
                 <div className="font-medium text-white">🔄 Смена картинки кнопки по статусу VPN</div>
                 <div className="text-[11px] text-slate-400">
-                  Плавно меняет PNG-персонажа и цвет пульсации при включении и выключении VPN
+                  Плавно меняет PNG / GIF персонажа и цвет пульсации при включении и выключении VPN
                 </div>
               </div>
               <TogglePill
@@ -919,7 +919,7 @@ export const SettingsPage: React.FC = () => {
                         onClick={() => void handlePickCustomShape('connected')}
                         className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer"
                       >
-                        Выбрать PNG / SVG
+                        Выбрать PNG / GIF
                       </button>
                       {theme.connectButton.connectedImagePath && (
                         <button
@@ -950,9 +950,9 @@ export const SettingsPage: React.FC = () => {
 
           <div className="flex items-center justify-between text-xs text-slate-300 pt-2 border-t border-white/8">
             <div>
-              <div className="font-medium text-white">Автосинхрон цвета пульсации под PNG</div>
+              <div className="font-medium text-white">Автосинхрон цвета пульсации под PNG / GIF</div>
               <div className="text-[11px] text-slate-400">
-                Снимает доминирующий цвет прямо с активного PNG-персонажа (если выкл — берёт цвет темы)
+                Снимает доминирующий цвет прямо с активного PNG / GIF персонажа (если выкл — берёт цвет темы)
               </div>
             </div>
             <TogglePill
