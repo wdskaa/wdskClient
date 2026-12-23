@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { ArrowRight, Gauge, Play, ShieldCheck, Gamepad2, Globe, Loader2, Power } from 'lucide-react'
 import type { EditableTabId, WidgetInstance, WidgetType } from '../../shared/types/layout'
+import { formatProtocolLabel } from '../../shared/types/server'
 import { useAppStore } from '../store/useAppStore'
 import { useTelemetryStore } from '../store/useTelemetryStore'
 import { useClickOrInspect } from '../hooks/useClickOrInspect'
@@ -213,7 +214,7 @@ const ActiveServerInfoWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }
           <span className="text-sm font-bold text-white truncate wdsk-custom-text">{displayName}</span>
           {activeServer && (
             <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-white/10 text-slate-300 shrink-0">
-              {activeServer.protocol === 'xray-json' ? 'JSON' : activeServer.protocol}
+              {formatProtocolLabel(activeServer)}
             </span>
           )}
         </div>
@@ -521,7 +522,7 @@ const ServerPillWidget: React.FC<{ widget: WidgetInstance; tabId: EditableTabId 
         </span>
         {showProtocol && (
           <span className="text-[10px] font-mono text-slate-400 uppercase shrink-0">
-            {server.protocol === 'xray-json' ? 'JSON' : server.protocol}
+            {formatProtocolLabel(server)}
           </span>
         )}
       </div>

@@ -1,9 +1,10 @@
 import React, { useState } from 'react'
-import { Plus, RefreshCw, Zap, Code2, FolderPlus } from 'lucide-react'
+import { Plus, RefreshCw, Zap, Code2, FolderPlus, Globe } from 'lucide-react'
 import type { ServerGroup, ServerNode } from '../../shared/types/server'
 import { useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
 import { JsonServerModal } from '../components/servers/JsonServerModal'
+import { ProxyServerModal } from '../components/servers/ProxyServerModal'
 import { ServerGroupModal } from '../components/servers/ServerGroupModal'
 import { ServerGroupSection } from '../components/servers/ServerGroupSection'
 import { SubscriptionChip } from '../components/servers/SubscriptionChip'
@@ -29,6 +30,7 @@ export const ServersPage: React.FC = () => {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
+  const [proxyModalOpen, setProxyModalOpen] = useState(false)
   const [editingJsonServer, setEditingJsonServer] = useState<ServerNode | null>(null)
   const [groupModalOpen, setGroupModalOpen] = useState(false)
   const [editingGroup, setEditingGroup] = useState<ServerGroup | null>(null)
@@ -114,7 +116,7 @@ export const ServersPage: React.FC = () => {
             value={subUrl}
             onChange={(e) => setSubUrl(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') void handleAddSub() }}
-            placeholder="Вставьте ссылку на подписку..."
+            placeholder="Ссылка на подписку, vless://, socks5:// или http:// прокси..."
             className="flex-1 min-w-[220px] bg-black/45 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-white/30"
           />
           <button
@@ -124,6 +126,13 @@ export const ServersPage: React.FC = () => {
             className="px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-950 accent-bg cursor-pointer flex items-center gap-1 disabled:opacity-40"
           >
             <Plus className="w-3.5 h-3.5" /> Добавить
+          </button>
+          <button
+            type="button"
+            onClick={() => setProxyModalOpen(true)}
+            className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer flex items-center gap-1.5"
+          >
+            <Globe className="w-3.5 h-3.5 accent-text" /> Прокси
           </button>
           <button
             type="button"
@@ -211,6 +220,13 @@ export const ServersPage: React.FC = () => {
           editingServer={editingJsonServer}
           onClose={() => setJsonModalOpen(false)}
           onSave={upsertJsonServer}
+        />
+      )}
+
+      {proxyModalOpen && (
+        <ProxyServerModal
+          onClose={() => setProxyModalOpen(false)}
+          onAdd={(uri, customName) => addSubscription(uri, customName)}
         />
       )}
 

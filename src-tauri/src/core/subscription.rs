@@ -1,5 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::core::hwid::{get_hwid_profile, DeviceHwidProfile};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -56,14 +60,75 @@ pub fn decode_base64_flexible(input: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+pub fn is_happ_encrypted_uri(raw: &str) -> bool {
+    raw.trim().to_ascii_lowercase().starts_with("happ://crypt")
+}
+
+pub fn strip_happ_add_prefix(raw: &str) -> &str {
+    const PREFIX: &str = "happ://add/";
+    if raw.len() >= PREFIX.len() && raw[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        &raw[PREFIX.len()..]
+    } else {
+        raw
+    }
+}
+
+fn has_explicit_port(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let port_part = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split_once("]:").map(|(_, p)| p)
+    } else {
+        host_port.rsplit_once(':').map(|(_, p)| p)
+    };
+    matches!(port_part, Some(p) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+pub fn is_direct_http_proxy_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() {
+        return false;
+    }
+    let has_creds = !url.username().is_empty() || url.password().is_some();
+    let is_ip = url
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
+        .unwrap_or(false);
+    let has_port = url.port().is_some() || has_explicit_port(trimmed);
+    let has_fragment = url.fragment().is_some();
+
+    has_creds || (is_ip && has_port) || (has_port && has_fragment)
+}
+
 fn looks_like_proxy_list(text: &str) -> bool {
     text.lines().any(|line| {
-        let l = line.trim().to_ascii_lowercase();
+        let trimmed = line.trim();
+        let l = trimmed.to_ascii_lowercase();
         l.starts_with("vless://")
             || l.starts_with("hysteria2://")
             || l.starts_with("hy2://")
             || l.starts_with("trojan://")
             || l.starts_with("ss://")
+            || l.starts_with("socks://")
+            || l.starts_with("socks5://")
+            || l.starts_with("socks4://")
+            || l.starts_with("socks4a://")
+            || is_direct_http_proxy_uri(trimmed)
     })
 }
 
@@ -334,6 +399,16 @@ pub fn parse_proxy_uri(raw_uri: &str, subscription_id: &str) -> Option<Value> {
     if low.starts_with("ss://") {
         return parse_shadowsocks(line, subscription_id);
     }
+    if low.starts_with("socks://")
+        || low.starts_with("socks5://")
+        || low.starts_with("socks4://")
+        || low.starts_with("socks4a://")
+    {
+        return parse_socks(line, subscription_id);
+    }
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return parse_http_proxy(line, subscription_id);
+    }
     None
 }
 
@@ -567,6 +642,127 @@ fn parse_shadowsocks(raw_uri: &str, subscription_id: &str) -> Option<Value> {
     }))
 }
 
+fn is_invalid_proxy_host(address: &str) -> bool {
+    address.is_empty() || address == "0.0.0.0" || address == "::"
+}
+
+fn parse_socks(raw_uri: &str, subscription_id: &str) -> Option<Value> {
+    let url = Url::parse(raw_uri).ok()?;
+    let version = match url.scheme().to_ascii_lowercase().as_str() {
+        "socks4" => "4",
+        "socks4a" => "4a",
+        "socks" | "socks5" => "5",
+        _ => return None,
+    };
+    let address = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(1080);
+    if is_invalid_proxy_host(&address) || port == 0 {
+        return None;
+    }
+
+    let mut username = safe_decode(url.username());
+    let mut password = url.password().map(safe_decode);
+    // Support Shadowrocket/v2rayN base64-encoded userinfo: socks://<base64(user:pass)>@host:port
+    if version == "5" && password.is_none() && !username.is_empty() && !username.contains(':') {
+        if let Some(decoded) = decode_base64_flexible(&username) {
+            if let Some((u, p)) = decoded.split_once(':') {
+                if !u.is_empty() {
+                    username = u.to_string();
+                    password = Some(p.to_string());
+                }
+            }
+        }
+    }
+
+    let name = url
+        .fragment()
+        .map(safe_decode)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{address}:{port}"));
+
+    let mut spec = Map::new();
+    spec.insert("type".into(), json!("socks"));
+    spec.insert("server".into(), json!(address));
+    spec.insert("server_port".into(), json!(port));
+    spec.insert("version".into(), json!(version));
+    if !username.is_empty() {
+        spec.insert("username".into(), json!(username));
+    }
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        spec.insert("password".into(), json!(pw));
+    }
+
+    Some(json!({
+        "id": make_node_id(subscription_id, raw_uri),
+        "subscriptionId": subscription_id,
+        "name": name,
+        "protocol": "socks",
+        "address": address,
+        "port": port,
+        "countryCode": detect_country_code(&name, &address),
+        "outboundSpec": Value::Object(spec),
+        "udpGameSafe": version == "5"
+    }))
+}
+
+fn parse_http_proxy(raw_uri: &str, subscription_id: &str) -> Option<Value> {
+    let url = Url::parse(raw_uri).ok()?;
+    let is_tls = match url.scheme().to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    if !matches!(url.path(), "" | "/") || url.query().is_some() {
+        return None;
+    }
+    let address = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(if is_tls { 443 } else { 80 });
+    if is_invalid_proxy_host(&address) || port == 0 {
+        return None;
+    }
+
+    let username = safe_decode(url.username());
+    let password = url.password().map(safe_decode);
+    let name = url
+        .fragment()
+        .map(safe_decode)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{address}:{port}"));
+
+    let mut spec = Map::new();
+    spec.insert("type".into(), json!("http"));
+    spec.insert("server".into(), json!(address));
+    spec.insert("server_port".into(), json!(port));
+    if !username.is_empty() {
+        spec.insert("username".into(), json!(username));
+    }
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        spec.insert("password".into(), json!(pw));
+    }
+    if is_tls {
+        let mut tls = Map::new();
+        tls.insert("enabled".into(), json!(true));
+        if address.parse::<IpAddr>().is_err() {
+            tls.insert("server_name".into(), json!(address));
+        }
+        spec.insert("tls".into(), Value::Object(tls));
+    }
+
+    Some(json!({
+        "id": make_node_id(subscription_id, raw_uri),
+        "subscriptionId": subscription_id,
+        "name": name,
+        "protocol": "http",
+        "address": address,
+        "port": port,
+        "countryCode": detect_country_code(&name, &address),
+        "outboundSpec": Value::Object(spec),
+        "udpGameSafe": false
+    }))
+}
+
 pub fn parse_singbox_json_outbounds(raw_json: &str, subscription_id: &str) -> Vec<Value> {
     let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
@@ -591,7 +787,7 @@ pub fn parse_singbox_json_outbounds(raw_json: &str, subscription_id: &str) -> Ve
             .to_ascii_lowercase();
         if !matches!(
             proto.as_str(),
-            "vless" | "hysteria2" | "trojan" | "shadowsocks"
+            "vless" | "hysteria2" | "trojan" | "shadowsocks" | "socks" | "http"
         ) {
             continue;
         }
@@ -605,7 +801,7 @@ pub fn parse_singbox_json_outbounds(raw_json: &str, subscription_id: &str) -> Ve
             .and_then(|v| v.as_u64())
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(0);
-        if server.is_empty() || server == "0.0.0.0" || port == 0 {
+        if is_invalid_proxy_host(&server) || port == 0 {
             continue;
         }
         let name = ob_obj
@@ -617,6 +813,14 @@ pub fn parse_singbox_json_outbounds(raw_json: &str, subscription_id: &str) -> Ve
             .unwrap_or_else(|| format!("{server}:{port}"));
         let mut spec = ob_obj.clone();
         spec.remove("tag");
+        let socks_ver = spec
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("5")
+            .to_ascii_lowercase();
+        let udp_game_safe = proto != "hysteria2"
+            && proto != "http"
+            && !(proto == "socks" && matches!(socks_ver.as_str(), "4" | "4a"));
         let spec_val = Value::Object(spec);
         let spec_str = serde_json::to_string(&spec_val).unwrap_or_default();
 
@@ -629,7 +833,7 @@ pub fn parse_singbox_json_outbounds(raw_json: &str, subscription_id: &str) -> Ve
             "port": port,
             "countryCode": detect_country_code(&name, &server),
             "outboundSpec": spec_val,
-            "udpGameSafe": proto != "hysteria2"
+            "udpGameSafe": udp_game_safe
         }));
     }
     nodes
@@ -660,7 +864,7 @@ pub fn parse_xray_json_config(raw_json: &str, subscription_id: &str) -> Vec<Valu
             .to_ascii_lowercase();
         if !matches!(
             proto.as_str(),
-            "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria" | "hysteria2"
+            "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria" | "hysteria2" | "socks" | "http"
         ) {
             continue;
         }
@@ -709,7 +913,7 @@ pub fn parse_xray_json_config(raw_json: &str, subscription_id: &str) -> Vec<Valu
             (String::new(), 0)
         };
 
-        if address.is_empty() || address == "0.0.0.0" || port == 0 {
+        if is_invalid_proxy_host(&address) || port == 0 {
             continue;
         }
         let net_type = ob
@@ -751,7 +955,7 @@ pub fn parse_xray_json_config(raw_json: &str, subscription_id: &str) -> Vec<Valu
                 "version": "5"
             },
             "xrayOutbound": clean_val,
-            "udpGameSafe": proto != "hysteria" && proto != "hysteria2" && net_type != "hysteria"
+            "udpGameSafe": proto != "hysteria" && proto != "hysteria2" && proto != "http" && net_type != "hysteria"
         }));
     }
     nodes
@@ -786,7 +990,14 @@ pub fn parse_subscription_body(body: &str, subscription_id: &str) -> Vec<Value> 
     let mut nodes = Vec::new();
     let mut seen = HashSet::new();
     for line in dt.lines() {
-        if let Some(node) = parse_proxy_uri(line, subscription_id) {
+        let trimmed_line = line.trim();
+        let low = trimmed_line.to_ascii_lowercase();
+        if (low.starts_with("http://") || low.starts_with("https://"))
+            && !is_direct_http_proxy_uri(trimmed_line)
+        {
+            continue;
+        }
+        if let Some(node) = parse_proxy_uri(trimmed_line, subscription_id) {
             if let Some(id) = node.get("id").and_then(|v| v.as_str()) {
                 if seen.insert(id.to_string()) {
                     nodes.push(node);
@@ -806,7 +1017,7 @@ async fn read_capped_body(resp: reqwest::Response) -> Result<String, String> {
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Ошибка чтения подписки: {e}"))?;
+        let chunk = chunk.map_err(|e| format!("Ошибка чтения подписки: {}", e.without_url()))?;
         if bytes.len() + chunk.len() > MAX_SUBSCRIPTION_BYTES {
             return Err("Ответ подписки превышает лимит 8 МБ".to_string());
         }
@@ -815,22 +1026,76 @@ async fn read_capped_body(resp: reqwest::Response) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+const PRIMARY_SUBSCRIPTION_UA: &str = "v2rayN/7.10";
+const FALLBACK_HAPP_UA: &str = "Happ/2.5.0/Windows";
+
+struct FetchedSubscriptionHttp {
+    body: String,
+    profile_title: Option<String>,
+    userinfo: Option<String>,
+    interval: Option<String>,
+}
+
+enum FetchHttpError {
+    HttpStatus(u16),
+    Other(String),
+}
+
+impl FetchHttpError {
+    fn into_message(self) -> String {
+        match self {
+            FetchHttpError::HttpStatus(code) => format!("HTTP {code} при загрузке подписки"),
+            FetchHttpError::Other(msg) => msg,
+        }
+    }
+
+    fn is_ua_retryable(&self) -> bool {
+        matches!(self, FetchHttpError::HttpStatus(400 | 403 | 422))
+    }
+}
+
+fn extract_stub_reason(body: &str) -> Option<String> {
+    let decoded = try_decode_base64_text(body);
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        let Ok(url) = Url::parse(trimmed) else {
+            continue;
+        };
+        let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+        if host == "0.0.0.0" || host == "::" {
+            if let Some(frag) = url.fragment() {
+                let reason = safe_decode(frag).trim().to_string();
+                if !reason.is_empty() {
+                    let capped: String = reason.chars().take(120).collect();
+                    return Some(capped);
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn fetch_http_subscription(
     url: &str,
     proxy_port: Option<u16>,
-) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
-    let parsed = Url::parse(url).map_err(|_| "Некорректный URL подписки".to_string())?;
+    user_agent: &str,
+    hwid: &DeviceHwidProfile,
+) -> Result<FetchedSubscriptionHttp, FetchHttpError> {
+    let parsed =
+        Url::parse(url).map_err(|_| FetchHttpError::Other("Некорректный URL подписки".to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Поддерживаются только http:// и https:// ссылки подписок".to_string());
+        return Err(FetchHttpError::Other(
+            "Поддерживаются только http:// и https:// ссылки подписок".to_string(),
+        ));
     }
 
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("v2rayN/7.10");
+        .user_agent(user_agent);
     if let Some(port) = proxy_port {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
-            .map_err(|e| format!("Ошибка конфигурации прокси: {e}"))?;
+            .map_err(|e| FetchHttpError::Other(format!("Ошибка конфигурации прокси: {e}")))?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -838,17 +1103,25 @@ async fn fetch_http_subscription(
 
     let client = builder
         .build()
-        .map_err(|e| format!("Ошибка инициализации HTTP-клиента: {e}"))?;
+        .map_err(|e| FetchHttpError::Other(format!("Ошибка инициализации HTTP-клиента: {e}")))?;
     let resp = client
         .get(url)
         .header("Cache-Control", "no-cache, no-store")
         .header("Pragma", "no-cache")
+        .header("x-hwid", &hwid.hwid)
+        .header("x-device-os", hwid.device_os)
+        .header("x-ver-os", &hwid.ver_os)
+        .header("x-device-model", hwid.device_model)
+        .header("x-app-version", hwid.app_version)
         .send()
         .await
-        .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+        .map_err(|e| {
+            let safe_err = e.without_url();
+            FetchHttpError::Other(format!("Ошибка загрузки подписки: {safe_err}"))
+        })?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP {} при загрузке подписки", resp.status().as_u16()));
+        return Err(FetchHttpError::HttpStatus(resp.status().as_u16()));
     }
 
     let hdr = |name: &str| -> Option<String> {
@@ -860,8 +1133,31 @@ async fn fetch_http_subscription(
     let profile_title = hdr("profile-title");
     let userinfo = hdr("subscription-userinfo");
     let interval = hdr("profile-update-interval");
-    let body = read_capped_body(resp).await?;
-    Ok((body, profile_title, userinfo, interval))
+    let body = read_capped_body(resp).await.map_err(FetchHttpError::Other)?;
+    Ok(FetchedSubscriptionHttp {
+        body,
+        profile_title,
+        userinfo,
+        interval,
+    })
+}
+
+async fn fetch_http_with_proxy_fallback(
+    url: &str,
+    proxy_port: Option<u16>,
+    user_agent: &str,
+    hwid: &DeviceHwidProfile,
+) -> Result<FetchedSubscriptionHttp, FetchHttpError> {
+    match fetch_http_subscription(url, None, user_agent, hwid).await {
+        Ok(res) => Ok(res),
+        Err(direct_err) => {
+            if let Some(port) = proxy_port {
+                fetch_http_subscription(url, Some(port), user_agent, hwid).await
+            } else {
+                Err(direct_err)
+            }
+        }
+    }
 }
 
 pub async fn fetch_subscription(
@@ -869,14 +1165,27 @@ pub async fn fetch_subscription(
     subscription_id: &str,
     fallback_name: &str,
     proxy_port: Option<u16>,
+    data_dir: Option<&Path>,
 ) -> Result<(Value, Vec<Value>), String> {
     let trimmed = url.trim();
+    if is_happ_encrypted_uri(trimmed) {
+        return Err(
+            "Зашифрованные ссылки Happ (happ://crypt...) не поддерживаются сторонними клиентами. Скопируйте обычную https:// ссылку подписки или JSON-конфиг."
+                .to_string(),
+        );
+    }
+
     let low = trimmed.to_ascii_lowercase();
     if low.starts_with("vless://")
         || low.starts_with("hysteria2://")
         || low.starts_with("hy2://")
         || low.starts_with("trojan://")
         || low.starts_with("ss://")
+        || low.starts_with("socks://")
+        || low.starts_with("socks5://")
+        || low.starts_with("socks4://")
+        || low.starts_with("socks4a://")
+        || is_direct_http_proxy_uri(trimmed)
         || trimmed.starts_with('{')
         || trimmed.starts_with('[')
     {
@@ -898,33 +1207,58 @@ pub async fn fetch_subscription(
         return Ok((meta, servers));
     }
 
-    let clean_url = trimmed
-        .strip_prefix("happ://add/")
-        .or_else(|| trimmed.strip_prefix("HAPP://ADD/"))
-        .unwrap_or(trimmed);
+    let clean_url = strip_happ_add_prefix(trimmed);
 
-    let (body, profile_title, userinfo, interval) = match fetch_http_subscription(clean_url, None).await {
-        Ok(res) => res,
-        Err(direct_err) => {
-            if let Some(port) = proxy_port {
-                fetch_http_subscription(clean_url, Some(port)).await?
+    let hwid = get_hwid_profile(data_dir);
+    let primary_res =
+        fetch_http_with_proxy_fallback(clean_url, proxy_port, PRIMARY_SUBSCRIPTION_UA, &hwid).await;
+
+    let (fetched, servers) = match primary_res {
+        Ok(res) => {
+            let parsed = parse_subscription_body(&res.body, subscription_id);
+            if !parsed.is_empty() {
+                (res, parsed)
             } else {
-                return Err(direct_err);
+                match fetch_http_with_proxy_fallback(clean_url, proxy_port, FALLBACK_HAPP_UA, &hwid)
+                    .await
+                {
+                    Ok(fb_res) => {
+                        let fb_parsed = parse_subscription_body(&fb_res.body, subscription_id);
+                        if !fb_parsed.is_empty() {
+                            (fb_res, fb_parsed)
+                        } else {
+                            (res, parsed)
+                        }
+                    }
+                    Err(_) => (res, parsed),
+                }
             }
         }
+        Err(err) if err.is_ua_retryable() => {
+            let fb_res =
+                fetch_http_with_proxy_fallback(clean_url, proxy_port, FALLBACK_HAPP_UA, &hwid)
+                    .await
+                    .map_err(FetchHttpError::into_message)?;
+            let fb_parsed = parse_subscription_body(&fb_res.body, subscription_id);
+            (fb_res, fb_parsed)
+        }
+        Err(err) => return Err(err.into_message()),
     };
 
-    let servers = parse_subscription_body(&body, subscription_id);
     if servers.is_empty() {
+        if let Some(reason) = extract_stub_reason(&fetched.body) {
+            return Err(format!("Сервер подписки отклонил запрос: {reason}"));
+        }
         return Err(
             "Подписка не вернула поддерживаемых серверов (если это закрытая подписка вроде ZiP, добавьте её через кнопку «JSON»)"
                 .to_string(),
         );
     }
 
-    let title = decode_profile_title(profile_title.as_deref(), fallback_name);
-    let traffic = parse_subscription_userinfo(userinfo.as_deref());
-    let auto_update_hours = interval
+    let title = decode_profile_title(fetched.profile_title.as_deref(), fallback_name);
+    let traffic = parse_subscription_userinfo(fetched.userinfo.as_deref());
+    let auto_update_hours = fetched
+        .interval
         .as_deref()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&h| h > 0)
@@ -941,6 +1275,83 @@ pub async fn fetch_subscription(
     }
 
     Ok((Value::Object(meta), servers))
+}
+
+const SUB_GROUP_PALETTE: &[&str] = &[
+    "#a855f7", "#38bdf8", "#10b981", "#f59e0b", "#ec4899", "#6366f1",
+];
+
+/// Ensures a subscription has a dedicated `ServerGroup` named after the subscription
+/// and places any ungrouped servers belonging to `sub_id` into it without disturbing
+/// servers the user manually moved into other groups.
+pub fn ensure_subscription_group(
+    groups: &mut Vec<Value>,
+    sub_id: &str,
+    sub_name: &str,
+    sub_server_ids: &[String],
+) {
+    if sub_id.is_empty() || sub_server_ids.is_empty() {
+        return;
+    }
+
+    let mut already_grouped: HashSet<String> = HashSet::new();
+    for g in groups.iter() {
+        if let Some(ids) = g.get("serverIds").and_then(|v| v.as_array()) {
+            for id in ids.iter().filter_map(|v| v.as_str()) {
+                already_grouped.insert(id.to_string());
+            }
+        }
+    }
+
+    let ungrouped_ids: Vec<String> = sub_server_ids
+        .iter()
+        .filter(|id| !already_grouped.contains(id.as_str()))
+        .cloned()
+        .collect();
+
+    if ungrouped_ids.is_empty() {
+        return;
+    }
+
+    if let Some(existing) = groups.iter_mut().find(|g| {
+        g.get("subscriptionId")
+            .and_then(|v| v.as_str())
+            .is_some_and(|sid| sid == sub_id)
+    }) {
+        if let Some(arr) = existing.get_mut("serverIds").and_then(|v| v.as_array_mut()) {
+            for id in ungrouped_ids {
+                arr.push(Value::String(id));
+            }
+        }
+        return;
+    }
+
+    let max_order = groups
+        .iter()
+        .filter_map(|g| g.get("order").and_then(|v| v.as_u64()))
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    let clean_name: String = {
+        let trimmed = sub_name.trim();
+        if trimmed.is_empty() {
+            "Подписка".to_string()
+        } else {
+            trimmed.chars().take(80).collect()
+        }
+    };
+    let color = SUB_GROUP_PALETTE[groups.len() % SUB_GROUP_PALETTE.len()];
+
+    groups.push(json!({
+        "id": format!("grp-sub-{sub_id}"),
+        "subscriptionId": sub_id,
+        "name": clean_name,
+        "color": color,
+        "icon": "globe",
+        "collapsed": false,
+        "serverIds": ungrouped_ids,
+        "order": max_order
+    }));
 }
 
 /// Remaps `serverGroups`, `serverCustomizations`, `activeMainServerId`, and `defaultGameServerId`
@@ -1037,7 +1448,7 @@ pub fn reconcile_config_after_server_refresh(
             .unwrap_or_else(|| id.to_string())
     };
 
-    let server_groups: Vec<Value> = cfg
+    let mut server_groups: Vec<Value> = cfg
         .get("serverGroups")
         .and_then(|v| v.as_array())
         .map(|groups| {
@@ -1063,6 +1474,39 @@ pub fn reconcile_config_after_server_refresh(
                 .collect()
         })
         .unwrap_or_default();
+
+    // Ensure newly fetched servers from refreshed subscriptions are placed into their
+    // subscription's group (creating the group if the subscription doesn't have one yet).
+    if !refreshed_sub_ids.is_empty() {
+        let sub_names: HashMap<&str, &str> = cfg
+            .get("subscriptions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        let sid = s.get("id").and_then(|v| v.as_str())?;
+                        let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("Подписка");
+                        Some((sid, name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for sub_id in refreshed_sub_ids {
+            let sub_server_ids: Vec<String> = new_servers
+                .iter()
+                .filter(|s| {
+                    s.get("subscriptionId").and_then(|v| v.as_str()) == Some(sub_id.as_str())
+                })
+                .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
+                .collect();
+            let sub_name = sub_names
+                .get(sub_id.as_str())
+                .copied()
+                .unwrap_or("Подписка");
+            ensure_subscription_group(&mut server_groups, sub_id, sub_name, &sub_server_ids);
+        }
+    }
 
     let mut server_customizations = Map::new();
     if let Some(sc) = cfg.get("serverCustomizations").and_then(|v| v.as_object()) {
@@ -1188,5 +1632,153 @@ mod tests {
         assert_eq!(patch["activeMainServerId"], "new-id");
         assert_eq!(patch["serverGroups"][0]["serverIds"][0], "new-id");
         assert_eq!(patch["serverCustomizations"]["new-id"]["customName"], "My NL");
+    }
+
+    #[test]
+    fn classifies_direct_http_proxy_vs_subscription_url() {
+        assert!(is_direct_http_proxy_uri("http://user:pass@1.2.3.4:8080"));
+        assert!(is_direct_http_proxy_uri("http://1.2.3.4:8080"));
+        assert!(is_direct_http_proxy_uri("http://1.2.3.4:80"));
+        assert!(is_direct_http_proxy_uri("https://1.2.3.4:443"));
+        assert!(is_direct_http_proxy_uri("https://u:p@proxy.example.com:443#MyProxy"));
+        assert!(is_direct_http_proxy_uri("https://proxy.example.com:443#US"));
+        assert!(is_direct_http_proxy_uri("https://proxy.example.com:8443#Proxy"));
+        assert!(is_direct_http_proxy_uri("http://[::1]:8080"));
+        assert!(is_direct_http_proxy_uri("https://[::1]:443"));
+
+        assert!(!is_direct_http_proxy_uri("https://vega.networked.fun/srEmTKpjxuyqKZg3"));
+        assert!(!is_direct_http_proxy_uri("https://sub.example.com/?token=123"));
+        assert!(!is_direct_http_proxy_uri("http://example.com/sub"));
+        assert!(!is_direct_http_proxy_uri("https://example.com"));
+        assert!(!is_direct_http_proxy_uri("http://1.2.3.4:8080\nhttp://5.6.7.8:8080"));
+
+        // Plain web URLs in text/HTML error bodies must NOT be parsed as fake HTTP proxies
+        assert!(parse_subscription_body("Error: see https://support.example.com\nhttps://example.com/", "sub-p").is_empty());
+    }
+
+    #[test]
+    fn parses_external_socks_and_http_proxies() {
+        let s5 = parse_proxy_uri("socks5://alice:secret@1.2.3.4:1080#S5%20Node", "sub-p")
+            .expect("socks5");
+        assert_eq!(s5["protocol"], "socks");
+        assert_eq!(s5["name"], "S5 Node");
+        assert_eq!(s5["udpGameSafe"], true);
+        assert_eq!(s5["outboundSpec"]["type"], "socks");
+        assert_eq!(s5["outboundSpec"]["version"], "5");
+        assert_eq!(s5["outboundSpec"]["username"], "alice");
+        assert_eq!(s5["outboundSpec"]["password"], "secret");
+
+        let s4 = parse_proxy_uri("socks4://alice:secret@1.2.3.4:1080", "sub-p").expect("socks4");
+        assert_eq!(s4["protocol"], "socks");
+        assert_eq!(s4["name"], "1.2.3.4:1080");
+        assert_eq!(s4["udpGameSafe"], false);
+        assert_eq!(s4["outboundSpec"]["version"], "4");
+
+        let b64_creds = STANDARD.encode("bob:pw123");
+        let sb64 = parse_proxy_uri(&format!("socks://{b64_creds}@5.6.7.8:1081"), "sub-p")
+            .expect("socks b64");
+        assert_eq!(sb64["outboundSpec"]["username"], "bob");
+        assert_eq!(sb64["outboundSpec"]["password"], "pw123");
+        assert_eq!(sb64["name"], "5.6.7.8:1081");
+
+        let https_p =
+            parse_proxy_uri("https://u:p@proxy.example.com:443", "sub-p").expect("https proxy");
+        assert_eq!(https_p["protocol"], "http");
+        assert_eq!(https_p["name"], "proxy.example.com:443");
+        assert_eq!(https_p["udpGameSafe"], false);
+        assert_eq!(https_p["outboundSpec"]["tls"]["enabled"], true);
+        assert_eq!(https_p["outboundSpec"]["tls"]["server_name"], "proxy.example.com");
+
+        let http_p = parse_proxy_uri("http://u:p@1.2.3.4:8080", "sub-p").expect("http proxy");
+        assert_eq!(http_p["protocol"], "http");
+        assert_eq!(http_p["name"], "1.2.3.4:8080");
+        assert_eq!(http_p["udpGameSafe"], false);
+        assert!(http_p["outboundSpec"].get("tls").is_none());
+
+        assert!(parse_proxy_uri("http://0.0.0.0:8080", "sub-p").is_none());
+        assert!(parse_proxy_uri("https://sub.example.com/path", "sub-p").is_none());
+    }
+
+    #[test]
+    fn parses_socks_and_http_in_singbox_and_xray_json() {
+        let sb = r#"{
+            "outbounds": [
+                { "type": "socks", "tag": "S5", "server": "1.2.3.4", "server_port": 1080, "version": "5" },
+                { "type": "socks", "tag": "S4", "server": "1.2.3.4", "server_port": 1081, "version": "4" },
+                { "type": "http", "tag": "H1", "server": "5.6.7.8", "server_port": 8080 }
+            ]
+        }"#;
+        let nodes = parse_singbox_json_outbounds(sb, "sub-sb");
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0]["udpGameSafe"], true);
+        assert_eq!(nodes[1]["udpGameSafe"], false);
+        assert_eq!(nodes[2]["protocol"], "http");
+        assert_eq!(nodes[2]["udpGameSafe"], false);
+
+        let xr = r#"{
+            "outbounds": [
+                { "protocol": "http", "tag": "XHttp", "settings": { "servers": [{ "address": "9.9.9.9", "port": 3128 }] } }
+            ]
+        }"#;
+        let xnodes = parse_xray_json_config(xr, "sub-xr");
+        assert_eq!(xnodes.len(), 1);
+        assert_eq!(xnodes[0]["protocol"], "xray-json");
+        assert_eq!(xnodes[0]["udpGameSafe"], false);
+    }
+
+    #[test]
+    fn detects_happ_encrypted_and_extracts_stub_reason() {
+        assert!(is_happ_encrypted_uri("happ://crypt3/abcdef"));
+        assert!(is_happ_encrypted_uri("HAPP://CRYPT4/xyz"));
+        assert!(!is_happ_encrypted_uri("happ://add/https://example.com/sub"));
+        assert_eq!(
+            strip_happ_add_prefix("Happ://Add/https://example.com/sub"),
+            "https://example.com/sub"
+        );
+
+        let stub = STANDARD.encode(
+            "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?type=tcp#%D0%9B%D0%B8%D0%BC%D0%B8%D1%82%20HWID",
+        );
+        assert_eq!(extract_stub_reason(&stub).as_deref(), Some("Лимит HWID"));
+
+        let stub_v6 = STANDARD.encode(
+            "vless://00000000-0000-0000-0000-000000000000@[::]:1?type=tcp#IPv6%20Limit",
+        );
+        assert_eq!(extract_stub_reason(&stub_v6).as_deref(), Some("IPv6 Limit"));
+    }
+
+    #[test]
+    fn ensure_subscription_group_creates_and_appends_without_stealing_from_custom_groups() {
+        let mut groups = vec![json!({
+            "id": "grp-custom",
+            "name": "Сервера",
+            "color": "#38bdf8",
+            "icon": "globe",
+            "collapsed": false,
+            "serverIds": ["s1"],
+            "order": 0
+        })];
+
+        ensure_subscription_group(
+            &mut groups,
+            "sub-vega",
+            "VegaVPN 2026",
+            &["s1".to_string(), "s2".to_string(), "s3".to_string()],
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1]["id"], "grp-sub-sub-vega");
+        assert_eq!(groups[1]["subscriptionId"], "sub-vega");
+        assert_eq!(groups[1]["name"], "VegaVPN 2026");
+        assert_eq!(groups[1]["serverIds"], json!(["s2", "s3"]));
+
+        // Appending a new server on refresh reuses the existing subscription group
+        ensure_subscription_group(
+            &mut groups,
+            "sub-vega",
+            "VegaVPN 2026",
+            &["s2".to_string(), "s3".to_string(), "s4".to_string()],
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1]["serverIds"], json!(["s2", "s3", "s4"]));
     }
 }

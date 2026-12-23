@@ -344,8 +344,24 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
                         .cloned()
                         .unwrap_or_else(|| Value::Object(Map::new()));
                     if let Some(obj) = spec.as_object_mut() {
+                        let ob_type = obj
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let socks_ver = obj
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("5")
+                            .to_ascii_lowercase();
+                        let supports_udp_fragment = ob_type != "http"
+                            && !(ob_type == "socks" && matches!(socks_ver.as_str(), "4" | "4a"));
                         obj.insert("tag".into(), json!(tag));
-                        obj.insert("udp_fragment".into(), Value::Bool(true));
+                        if supports_udp_fragment {
+                            obj.insert("udp_fragment".into(), Value::Bool(true));
+                        } else {
+                            obj.remove("udp_fragment");
+                        }
                     }
                     outbounds.push(spec);
                 }
@@ -1088,6 +1104,88 @@ mod tests {
             assert!(
                 output.status.success(),
                 "sing-box check failed on Full TUN config: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn generates_valid_external_socks_and_http_proxy_config_and_passes_singbox_check() {
+        use crate::core::subscription::parse_proxy_uri;
+        use std::path::Path;
+
+        let s5 = parse_proxy_uri("socks5://user:pass@1.2.3.4:1080#S5", "sub-p").unwrap();
+        let s4 = parse_proxy_uri("socks4://1.2.3.4:1081#S4", "sub-p").unwrap();
+        let http_p = parse_proxy_uri("http://u:p@5.6.7.8:8080#H1", "sub-p").unwrap();
+        let https_p = parse_proxy_uri("https://u:p@proxy.example.com:443#HS", "sub-p").unwrap();
+        let all_servers = vec![s5.clone(), s4, http_p, https_p];
+
+        let cfg = json!({
+            "mode": "core",
+            "network": { "routingMode": "hybrid" },
+            "domainRules": [],
+            "appRules": [],
+            "gameRules": []
+        });
+
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server: Some(&s5),
+            game_server: None,
+            all_servers: &all_servers,
+            tun_active: false,
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &HashMap::new(),
+        });
+
+        let outbounds = generated.singbox_config["outbounds"].as_array().unwrap();
+        let s5_ob = outbounds
+            .iter()
+            .find(|o| o["type"] == "socks" && o["version"] == "5")
+            .expect("socks5 outbound");
+        assert_eq!(s5_ob["udp_fragment"], true);
+
+        let s4_ob = outbounds
+            .iter()
+            .find(|o| o["type"] == "socks" && o["version"] == "4")
+            .expect("socks4 outbound");
+        assert!(s4_ob.get("udp_fragment").is_none());
+
+        for ob in outbounds.iter().filter(|o| o["type"] == "http") {
+            assert!(ob.get("udp_fragment").is_none());
+        }
+
+        let singbox_exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join("sing-box.exe");
+        if singbox_exe.is_file() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wdsk_singbox_ext_proxy_check_{}_{}.json",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&generated.singbox_config).unwrap(),
+            )
+            .unwrap();
+            let output = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "sing-box check failed on external proxy config: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }

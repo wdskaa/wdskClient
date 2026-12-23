@@ -27,6 +27,148 @@ import {
 import { computeSaveConfigSummary } from '../../shared/saveConfigSummary'
 import { syncActiveTabToTauri } from '../api/tauriBridge'
 
+const SUB_GROUP_PALETTE = [
+  '#a855f7',
+  '#38bdf8',
+  '#10b981',
+  '#f59e0b',
+  '#ec4899',
+  '#6366f1'
+]
+
+/**
+ * Computes the base `ny` for a new `server-group` board stacked directly below existing
+ * server boards using their COLLAPSED height (40px + 12px gap).
+ * `autoLayoutSolver` dynamically pushes lower boards down when upper boards are expanded,
+ * and snaps them cleanly back to `ny` (12px below) when upper boards collapse.
+ */
+function computeStackedServerBoardNy(widgets: WidgetInstance[]): number {
+  const collapsedNh = round5(40 / REF_VIEWPORT_H)
+  const maxBottom = widgets.reduce((m, w) => {
+    const baseNh =
+      w.type === 'server-group' || w.type === 'servers-list' ? collapsedNh : w.nh
+    return Math.max(m, w.ny + baseNh)
+  }, 0)
+  return round5(maxBottom > 0 ? maxBottom + 12 / REF_VIEWPORT_H : 186 / REF_VIEWPORT_H)
+}
+
+function buildSubscriptionGroupsAndLayoutSync(
+  cfg: AppConfig,
+  servers: ServerNode[]
+): { serverGroups?: ServerGroup[]; layout?: LayoutStateConfig } | null {
+  const nextGroups: ServerGroup[] = cfg.serverGroups.map((g) => ({
+    ...g,
+    serverIds: [...g.serverIds]
+  }))
+  const alreadyGrouped = new Set<string>(nextGroups.flatMap((g) => g.serverIds))
+  let groupsChanged = false
+
+  for (const sub of cfg.subscriptions) {
+    if (!sub.id || sub.url.startsWith('manual://')) continue
+    const ungroupedSubIds = servers
+      .filter((s) => s.subscriptionId === sub.id && !alreadyGrouped.has(s.id))
+      .map((s) => s.id)
+    if (ungroupedSubIds.length === 0) continue
+
+    const existing = nextGroups.find((g) => g.subscriptionId === sub.id)
+    if (existing) {
+      existing.serverIds.push(...ungroupedSubIds)
+      for (const id of ungroupedSubIds) alreadyGrouped.add(id)
+      groupsChanged = true
+    } else {
+      const maxOrder = nextGroups.reduce((m, g) => Math.max(m, g.order), -1)
+      nextGroups.push({
+        id: `grp-sub-${sub.id}`,
+        subscriptionId: sub.id,
+        name: (sub.name || 'Подписка').trim().slice(0, 80) || 'Подписка',
+        color: SUB_GROUP_PALETTE[nextGroups.length % SUB_GROUP_PALETTE.length],
+        icon: 'globe',
+        collapsed: false,
+        serverIds: ungroupedSubIds,
+        order: maxOrder + 1
+      })
+      for (const id of ungroupedSubIds) alreadyGrouped.add(id)
+      groupsChanged = true
+    }
+  }
+
+  const validGroupIds = new Set(nextGroups.map((g) => g.id))
+  const subGroupsWithServers = nextGroups.filter(
+    (g) => Boolean(g.subscriptionId) && g.serverIds.length > 0
+  )
+
+  const activeProfile = getActiveProfile(cfg)
+  let layoutChanged = false
+  const nextProfiles = cfg.layout.profiles.map((p) => {
+    const nextP = structuredClone(p)
+    const tab = nextP.tabs.servers
+
+    // Remove orphaned auto-created subscription group boards when their subscription was deleted
+    const beforeLen = tab.widgets.length
+    tab.widgets = tab.widgets.filter(
+      (w) =>
+        !(
+          w.type === 'server-group' &&
+          typeof w.props?.groupId === 'string' &&
+          w.props.groupId.startsWith('grp-sub-') &&
+          !validGroupIds.has(w.props.groupId)
+        )
+    )
+    if (tab.widgets.length !== beforeLen) {
+      layoutChanged = true
+    }
+
+    if (p.id !== activeProfile.id) return nextP
+
+    // Repair any previously spawned auto-subscription boards that got large `ny` gaps
+    // from the old expanded-height placement so they snap cleanly when upper groups collapse.
+    const sortedByY = [...tab.widgets].sort((a, b) => a.ny - b.ny)
+    const placedSoFar: WidgetInstance[] = []
+    for (const w of sortedByY) {
+      if (
+        w.type === 'server-group' &&
+        w.id.startsWith('w-grp-grp-sub-') &&
+        !w.hasCustomSize
+      ) {
+        const expectedNy = computeStackedServerBoardNy(placedSoFar)
+        if (w.ny - expectedNy > 0.08) {
+          w.ny = expectedNy
+          layoutChanged = true
+        }
+      }
+      placedSoFar.push(w)
+    }
+
+    for (const grp of subGroupsWithServers) {
+      if (tab.widgets.some((w) => w.type === 'server-group' && w.props?.groupId === grp.id)) {
+        continue
+      }
+      const maxZ = tab.widgets.reduce((m, w) => Math.max(m, w.zIndex), 1)
+      const ny = computeStackedServerBoardNy(tab.widgets)
+      tab.widgets.push({
+        id: `w-grp-${grp.id}`,
+        type: 'server-group',
+        nx: 0,
+        ny,
+        nw: round5(864 / REF_VIEWPORT_W),
+        nh: round5(190 / REF_VIEWPORT_H),
+        zIndex: maxZ + 1,
+        hasCustomSize: false,
+        props: { groupId: grp.id }
+      })
+      layoutChanged = true
+    }
+
+    return nextP
+  })
+
+  if (!groupsChanged && !layoutChanged) return null
+  return {
+    ...(groupsChanged ? { serverGroups: nextGroups } : {}),
+    ...(layoutChanged ? { layout: { ...cfg.layout, profiles: nextProfiles } } : {})
+  }
+}
+
 const VALID_NAV_TABS: ReadonlySet<string> = new Set([
   'dashboard',
   'servers',
@@ -287,6 +429,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       onboardingOpen: shouldShowOnboarding
     })
 
+    const initialSync = buildSubscriptionGroupsAndLayoutSync(config, servers)
+    if (initialSync) {
+      void get().patchConfig(initialSync)
+    }
+
     void window.wdsk.diagnostics
       .getReport()
       .then((report) => set({ diagnostics: report }))
@@ -310,7 +457,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       )
       window.wdsk.onEvent('telemetry:ip', (ip) => set({ exitIp: ip }))
       window.wdsk.onEvent('config:updated', (nextRawCfg) => {
-        set({ config: normalizeConfig(nextRawCfg) })
+        const normalized = normalizeConfig(nextRawCfg)
+        set({ config: normalized })
+        const syncPatch = buildSubscriptionGroupsAndLayoutSync(normalized, get().servers)
+        if (syncPatch) {
+          void get().patchConfig(syncPatch)
+        }
       })
       window.wdsk.onEvent('servers:updated', (nextServers) => {
         set({ servers: nextServers })
@@ -430,6 +582,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const servers = await window.wdsk.servers.refreshSubscriptions(id)
     const config = normalizeConfig(await window.wdsk.config.get())
     set({ servers, config })
+    const syncPatch = buildSubscriptionGroupsAndLayoutSync(config, servers)
+    if (syncPatch) {
+      await get().patchConfig(syncPatch)
+    }
   },
 
   addSubscription: async (url, customName) => {
@@ -444,15 +600,38 @@ export const useAppStore = create<AppState>((set, get) => ({
       )
       return
     }
-    await window.wdsk.servers.addSubscription(url, customName)
+    const added = await window.wdsk.servers.addSubscription(url, customName)
     const [config, servers] = await Promise.all([
       window.wdsk.config.get(),
       window.wdsk.servers.list()
     ])
     const normalized = normalizeConfig(config)
     set({ config: normalized, servers })
-    if (normalized.ungroupedServersCollapsed) {
+    const syncPatch = buildSubscriptionGroupsAndLayoutSync(normalized, servers)
+    if (syncPatch) {
+      await get().patchConfig({
+        ...syncPatch,
+        ...(normalized.ungroupedServersCollapsed ? { ungroupedServersCollapsed: false } : {})
+      })
+    } else if (normalized.ungroupedServersCollapsed) {
       await get().patchConfig({ ungroupedServersCollapsed: false })
+    }
+    const metaName = added?.meta?.name?.trim() || customName?.trim() || 'Подписка'
+    const addedCount = added?.servers?.length ?? 0
+    const isManual = Boolean(added?.meta?.url?.startsWith('manual://'))
+    if (isManual) {
+      const srvLabel = added?.servers?.[0]?.name || metaName
+      get().showNotice(
+        addedCount > 1 ? `Добавлено серверов: ${addedCount}` : `Сервер «${srvLabel}» добавлен`,
+        'Готов к подключению во вкладке «Серверы».',
+        'info'
+      )
+    } else {
+      get().showNotice(
+        `Подписка «${metaName}» добавлена`,
+        addedCount > 0 ? `Загружено серверов: ${addedCount}.` : 'Список серверов обновлён.',
+        'info'
+      )
     }
   },
 
@@ -506,7 +685,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.wdsk.config.get(),
       window.wdsk.servers.list()
     ])
-    set({ config: normalizeConfig(config), servers })
+    const normalized = normalizeConfig(config)
+    set({ config: normalized, servers })
+    const syncPatch = buildSubscriptionGroupsAndLayoutSync(normalized, servers)
+    if (syncPatch) {
+      await get().patchConfig(syncPatch)
+    }
   },
 
   autoTestAllServers: async () => {
@@ -989,31 +1173,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           return nextP
         }
         const maxZ = tab.widgets.reduce((m, w) => Math.max(m, w.zIndex), 1)
-        const allServers = get().servers
-        const groupedServerIds = new Set(cfg.serverGroups.flatMap((g) => g.serverIds))
-        const maxBottom = tab.widgets.reduce((m, w) => {
-          let effectiveNh = w.nh
-          if (w.type === 'servers-list') {
-            if (cfg.ungroupedServersCollapsed) {
-              effectiveNh = round5(40 / REF_VIEWPORT_H)
-            } else {
-              const count = allServers.filter((s) => !groupedServerIds.has(s.id)).length
-              const estPx = count === 0 ? 78 : 40 + 12 + count * 40
-              effectiveNh = round5(estPx / REF_VIEWPORT_H)
-            }
-          } else if (w.type === 'server-group') {
-            const grp = cfg.serverGroups.find((g) => g.id === w.props?.groupId)
-            if (grp?.collapsed) {
-              effectiveNh = round5(40 / REF_VIEWPORT_H)
-            } else {
-              const count = grp?.serverIds.length ?? 0
-              const estPx = 40 + 12 + Math.max(1, count) * 40
-              effectiveNh = round5(estPx / REF_VIEWPORT_H)
-            }
-          }
-          return Math.max(m, w.ny + effectiveNh)
-        }, 0)
-        const ny = round5(maxBottom > 0 ? maxBottom + 12 / REF_VIEWPORT_H : 186 / REF_VIEWPORT_H)
+        const ny = computeStackedServerBoardNy(tab.widgets)
         tab.widgets.push({
           id: `w-grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
           type: 'server-group',

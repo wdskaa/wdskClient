@@ -17,7 +17,8 @@ use crate::core::clipboard_importer::import_text_into_store;
 use crate::core::happ_bridge::launch_happ_minimized;
 use crate::core::singbox_config_gen::normalize_process_name;
 use crate::core::subscription::{
-    fetch_subscription, parse_subscription_body, reconcile_config_after_server_refresh,
+    ensure_subscription_group, fetch_subscription, parse_subscription_body,
+    reconcile_config_after_server_refresh,
 };
 use crate::network::clash_api::fetch_live_connections;
 use crate::network::guard::{GuardEnforceInput, GuardEnforceResult};
@@ -444,7 +445,14 @@ pub async fn servers_add_subscription(
         None
     };
 
-    let (meta, new_nodes) = fetch_subscription(&url, &sub_id, fallback_name, proxy_port).await?;
+    let (meta, new_nodes) = fetch_subscription(
+        &url,
+        &sub_id,
+        fallback_name,
+        proxy_port,
+        Some(state.store.data_dir()),
+    )
+    .await?;
 
     let mut all_servers = state.store.get_servers();
     let existing_ids: HashSet<String> = all_servers
@@ -472,6 +480,27 @@ pub async fn servers_add_subscription(
     subs.push(meta.clone());
     let mut patch = serde_json::Map::new();
     patch.insert("subscriptions".into(), Value::Array(subs));
+    let is_real_sub = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .is_some_and(|u| !u.starts_with("manual://"));
+    if is_real_sub && !new_nodes.is_empty() {
+        let mut groups = cfg
+            .get("serverGroups")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let sub_server_ids: Vec<String> = new_nodes
+            .iter()
+            .filter_map(|n| n.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        let meta_name = meta
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_name);
+        ensure_subscription_group(&mut groups, &sub_id, meta_name, &sub_server_ids);
+        patch.insert("serverGroups".into(), Value::Array(groups));
+    }
     if cfg
         .get("activeMainServerId")
         .and_then(|v| v.as_str())
@@ -626,6 +655,17 @@ pub fn servers_remove_subscription(
     let mut patch = reconcile_config_after_server_refresh(&cfg, &[], &saved, &HashSet::new());
     if let Some(obj) = patch.as_object_mut() {
         obj.insert("subscriptions".into(), Value::Array(subs));
+        if let Some(groups) = obj.get_mut("serverGroups").and_then(|v| v.as_array_mut()) {
+            groups.retain(|g| {
+                let is_this_sub = g.get("subscriptionId").and_then(|v| v.as_str())
+                    == Some(id.as_str());
+                let is_empty = g
+                    .get("serverIds")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|arr| arr.is_empty());
+                !(is_this_sub && is_empty)
+            });
+        }
     }
     let updated_cfg = state.store.patch_config(patch)?;
 
@@ -686,7 +726,15 @@ pub async fn servers_refresh_subscriptions(
             continue;
         }
 
-        match fetch_subscription(&sub_url, &sub_id, &sub_name, proxy_port).await {
+        match fetch_subscription(
+            &sub_url,
+            &sub_id,
+            &sub_name,
+            proxy_port,
+            Some(state.store.data_dir()),
+        )
+        .await
+        {
             Ok((meta, fetched)) => {
                 refreshed_ids.insert(sub_id.clone());
                 next_subs.push(meta);

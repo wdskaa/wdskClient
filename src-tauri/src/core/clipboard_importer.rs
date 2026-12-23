@@ -5,15 +5,15 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::config::store::ConfigStore;
-use crate::core::subscription::{fetch_subscription, parse_subscription_body};
+use crate::core::subscription::{
+    ensure_subscription_group, fetch_subscription, is_direct_http_proxy_uri, is_happ_encrypted_uri,
+    parse_subscription_body, strip_happ_add_prefix,
+};
 
 fn normalize_sub_url(u: &str) -> String {
-    let t = u.trim();
-    let stripped = t
-        .strip_prefix("happ://add/")
-        .or_else(|| t.strip_prefix("HAPP://ADD/"))
-        .unwrap_or(t);
-    stripped.trim_end_matches('/').to_ascii_lowercase()
+    strip_happ_add_prefix(u.trim())
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
 }
 
 fn stable_json(val: &Value, omit_tag: bool) -> String {
@@ -87,14 +87,21 @@ pub async fn import_text_into_store(
     let existing_servers = store.get_servers();
     let low = trimmed.to_ascii_lowercase();
 
-    // 1) Subscription URL
-    if (low.starts_with("happ://add/") || low.starts_with("http://") || low.starts_with("https://"))
+    if is_happ_encrypted_uri(trimmed) {
+        return json!({
+            "ok": false,
+            "message": "Зашифрованные ссылки Happ (happ://crypt...) не поддерживаются",
+            "addedCount": 0
+        });
+    }
+
+    // 1) Subscription URL (excluding direct HTTP/HTTPS proxy URIs)
+    if (low.starts_with("happ://add/")
+        || ((low.starts_with("http://") || low.starts_with("https://"))
+            && !is_direct_http_proxy_uri(trimmed)))
         && !trimmed.contains('\n')
     {
-        let clean_target = trimmed
-            .strip_prefix("happ://add/")
-            .or_else(|| trimmed.strip_prefix("HAPP://ADD/"))
-            .unwrap_or(trimmed);
+        let clean_target = strip_happ_add_prefix(trimmed);
         match Url::parse(clean_target) {
             Ok(u) if matches!(u.scheme(), "http" | "https") => {}
             Ok(_) => {
@@ -136,7 +143,15 @@ pub async fn import_text_into_store(
         }
 
         let sub_id = random_sub_id();
-        match fetch_subscription(trimmed, &sub_id, "Подписка из буфера", proxy_port).await {
+        match fetch_subscription(
+            trimmed,
+            &sub_id,
+            "Подписка из буфера",
+            proxy_port,
+            Some(store.data_dir()),
+        )
+        .await
+        {
             Ok((meta, fetched_servers)) => {
                 let fresh_cfg = store.get_config();
                 let mut fresh_servers = store.get_servers();
@@ -160,9 +175,26 @@ pub async fn import_text_into_store(
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                subs.push(meta);
+                subs.push(meta.clone());
                 let mut patch = serde_json::Map::new();
                 patch.insert("subscriptions".into(), Value::Array(subs));
+                if !fetched_servers.is_empty() {
+                    let mut groups = fresh_cfg
+                        .get("serverGroups")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let sub_server_ids: Vec<String> = fetched_servers
+                        .iter()
+                        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
+                        .collect();
+                    let meta_name = meta
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Подписка из буфера");
+                    ensure_subscription_group(&mut groups, &sub_id, meta_name, &sub_server_ids);
+                    patch.insert("serverGroups".into(), Value::Array(groups));
+                }
                 if fresh_cfg
                     .get("activeMainServerId")
                     .and_then(|v| v.as_str())

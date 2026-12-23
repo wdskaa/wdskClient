@@ -502,7 +502,8 @@ export const serverGroupSchema = z.object({
   icon: serverGroupIconSchema,
   collapsed: z.boolean(),
   serverIds: z.array(z.string().max(128)).max(500),
-  order: z.number().int().min(0).max(10000)
+  order: z.number().int().min(0).max(10000),
+  subscriptionId: z.string().min(1).max(128).optional()
 })
 
 export const serverCustomizationSchema = z.object({

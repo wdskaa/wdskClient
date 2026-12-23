@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { Minus, Plus, Settings2, Gamepad2, Code2, Trash2 } from 'lucide-react'
-import type { ServerGroup, ServerNode } from '../../../shared/types/server'
+import { formatProtocolLabel, type ServerGroup, type ServerNode } from '../../../shared/types/server'
 import { useAppStore } from '../../store/useAppStore'
 import { useClickOrInspect } from '../../hooks/useClickOrInspect'
 import { CountryFlagSvg } from '../common/CountryFlagSvg'
@@ -77,12 +77,16 @@ export const DraggableServerCard: React.FC<ServerRowProps> = ({
           </span>
         )}
         <span className="text-[10px] font-mono text-slate-500 uppercase hidden sm:inline shrink-0">
-          {server.protocol === 'xray-json' ? 'JSON' : server.protocol}
+          {formatProtocolLabel(server)}
         </span>
         {!server.udpGameSafe && (
           <span
             className="text-[10px] font-mono text-amber-400/80 hidden md:inline shrink-0"
-            title="QUIC/Hysteria2 может резать крупные UDP-пакеты в играх"
+            title={
+              server.protocol === 'http' || server.protocol === 'socks'
+                ? 'Этот тип прокси не поддерживает UDP для игр'
+                : 'QUIC/Hysteria2 может резать крупные UDP-пакеты в играх'
+            }
           >
             · не RL
           </span>

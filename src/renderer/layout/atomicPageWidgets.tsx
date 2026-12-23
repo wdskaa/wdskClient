@@ -22,10 +22,11 @@ import {
   X,
   Loader2,
   Monitor,
-  Palette
+  Palette,
+  Globe
 } from 'lucide-react'
 import type { WidgetInstance } from '../../shared/types/layout'
-import type { ServerGroup, ServerNode } from '../../shared/types/server'
+import { formatProtocolLabel, type ServerGroup, type ServerNode } from '../../shared/types/server'
 import type { AppRoutingAction, DomainAction, GameAppRule } from '../../shared/types/routing'
 import type { RuleProbeResult } from '../../shared/types/ipc'
 import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
@@ -35,6 +36,7 @@ import { GlassCard } from '../components/common/GlassCard'
 import { TogglePill } from '../components/common/TogglePill'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
 import { JsonServerModal } from '../components/servers/JsonServerModal'
+import { ProxyServerModal } from '../components/servers/ProxyServerModal'
 import { ServerGroupModal } from '../components/servers/ServerGroupModal'
 import { ServerGroupSection } from '../components/servers/ServerGroupSection'
 import { SubscriptionChip } from '../components/servers/SubscriptionChip'
@@ -132,6 +134,7 @@ export const SubscriptionInputWidget: React.FC<{ widget: WidgetInstance }> = ({ 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
+  const [proxyModalOpen, setProxyModalOpen] = useState(false)
 
   const handleAddSub = async (): Promise<void> => {
     if (!subUrl.trim()) return
@@ -163,7 +166,7 @@ export const SubscriptionInputWidget: React.FC<{ widget: WidgetInstance }> = ({ 
             onKeyDown={(e) => {
               if (e.key === 'Enter') void handleAddSub()
             }}
-            placeholder="Вставьте ссылку на подписку..."
+            placeholder="Ссылка на подписку, vless://, socks5:// или http:// прокси..."
             className="flex-1 min-w-[180px] bg-black/45 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-white/30"
           />
           <button
@@ -173,6 +176,13 @@ export const SubscriptionInputWidget: React.FC<{ widget: WidgetInstance }> = ({ 
             className="px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-950 accent-bg cursor-pointer flex items-center gap-1 disabled:opacity-40"
           >
             <Plus className="w-3.5 h-3.5" /> Добавить
+          </button>
+          <button
+            type="button"
+            onClick={() => setProxyModalOpen(true)}
+            className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/16 border border-white/15 text-white cursor-pointer flex items-center gap-1.5"
+          >
+            <Globe className="w-3.5 h-3.5 accent-text" /> Прокси
           </button>
           <button
             type="button"
@@ -203,6 +213,13 @@ export const SubscriptionInputWidget: React.FC<{ widget: WidgetInstance }> = ({ 
           onSave={upsertJsonServer}
         />
       )}
+
+      {proxyModalOpen && (
+        <ProxyServerModal
+          onClose={() => setProxyModalOpen(false)}
+          onAdd={(uri, customName) => addSubscription(uri, customName)}
+        />
+      )}
     </>
   )
 }
@@ -220,7 +237,7 @@ export const SubUrlInputWidget: React.FC<{ widget: WidgetInstance }> = () => {
       onKeyDown={(e) => {
         if (e.key === 'Enter') void submitSubUrl()
       }}
-      placeholder="Вставьте ссылку на подписку..."
+      placeholder="Ссылка на подписку, vless://, socks5:// или http:// прокси..."
       className="wdsk-radius-target w-full h-full bg-black/45 border border-white/12 rounded-xl px-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-white/30"
     />
   )
@@ -981,7 +998,7 @@ export const RulesGameServerWidget: React.FC<{ widget: WidgetInstance }> = ({ wi
               <div className="flex items-center gap-1.5">
                 <span className="text-xs font-semibold text-white truncate">{gameServerName}</span>
                 <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-400/35 text-purple-200 shrink-0">
-                  {gameServer.protocol === 'xray-json' ? 'JSON' : gameServer.protocol}
+                  {formatProtocolLabel(gameServer)}
                 </span>
                 {gameServer.lastLatencyMs != null && (
                   <span
