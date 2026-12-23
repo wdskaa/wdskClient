@@ -57,22 +57,40 @@ const sumsLine = `${sha256}  ${releaseExeName}\n`
 const sumsPath = path.join(outDir, 'SHA256SUMS.txt')
 fs.writeFileSync(sumsPath, sumsLine, { encoding: 'utf8' })
 
-const notesText = [
-  `## wdskClient ${shortTag}`,
-  '',
-  'Патч оптимизации производительности открытого окна WebView2 (особенно на 2K/4K мониторах 144–425 Гц).',
-  '',
-  '### Что нового',
-  '- **Снижение нагрузки GPU 3D и `gpu-process`:** убрана ежекадровая инвалидация `backdrop-filter` стеклянных карточек под движущимися орбами, переведены фильтры пульсации кнопки и плашки обновления на чистый GPU-композитинг, добавлена пауза декоративных анимаций при потере фокуса окна.',
-  '- **Эффекты курсора и счётчики на 144–425 Гц:** добавлен кап 60 FPS, адаптивный DPR для 2K/4K, авто-освобождение VRAM canvas в простое и троттлинг анимированных счётчиков трафика до ~30 FPS.',
-  '- **Live Ambilight и график трафика:** однократный сэмплинг статичных обоев без постоянного GPU→CPU readback, пропуск перезаписи неизменного акцента, удаление лишнего `filter: blur(0px)` и ежесекундной переаллокации canvas графика.',
-  '',
-  '### Контрольная сумма (SHA-256)',
-  '```text',
-  sumsLine.trim(),
-  '```',
-  ''
-].join('\n')
+function extractChangelogEntry(targetVersion) {
+  const src = fs.readFileSync(path.join(rootDir, 'src', 'shared', 'changelog.ts'), 'utf8')
+  const marker = 'export const CHANGELOG_RELEASES'
+  const start = src.indexOf(marker)
+  if (start < 0) return null
+  const arrStart = src.indexOf('[', start)
+  if (arrStart < 0) return null
+  const arrayLiteral = src.slice(arrStart)
+  // Safely evaluate the static array literal from changelog.ts (pure data objects)
+  const releases = new Function(`return (${arrayLiteral.replace(/;\s*$/, '')})`)()
+  return releases.find((r) => r.version === targetVersion) ?? releases[0] ?? null
+}
+
+const entry = extractChangelogEntry(shortTag)
+if (!entry || entry.version !== shortTag) {
+  console.error(
+    `[prepare-v3-release] Missing changelog entry for ${shortTag} in src/shared/changelog.ts`
+  )
+  process.exit(1)
+}
+
+const notesLines = [`## wdskClient ${shortTag}`, '', entry.subtitle, '']
+if (entry.added?.length) {
+  notesLines.push('### Добавлено', ...entry.added.map((item) => `- ${item}`), '')
+}
+if (entry.changed?.length) {
+  notesLines.push('### Изменено', ...entry.changed.map((item) => `- ${item}`), '')
+}
+if (entry.fixed?.length) {
+  notesLines.push('### Исправлено', ...entry.fixed.map((item) => `- ${item}`), '')
+}
+notesLines.push('### Контрольная сумма (SHA-256)', '```text', sumsLine.trim(), '```', '')
+
+const notesText = notesLines.join('\n')
 const notesPath = path.join(outDir, 'release-notes.md')
 fs.writeFileSync(notesPath, notesText, { encoding: 'utf8' })
 
@@ -87,7 +105,7 @@ if (fs.existsSync(rawSigPath)) {
 
   const latestJson = {
     version,
-    notes: `wdskClient ${shortTag} — WebView2 CPU/GPU/RAM performance optimizations`,
+    notes: `wdskClient ${shortTag} — ${entry.subtitle}`,
     pub_date: new Date().toISOString(),
     platforms: {
       'windows-x86_64': {
