@@ -1,6 +1,7 @@
 pub mod chrome_policy;
 pub mod core_manager;
 pub mod diagnostics;
+pub mod dns_guard;
 pub mod job;
 pub mod pipe_server;
 pub mod runtime_fs;

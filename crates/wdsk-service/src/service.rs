@@ -64,6 +64,7 @@ pub fn run_in_console(pipe_override: Option<String>) -> std::io::Result<()> {
 
         ctx.zapret.cancel_test();
         let _ = ctx.core.stop().await;
+        ctx.core.restore_dns_guard();
         info!("wdsk-service console shutdown complete.");
         Ok(())
     })
@@ -73,9 +74,11 @@ fn build_default_context(restrict_runtime_acl: bool) -> std::io::Result<Arc<Serv
     let bin_dir = default_bin_dir()?;
     let runtime_dir = default_runtime_dir();
     let (events_tx, _) = broadcast::channel(64);
+    let core = CoreManager::new(bin_dir, runtime_dir, restrict_runtime_acl, events_tx.clone());
+    core.reconcile_dns_guard_on_boot();
     Ok(Arc::new(ServiceContext {
         started_at: Instant::now(),
-        core: CoreManager::new(bin_dir, runtime_dir, restrict_runtime_acl, events_tx.clone()),
+        core,
         zapret: ZapretManager::new(None, restrict_runtime_acl),
         events_tx,
     }))
@@ -130,6 +133,7 @@ fn run_service_inner() -> Result<(), Box<dyn std::error::Error>> {
         let _ = set_service_state(&status_handle, ServiceState::StopPending, 0);
         ctx.zapret.cancel_test();
         let _ = ctx.core.stop().await;
+        ctx.core.restore_dns_guard();
         let _ = set_service_state(&status_handle, ServiceState::Stopped, 0);
     });
 

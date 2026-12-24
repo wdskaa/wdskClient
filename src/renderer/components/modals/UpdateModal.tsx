@@ -186,7 +186,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ state, onClose }) => {
             <div className="rounded-xl bg-white/[0.03] border border-white/8 px-2.5 py-2 flex flex-col items-center text-center gap-1">
               <HardDrive className="w-3.5 h-3.5 text-slate-300" />
               <span className="text-[11px] font-semibold text-white">
-                {formatBytesCompact(latest.assetSize)}
+                {(() => {
+                  const effectiveSize =
+                    latest.assetSize > 0 ? latest.assetSize : (progress?.totalBytes ?? 0)
+                  return effectiveSize > 0 ? formatBytesCompact(effectiveSize) : '—'
+                })()}
               </span>
               <span className="text-[9.5px] text-slate-400">Размер</span>
             </div>

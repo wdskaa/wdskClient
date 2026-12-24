@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { ArrowRight, AlertTriangle, Radio, Gauge, Loader2 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
+import { getTunModeBadge } from '../../shared/smartAppPresets'
 import { useTelemetryStore } from '../store/useTelemetryStore'
 import { GlassCard } from '../components/common/GlassCard'
 import { CountryFlagSvg } from '../components/common/CountryFlagSvg'
@@ -143,6 +144,20 @@ export const HomePage: React.FC = () => {
             <div className="text-xs font-mono text-slate-300/80 mt-0.5">
               {formatDuration(coreStatus.startedAt, now)} · 127.0.0.1:{coreStatus.mixedPort}
             </div>
+            {(() => {
+              const badge = getTunModeBadge(coreStatus)
+              if (!badge) return null
+              return (
+                <div className="mt-1.5 flex justify-center">
+                  <span
+                    title={badge.title}
+                    className={`text-[10px] px-2 py-0.5 rounded-md border font-mono ${badge.className}`}
+                  >
+                    {badge.label}
+                  </span>
+                </div>
+              )
+            })()}
           </div>
         </div>
 

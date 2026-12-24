@@ -30,6 +30,7 @@ import { formatProtocolLabel, type ServerGroup, type ServerNode } from '../../sh
 import type { AppRoutingAction, DomainAction, GameAppRule } from '../../shared/types/routing'
 import type { RuleProbeResult } from '../../shared/types/ipc'
 import { normalizeProcessName, processNameKey } from '../../shared/processUtils'
+import { findSmartAppPreset, getTunModeBadge } from '../../shared/smartAppPresets'
 import type { GameHudCorner, GuardMode } from '../../shared/types/config'
 import { getActiveProfile, useAppStore } from '../store/useAppStore'
 import { GlassCard } from '../components/common/GlassCard'
@@ -680,6 +681,7 @@ export const RulesDomainsListWidget: React.FC<{ widget: WidgetInstance }> = ({ w
 
 export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widget }) => {
   const config = useAppStore((s) => s.config)
+  const coreStatus = useAppStore((s) => s.coreStatus)
   const patchConfig = useAppStore((s) => s.patchConfig)
   const showNotice = useAppStore((s) => s.showNotice)
   const [appExe, setAppExe] = useState('')
@@ -748,14 +750,28 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
 
   return (
     <GlassCard className="h-full p-3.5 flex flex-col gap-2.5">
-      <div className="wdsk-readable shrink-0">
-        <div className="text-xs font-semibold text-white">
-          {widget.customTitle || 'Приложения (через основной VPN или Напрямую / Zapret)'}
+      <div className="wdsk-readable shrink-0 flex items-start justify-between gap-2 flex-wrap">
+        <div className="min-w-0">
+          <div className="text-xs font-semibold text-white">
+            {widget.customTitle || 'Приложения (через основной VPN или Напрямую / Zapret)'}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+            Пресеты (Telegram, Antigravity, Gemini) работают в Scoped TUN (0 мс для игр); произвольный .exe в режиме
+            VPN включает захват по .exe.
+          </div>
         </div>
-        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-          Приложения из этого списка работают через ваш основной выбранный сервер VPN (либо напрямую через Zapret) и не
-          запускают игровой сервер.
-        </div>
+        {(() => {
+          const badge = getTunModeBadge(coreStatus)
+          if (!badge) return null
+          return (
+            <span
+              title={badge.title}
+              className={`text-[10px] px-2 py-0.5 rounded-md border font-mono shrink-0 ${badge.className}`}
+            >
+              {badge.label}
+            </span>
+          )
+        })()}
       </div>
       <div className="flex flex-wrap gap-2 shrink-0">
         <input
@@ -807,15 +823,39 @@ export const RulesAppsListWidget: React.FC<{ widget: WidgetInstance }> = ({ widg
         {config.appTunRules.map((app) => {
           const action: AppRoutingAction = app.action ?? 'vpn'
           const isVpn = action === 'vpn'
+          const preset = findSmartAppPreset(app.processName)
+          const isScopedPreset = isVpn && preset?.mode === 'scoped'
           return (
             <div
               key={app.id}
               className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/30 border border-white/8"
             >
               <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">{app.displayName}</div>
+                <div className="text-xs font-semibold text-white flex items-center gap-1.5 truncate">
+                  <span className="truncate">{app.displayName}</span>
+                  {isVpn && (
+                    <span
+                      title={
+                        preset?.note ??
+                        'Неизвестный .exe: при запуске переключает TUN в режим Full TUN (захват по .exe)'
+                      }
+                      className={`text-[9px] px-1.5 py-0.2 rounded border font-mono shrink-0 ${
+                        isScopedPreset
+                          ? 'bg-emerald-500/12 text-emerald-300 border-emerald-400/30'
+                          : 'bg-amber-500/12 text-amber-300 border-amber-400/30'
+                      }`}
+                    >
+                      {isScopedPreset ? 'Scoped 0 мс' : 'Full TUN'}
+                    </span>
+                  )}
+                </div>
                 <div className="text-[11px] font-mono text-slate-400 truncate">
-                  {app.processName} · {isVpn ? 'через VPN (авто-TUN)' : 'мимо VPN / Zapret'}
+                  {app.processName} ·{' '}
+                  {isVpn
+                    ? isScopedPreset
+                      ? 'Scoped TUN (FakeIP + CIDR)'
+                      : 'через VPN (захват по .exe)'
+                    : 'мимо VPN / Zapret (0 мс)'}
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use wdsk_protocol::dto::{CoreModeDto, CoreStateDto, CoreStatusDto};
 
+use crate::core::app_presets::resolve_tun_plan;
 use crate::core::singbox_config_gen::process_name_key;
 use crate::system::process_watcher::{ProcessKind, ProcessStateEvent};
 
@@ -125,15 +126,18 @@ impl GameAutoSwitchController {
                     guard.active_app_processes.remove(&key);
                 }
             }
-            let desired_tun = !guard.active_app_processes.is_empty()
-                || guard.active_game_process.is_some()
-                || routing_mode == "tun"
-                || tun_enabled;
-            let tun_switched = is_active_core && status.tun_active != desired_tun;
+            let desired_plan = resolve_tun_plan(
+                cfg,
+                guard.active_game_process.as_deref(),
+                &guard.active_app_processes,
+            );
+            let tun_switched = is_active_core
+                && (status.tun_mode != desired_plan.mode
+                    || status.fallback_process_names != desired_plan.fallback_process_names);
             return GameSwitchPlan {
                 action: if tun_switched {
                     GameSwitchAction::ConnectOrReload {
-                        force_tun: desired_tun,
+                        force_tun: desired_plan.tun_active(),
                     }
                 } else {
                     GameSwitchAction::None

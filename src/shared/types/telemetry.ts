@@ -2,10 +2,15 @@ import type { CoreMode } from './config'
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reloading' | 'error'
 
+export type TunMode = 'off' | 'scoped' | 'full-intercept' | 'full-system'
+
 export interface CoreStatus {
   state: ConnectionState
   mode: CoreMode
   tunActive: boolean
+  tunMode?: TunMode
+  dnsGuardActive?: boolean
+  fallbackProcessNames?: string[]
   happAlive: boolean
   mixedPort: number
   clashApiPort: number

@@ -7,10 +7,14 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
-use wdsk_protocol::dto::{ChromePolicySpec, CoreModeDto, CoreStartSpec, CoreStateDto, CoreStatusDto, TunStackDto};
+use wdsk_protocol::dto::{
+    ChromePolicySpec, CoreModeDto, CoreStartSpec, CoreStateDto, CoreStatusDto, TunModeDto,
+    TunStackDto,
+};
 use wdsk_protocol::rpc::{RpcMethod, RpcValue};
 
 use crate::config::store::ConfigStore;
+use crate::core::app_presets::{resolve_tun_plan, ResolvedTunPlan};
 use crate::core::happ_bridge::is_port_alive;
 use crate::core::singbox_config_gen::{
     expand_process_companions, generate_core_configs, process_name_key, server_outbound_tag,
@@ -154,6 +158,9 @@ pub fn compute_core_spec_fingerprint(spec: &CoreStartSpec) -> String {
     json!({
         "mode": spec.mode,
         "tun_active": spec.tun_active,
+        "tun_mode": spec.tun_mode,
+        "enable_dns_guard": spec.enable_dns_guard,
+        "fallback_process_names": spec.fallback_process_names,
         "tun_stack": spec.tun_stack,
         "mixed_port": spec.mixed_port,
         "clash_api_port": spec.clash_api_port,
@@ -259,20 +266,7 @@ impl VpnOrchestrator {
         self.game_autoswitch.sync_active_apps(&snap.active_apps);
         self.game_autoswitch.mark_user_connected();
 
-        let routing_mode = cfg
-            .pointer("/network/routingMode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("hybrid");
-        let tun_enabled = cfg
-            .pointer("/network/tunEnabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let desired_tun = routing_mode == "tun"
-            || tun_enabled
-            || snap.active_game.is_some()
-            || !snap.active_apps.is_empty();
-
-        self.connect_or_reload_locked(Some(desired_tun)).await
+        self.connect_or_reload_locked(None).await
     }
 
     /// Triggers `autoConnectOnLaunch` at most once per process lifetime on the first
@@ -447,6 +441,34 @@ impl VpnOrchestrator {
         self.connect_or_reload_locked(force_tun).await
     }
 
+    fn compute_effective_tun_plan(&self, cfg: &Value, force_tun: Option<bool>) -> ResolvedTunPlan {
+        let snap = self.process_watcher.snapshot();
+        let active_keys: HashSet<String> = snap
+            .active_apps
+            .iter()
+            .map(|a| process_name_key(a))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut plan = resolve_tun_plan(cfg, snap.active_game.as_deref(), &active_keys);
+        if let Some(forced) = force_tun {
+            if !forced {
+                plan.mode = TunModeDto::Off;
+                plan.fallback_process_names.clear();
+            } else if plan.mode == TunModeDto::Off {
+                let routing_mode = cfg
+                    .pointer("/network/routingMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hybrid");
+                plan.mode = if routing_mode == "tun" {
+                    TunModeDto::FullSystem
+                } else {
+                    TunModeDto::FullIntercept
+                };
+            }
+        }
+        plan
+    }
+
     async fn connect_or_reload_locked(&self, force_tun: Option<bool>) -> Result<Value, String> {
         let cfg = self.store.get_config();
         let servers = self.store.get_servers();
@@ -462,21 +484,15 @@ impl VpnOrchestrator {
             .and_then(|v| v.as_str())
             .unwrap_or("hybrid")
             .to_string();
-        let tun_enabled = cfg
-            .pointer("/network/tunEnabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tun_active = force_tun.unwrap_or_else(|| {
-            routing_mode == "tun" || tun_enabled || self.process_watcher.is_app_or_game_active()
-        });
+        let plan = self.compute_effective_tun_plan(&cfg, force_tun);
+        let tun_active = plan.tun_active();
         let tun_stack_str = cfg
             .pointer("/network/tunStack")
             .and_then(|v| v.as_str())
-            .unwrap_or("mixed");
+            .unwrap_or("system");
         let tun_stack = match tun_stack_str {
-            "system" => TunStackDto::System,
             "gvisor" => TunStackDto::Gvisor,
-            _ => TunStackDto::Mixed,
+            _ => TunStackDto::System,
         };
 
         let mixed_port = cfg
@@ -523,6 +539,10 @@ impl VpnOrchestrator {
             game_server,
             all_servers: &servers,
             tun_active,
+            tun_mode: plan.mode,
+            scoped_domains: &plan.scoped_domains,
+            scoped_ipv4_cidrs: &plan.scoped_ipv4_cidrs,
+            scoped_ipv6_cidrs: &plan.scoped_ipv6_cidrs,
             enable_tun_ipv6: false,
             tun_stack_override: None,
             tun_interface_name: None,
@@ -536,6 +556,9 @@ impl VpnOrchestrator {
         let spec = CoreStartSpec {
             mode,
             tun_active,
+            tun_mode: plan.mode,
+            enable_dns_guard: plan.enable_dns_guard(),
+            fallback_process_names: plan.fallback_process_names.clone(),
             tun_stack,
             mixed_port,
             clash_api_port,
@@ -962,21 +985,21 @@ impl VpnOrchestrator {
             return;
         }
         let cfg = self.store.get_config();
-        let routing_mode = cfg
-            .pointer("/network/routingMode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("hybrid");
-        let tun_enabled = cfg
-            .pointer("/network/tunEnabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let desired_tun = routing_mode == "tun"
-            || tun_enabled
-            || snap.active_game.is_some()
-            || !snap.active_apps.is_empty();
-        if st.tun_active != desired_tun {
-            info!("ProcessWatcher reconcile detected TUN drift ({} -> {})", st.tun_active, desired_tun);
-            let _ = self.connect_or_reload_locked(Some(desired_tun)).await;
+        let active_keys: HashSet<String> = snap
+            .active_apps
+            .iter()
+            .map(|a| process_name_key(a))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let desired_plan = resolve_tun_plan(&cfg, snap.active_game.as_deref(), &active_keys);
+        if st.tun_mode != desired_plan.mode
+            || st.fallback_process_names != desired_plan.fallback_process_names
+        {
+            info!(
+                "ProcessWatcher reconcile detected TUN mode drift ({:?} -> {:?})",
+                st.tun_mode, desired_plan.mode
+            );
+            let _ = self.connect_or_reload_locked(None).await;
         }
     }
 
@@ -990,25 +1013,15 @@ impl VpnOrchestrator {
         } else {
             CoreModeDto::Core
         };
-        let routing_mode = cfg
-            .pointer("/network/routingMode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("hybrid");
-        let tun_enabled = cfg
-            .pointer("/network/tunEnabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tun_active = force_tun.unwrap_or_else(|| {
-            routing_mode == "tun" || tun_enabled || self.process_watcher.is_app_or_game_active()
-        });
+        let plan = self.compute_effective_tun_plan(&cfg, force_tun);
+        let tun_active = plan.tun_active();
         let tun_stack = match cfg
             .pointer("/network/tunStack")
             .and_then(|v| v.as_str())
-            .unwrap_or("mixed")
+            .unwrap_or("system")
         {
-            "system" => TunStackDto::System,
             "gvisor" => TunStackDto::Gvisor,
-            _ => TunStackDto::Mixed,
+            _ => TunStackDto::System,
         };
         let mixed_port = cfg
             .pointer("/network/mixedPort")
@@ -1052,6 +1065,10 @@ impl VpnOrchestrator {
             game_server,
             all_servers: &servers,
             tun_active,
+            tun_mode: plan.mode,
+            scoped_domains: &plan.scoped_domains,
+            scoped_ipv4_cidrs: &plan.scoped_ipv4_cidrs,
+            scoped_ipv6_cidrs: &plan.scoped_ipv6_cidrs,
             enable_tun_ipv6: false,
             tun_stack_override: None,
             tun_interface_name: None,
@@ -1065,6 +1082,9 @@ impl VpnOrchestrator {
         let spec = CoreStartSpec {
             mode,
             tun_active,
+            tun_mode: plan.mode,
+            enable_dns_guard: plan.enable_dns_guard(),
+            fallback_process_names: plan.fallback_process_names,
             tun_stack,
             mixed_port,
             clash_api_port,
@@ -1335,6 +1355,9 @@ pub fn status_to_frontend_json(st: &CoreStatusDto, happ_alive: bool) -> Value {
         "state": st.state,
         "mode": st.mode,
         "tunActive": st.tun_active,
+        "tunMode": st.tun_mode,
+        "dnsGuardActive": st.dns_guard_active,
+        "fallbackProcessNames": st.fallback_process_names,
         "happAlive": happ_alive,
         "mixedPort": st.mixed_port,
         "clashApiPort": st.clash_api_port,
@@ -1354,12 +1377,21 @@ mod tests {
     use super::*;
 
     fn make_spec_for_config(cfg: &Value, servers: &[Value], tun_active: bool) -> CoreStartSpec {
+        let tun_mode = if tun_active {
+            TunModeDto::FullIntercept
+        } else {
+            TunModeDto::Off
+        };
         let generated = generate_core_configs(&GenerateCoreConfigsInput {
             config: cfg,
             main_server: servers.first(),
             game_server: servers.get(1),
             all_servers: servers,
             tun_active,
+            tun_mode,
+            scoped_domains: &[],
+            scoped_ipv4_cidrs: &[],
+            scoped_ipv6_cidrs: &[],
             enable_tun_ipv6: false,
             tun_stack_override: None,
             tun_interface_name: None,
@@ -1372,7 +1404,10 @@ mod tests {
         CoreStartSpec {
             mode: CoreModeDto::Core,
             tun_active,
-            tun_stack: TunStackDto::Mixed,
+            tun_mode,
+            enable_dns_guard: false,
+            fallback_process_names: Vec::new(),
+            tun_stack: TunStackDto::System,
             mixed_port: 12080,
             clash_api_port: 19090,
             active_main_server_id: cfg

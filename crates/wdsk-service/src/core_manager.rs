@@ -11,9 +11,10 @@ use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
-use wdsk_protocol::dto::{CoreStartSpec, CoreStateDto, CoreStatusDto, TunStackDto};
+use wdsk_protocol::dto::{CoreStartSpec, CoreStateDto, CoreStatusDto, TunModeDto, TunStackDto};
 use wdsk_protocol::rpc::ServicePushEvent;
 
+use crate::dns_guard::DnsGuard;
 use crate::job::JobObject;
 use crate::runtime_fs::{atomic_write_bytes, prepare_secure_dir, resolve_bundled_binary};
 use crate::wintun_cleanup::cleanup_ghost_wintun_adapters;
@@ -44,6 +45,9 @@ fn compute_service_spec_fingerprint(spec: &CoreStartSpec) -> String {
     serde_json::json!({
         "mode": spec.mode,
         "tun_active": spec.tun_active,
+        "tun_mode": spec.tun_mode,
+        "enable_dns_guard": spec.enable_dns_guard,
+        "fallback_process_names": spec.fallback_process_names,
         "tun_stack": spec.tun_stack,
         "mixed_port": spec.mixed_port,
         "clash_api_port": spec.clash_api_port,
@@ -64,6 +68,7 @@ pub struct CoreManager {
     bin_dir: PathBuf,
     runtime_dir: PathBuf,
     restrict_runtime_acl: bool,
+    dns_guard: Arc<DnsGuard>,
     op_lock: Mutex<()>,
     running: Mutex<Option<RunningCore>>,
     generation: Arc<AtomicU64>,
@@ -78,10 +83,12 @@ impl CoreManager {
         restrict_runtime_acl: bool,
         events_tx: broadcast::Sender<ServicePushEvent>,
     ) -> Self {
+        let dns_guard = Arc::new(DnsGuard::new(runtime_dir.clone(), restrict_runtime_acl));
         Self {
             bin_dir,
             runtime_dir,
             restrict_runtime_acl,
+            dns_guard,
             op_lock: Mutex::new(()),
             running: Mutex::new(None),
             generation: Arc::new(AtomicU64::new(0)),
@@ -92,6 +99,14 @@ impl CoreManager {
             })),
             events_tx,
         }
+    }
+
+    pub fn reconcile_dns_guard_on_boot(&self) {
+        self.dns_guard.reconcile_on_boot();
+    }
+
+    pub fn restore_dns_guard(&self) {
+        self.dns_guard.restore_all();
     }
 
     pub fn bin_dir(&self) -> &Path {
@@ -190,6 +205,9 @@ impl CoreManager {
                 },
                 mode: spec.mode,
                 tun_active: spec.tun_active,
+                tun_mode: spec.tun_mode,
+                dns_guard_active: self.dns_guard.is_engaged(),
+                fallback_process_names: spec.fallback_process_names.clone(),
                 mixed_port: spec.mixed_port,
                 clash_api_port: spec.clash_api_port,
                 active_main_server_id: spec.active_main_server_id.clone(),
@@ -207,6 +225,9 @@ impl CoreManager {
         let clash_secret = generate_clash_secret();
         let mut first_attempt_cfg = spec.singbox_config.clone();
         inject_clash_api_settings(&mut first_attempt_cfg, spec.clash_api_port, &clash_secret);
+        if spec.tun_mode == TunModeDto::Scoped {
+            inject_cache_file_settings(&mut first_attempt_cfg, &self.runtime_dir);
+        }
 
         let attempt1 = self
             .try_launch_once(
@@ -222,9 +243,18 @@ impl CoreManager {
         match attempt1 {
             Ok(core) => {
                 *self.running.lock().await = Some(core);
-                let status = self.build_connected_status(&spec);
-                self.update_status(status.clone(), Some(Some(clash_secret.clone())));
-                Ok((status, clash_secret))
+                match self.maybe_engage_dns_guard(&spec).await {
+                    Ok(dns_ok) => {
+                        let status = self.build_connected_status(&spec, dns_ok);
+                        self.update_status(status.clone(), Some(Some(clash_secret.clone())));
+                        Ok((status, clash_secret))
+                    }
+                    Err(err_msg) => {
+                        self.stop_internal().await;
+                        self.emit_error(&spec, &err_msg);
+                        Err(err_msg)
+                    }
+                }
             }
             Err(first_err) => {
                 // Automatic TUN fallback: mixed/system -> gvisor + IPv4-only address
@@ -251,9 +281,21 @@ impl CoreManager {
                     {
                         Ok(core) => {
                             *self.running.lock().await = Some(core);
-                            let status = self.build_connected_status(&spec);
-                            self.update_status(status.clone(), Some(Some(clash_secret.clone())));
-                            return Ok((status, clash_secret));
+                            match self.maybe_engage_dns_guard(&spec).await {
+                                Ok(dns_ok) => {
+                                    let status = self.build_connected_status(&spec, dns_ok);
+                                    self.update_status(
+                                        status.clone(),
+                                        Some(Some(clash_secret.clone())),
+                                    );
+                                    return Ok((status, clash_secret));
+                                }
+                                Err(err_msg) => {
+                                    self.stop_internal().await;
+                                    self.emit_error(&spec, &err_msg);
+                                    return Err(err_msg);
+                                }
+                            }
                         }
                         Err(second_err) => {
                             self.stop_internal().await;
@@ -281,6 +323,9 @@ impl CoreManager {
             state: CoreStateDto::Disconnected,
             mode: prev.mode,
             tun_active: false,
+            tun_mode: TunModeDto::Off,
+            dns_guard_active: false,
+            fallback_process_names: Vec::new(),
             mixed_port: prev.mixed_port,
             clash_api_port: prev.clash_api_port,
             active_main_server_id: prev.active_main_server_id,
@@ -292,9 +337,33 @@ impl CoreManager {
         next
     }
 
+    async fn maybe_engage_dns_guard(&self, spec: &CoreStartSpec) -> Result<bool, String> {
+        if !spec.enable_dns_guard || spec.tun_mode != TunModeDto::Scoped {
+            return Ok(false);
+        }
+        let guard = Arc::clone(&self.dns_guard);
+        // Use loopback `127.19.0.2` (served by sing-box `dns-in` direct inbound on port 53) so
+        // Windows `dnscache` (`IP_UNICAST_IF` / SMHNR) always reaches sing-box over loopback
+        // instead of sending 172.19.0.2 packets out to the physical router.
+        match tokio::task::spawn_blocking(move || guard.engage("127.19.0.2", None)).await {
+            Ok(Ok(_count)) => Ok(true),
+            Ok(Err(err)) => {
+                warn!("DnsGuard::engage failed: {err}");
+                Err(format!("Scoped TUN DNS guard failed: {err}"))
+            }
+            Err(err) => {
+                warn!("DnsGuard::engage join error: {err}");
+                Err(format!("Scoped TUN DNS guard task error: {err}"))
+            }
+        }
+    }
+
     async fn stop_internal(&self) {
         // Bump generation BEFORE terminating so the crash watcher recognizes a planned stop
         self.generation.fetch_add(1, Ordering::SeqCst);
+        // Restore OS DNS BEFORE tearing down wdsk-tun so 172.19.0.2 never blackholes queries
+        let guard = Arc::clone(&self.dns_guard);
+        let _ = tokio::task::spawn_blocking(move || guard.restore_all()).await;
         let active = self.running.lock().await.take();
         if let Some(core) = active {
             let had_tun = core.tun_active;
@@ -407,9 +476,10 @@ impl CoreManager {
             spec.mixed_port, spec.clash_api_port, spec.tun_active
         );
 
-        // Spawn crash-watcher so unexpected sing-box exits immediately emit CoreState::Error
+        // Spawn crash-watcher so unexpected sing-box exits immediately restore DNS and emit CoreState::Error
         let watch_gen = Arc::clone(&self.generation);
         let watch_shared = Arc::clone(&self.shared);
+        let watch_dns = Arc::clone(&self.dns_guard);
         let watch_tx = self.events_tx.clone();
         tokio::spawn(async move {
             let exit_res = sb_child.wait().await;
@@ -421,10 +491,14 @@ impl CoreManager {
                 Err(e) => format!("sing-box wait error: {e}"),
             };
             warn!("{reason}");
+            let _ = tokio::task::spawn_blocking(move || watch_dns.restore_all()).await;
             let next_status = if let Ok(mut guard) = watch_shared.lock() {
                 guard.clash_secret = None;
                 guard.status.state = CoreStateDto::Error;
                 guard.status.tun_active = false;
+                guard.status.tun_mode = TunModeDto::Off;
+                guard.status.dns_guard_active = false;
+                guard.status.fallback_process_names.clear();
                 guard.status.started_at = None;
                 guard.status.error = Some(reason);
                 Some(guard.status.clone())
@@ -470,7 +544,7 @@ impl CoreManager {
         recent.join(" | ").chars().take(260).collect()
     }
 
-    fn build_connected_status(&self, spec: &CoreStartSpec) -> CoreStatusDto {
+    fn build_connected_status(&self, spec: &CoreStartSpec, dns_guard_active: bool) -> CoreStatusDto {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -479,6 +553,9 @@ impl CoreManager {
             state: CoreStateDto::Connected,
             mode: spec.mode,
             tun_active: spec.tun_active,
+            tun_mode: spec.tun_mode,
+            dns_guard_active,
+            fallback_process_names: spec.fallback_process_names.clone(),
             mixed_port: spec.mixed_port,
             clash_api_port: spec.clash_api_port,
             active_main_server_id: spec.active_main_server_id.clone(),
@@ -494,6 +571,9 @@ impl CoreManager {
                 state: CoreStateDto::Error,
                 mode: spec.mode,
                 tun_active: false,
+                tun_mode: TunModeDto::Off,
+                dns_guard_active: false,
+                fallback_process_names: Vec::new(),
                 mixed_port: spec.mixed_port,
                 clash_api_port: spec.clash_api_port,
                 active_main_server_id: spec.active_main_server_id.clone(),
@@ -533,6 +613,25 @@ fn inject_clash_api_settings(cfg: &mut Value, clash_api_port: u16, secret: &str)
     }
 }
 
+fn inject_cache_file_settings(cfg: &mut Value, runtime_dir: &Path) {
+    if let Some(root) = cfg.as_object_mut() {
+        let exp = root
+            .entry("experimental")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(exp_obj) = exp.as_object_mut() {
+            let cache_path = runtime_dir.join("cache.db").display().to_string();
+            exp_obj.insert(
+                "cache_file".to_string(),
+                serde_json::json!({
+                    "enabled": true,
+                    "path": cache_path,
+                    "store_fakeip": true
+                }),
+            );
+        }
+    }
+}
+
 fn apply_gvisor_fallback(cfg: &mut Value) {
     if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
         for inbound in inbounds {
@@ -543,6 +642,13 @@ fn apply_gvisor_fallback(cfg: &mut Value) {
                         "address".to_string(),
                         serde_json::json!(["172.19.0.1/30"]),
                     );
+                    if let Some(ra) = obj.get_mut("route_address").and_then(|v| v.as_array_mut()) {
+                        ra.retain(|item| {
+                            item.as_str()
+                                .map(|s| !s.contains(':'))
+                                .unwrap_or(true)
+                        });
+                    }
                 }
             }
         }

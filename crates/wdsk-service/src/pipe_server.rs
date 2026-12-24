@@ -819,6 +819,7 @@ async fn dispatch_rpc(ctx: &Arc<ServiceContext>, method: RpcMethod) -> Result<Rp
         } => {
             let mut errors = Vec::new();
             let _ = ctx.core.stop().await;
+            ctx.core.restore_dns_guard();
             ctx.zapret.cancel_test();
 
             let bin_dir = ctx.core.bin_dir().to_path_buf();

@@ -26,12 +26,28 @@ pub enum TunStackDto {
     Gvisor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunModeDto {
+    #[default]
+    Off,
+    Scoped,
+    FullIntercept,
+    FullSystem,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreStatusDto {
     pub state: CoreStateDto,
     pub mode: CoreModeDto,
     pub tun_active: bool,
+    #[serde(default)]
+    pub tun_mode: TunModeDto,
+    #[serde(default)]
+    pub dns_guard_active: bool,
+    #[serde(default)]
+    pub fallback_process_names: Vec<String>,
     pub mixed_port: u16,
     pub clash_api_port: u16,
     pub active_main_server_id: Option<String>,
@@ -46,6 +62,9 @@ impl Default for CoreStatusDto {
             state: CoreStateDto::Disconnected,
             mode: CoreModeDto::Core,
             tun_active: false,
+            tun_mode: TunModeDto::Off,
+            dns_guard_active: false,
+            fallback_process_names: Vec::new(),
             mixed_port: 12080,
             clash_api_port: 19090,
             active_main_server_id: None,
@@ -61,6 +80,12 @@ impl Default for CoreStatusDto {
 pub struct CoreStartSpec {
     pub mode: CoreModeDto,
     pub tun_active: bool,
+    #[serde(default)]
+    pub tun_mode: TunModeDto,
+    #[serde(default)]
+    pub enable_dns_guard: bool,
+    #[serde(default)]
+    pub fallback_process_names: Vec<String>,
     pub tun_stack: TunStackDto,
     pub mixed_port: u16,
     pub clash_api_port: u16,

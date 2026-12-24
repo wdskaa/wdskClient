@@ -131,7 +131,10 @@ mod tests {
                 method: RpcMethod::CoreStart(Box::new(CoreStartSpec {
                     mode: CoreModeDto::Core,
                     tun_active: true,
-                    tun_stack: TunStackDto::Mixed,
+                    tun_mode: crate::dto::TunModeDto::Scoped,
+                    enable_dns_guard: true,
+                    fallback_process_names: vec![],
+                    tun_stack: TunStackDto::System,
                     mixed_port: 12080,
                     clash_api_port: 19090,
                     active_main_server_id: Some("srv-1".to_string()),

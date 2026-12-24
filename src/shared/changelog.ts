@@ -46,6 +46,21 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.3',
+    subtitle: 'Zero-Overhead Scoped TUN для игр (0 мс), умные пресеты приложений и откат DNS',
+    added: [
+      'Новый гибридный режим Scoped TUN (FakeIP + целевые подсети + системный PAC): игровой трафик (DDNet, CS2, Dota 2 и др.) и сайты через Zapret идут напрямую мимо адаптера wdsk-tun с 0 мс оверхеда.',
+      'Умные пресеты приложений (Telegram, Antigravity, Gemini) работают в Scoped TUN без захвата всего ПК, а неизвестные .exe или Discord в режиме VPN автоматически переключаются на Full TUN с отображением бейджа режима в интерфейсе.',
+      'Отказоустойчивый системный DNS Guard внутри службы wdsk-service: гарантированно откатывает DNS и сбрасывает кэш Windows при отключении, смене сети, краше ядра или перезагрузке ПК.'
+    ],
+    changed: [
+      'TUN переведён на системный стек (stack: system) без фрагментации UDP на прямом трафике — убраны скачки пинга и джиттер в играх.'
+    ],
+    fixed: [
+      'В окне автообновления (UpdateModal) карточка «Размер» теперь показывает реальный размер установщика вместо 0 МБ.'
+    ]
+  },
+  {
     version: 'v3.2',
     subtitle: 'Подписки с HWID, внешние SOCKS/HTTP прокси и авто-группировка серверов по подпискам',
     added: [

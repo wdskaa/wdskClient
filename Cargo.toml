@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.2.0"
+version = "3.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["wdsk"]
@@ -49,6 +49,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinInet",
     "Win32_Networking_WinSock",
     "Win32_UI_Shell",

@@ -235,6 +235,50 @@ impl UpdaterService {
         direct_res
     }
 
+    async fn fetch_asset_size_with_fallback(asset_url: &str, proxy_port: Option<u16>) -> u64 {
+        async fn head_len(client: &reqwest::Client, url: &str) -> Option<u64> {
+            let resp = client.head(url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.content_length()
+                .or_else(|| {
+                    resp.headers()
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .filter(|&n| n > 0)
+        }
+
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .user_agent("wdskClient-Updater")
+            .build()
+        {
+            if let Some(len) = head_len(&client, asset_url).await {
+                return len;
+            }
+        }
+
+        if let Some(port) = proxy_port.filter(|p| *p > 0) {
+            if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .user_agent("wdskClient-Updater")
+                    .proxy(proxy)
+                    .build()
+                {
+                    if let Some(len) = head_len(&client, asset_url).await {
+                        return len;
+                    }
+                }
+            }
+        }
+
+        0
+    }
+
     pub async fn check(&self, app: &AppHandle, proxy_port: Option<u16>) -> UpdateStateDto {
         let _guard = self.op_lock.lock().await;
         self.set_and_emit(app, |s| {
@@ -259,6 +303,8 @@ impl UpdaterService {
                     .unwrap_or("wdskClient-setup.exe")
                     .to_string();
                 let release_url = format!("{ALLOWED_RELEASES_PREFIX}/tag/{display_ver}");
+                let asset_size =
+                    Self::fetch_asset_size_with_fallback(&asset_url, proxy_port).await;
 
                 self.set_and_emit(app, |s| {
                     s.phase = "available".to_string();
@@ -271,7 +317,7 @@ impl UpdaterService {
                         release_url,
                         asset_name,
                         asset_url,
-                        asset_size: 0,
+                        asset_size,
                     });
                 })
             }
@@ -391,6 +437,13 @@ impl UpdaterService {
                 let snap = {
                     let mut guard = state_dl.lock().unwrap_or_else(|e| e.into_inner());
                     guard.phase = "downloading".to_string();
+                    if total_bytes > 0 {
+                        if let Some(ref mut latest) = guard.latest {
+                            if latest.asset_size == 0 {
+                                latest.asset_size = total_bytes;
+                            }
+                        }
+                    }
                     guard.progress = Some(progress);
                     guard.clone()
                 };

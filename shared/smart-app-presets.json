@@ -1,0 +1,105 @@
+[
+  {
+    "id": "telegram",
+    "label": "Telegram",
+    "executables": ["Telegram.exe", "AyuGram.exe", "Unigram.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "telegram.org",
+      "t.me",
+      "tdesktop.com",
+      "cdn-telegram.org",
+      "telesco.pe",
+      "telegra.ph",
+      "telegram.me",
+      "telegram.dog",
+      "tx.me",
+      "fragment.com"
+    ],
+    "ipv4Cidrs": [
+      "149.154.160.0/20",
+      "91.108.4.0/22",
+      "91.108.8.0/22",
+      "91.108.12.0/22",
+      "91.108.16.0/22",
+      "91.108.20.0/22",
+      "91.108.56.0/22",
+      "95.161.64.0/20",
+      "185.76.151.0/24"
+    ],
+    "ipv6Cidrs": [
+      "2001:b28:f23c::/48",
+      "2001:b28:f23d::/48",
+      "2001:b28:f23f::/48",
+      "2001:67c:4e8::/48",
+      "2a0a:f280::/32"
+    ],
+    "note": "Scoped TUN: домены + официальные CIDR дата-центров Telegram (0 мс для игр)"
+  },
+  {
+    "id": "antigravity",
+    "label": "Antigravity",
+    "executables": ["Antigravity.exe"],
+    "companions": ["language_server.exe", "language_server_windows_x64.exe"],
+    "mode": "scoped",
+    "domains": [
+      "antigravity.google",
+      "googleapis.com",
+      "generativelanguage.googleapis.com",
+      "cloudcode-pa.googleapis.com",
+      "daily-cloudcode-pa.googleapis.com",
+      "oauth2.googleapis.com",
+      "accounts.google.com",
+      "aistudio.google.com",
+      "ai.google.dev",
+      "gstatic.com",
+      "googleusercontent.com",
+      "google.com",
+      "gvt1.com",
+      "gvt2.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Google AI / CloudCode / OAuth / Antigravity (0 мс для игр)"
+  },
+  {
+    "id": "gemini",
+    "label": "Gemini",
+    "executables": ["Gemini.exe", "wdsk-overlay.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "gemini.google.com",
+      "aistudio.google.com",
+      "ai.google.dev",
+      "googleapis.com",
+      "generativelanguage.googleapis.com",
+      "accounts.google.com",
+      "gstatic.com",
+      "googleusercontent.com",
+      "google.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Gemini / AI Studio / Google API (0 мс для игр)"
+  },
+  {
+    "id": "discord",
+    "label": "Discord",
+    "executables": ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"],
+    "companions": [],
+    "mode": "full-intercept",
+    "domains": [
+      "discord.com",
+      "discord.gg",
+      "discordapp.com",
+      "discordapp.net",
+      "discord.media",
+      "discordcdn.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Discord Voice использует прямые UDP IP без DNS — в режиме VPN требует Full TUN (в режиме Zapret/Напрямую остаётся Scoped 0 мс)"
+  }
+]
