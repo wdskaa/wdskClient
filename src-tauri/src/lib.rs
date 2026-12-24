@@ -296,6 +296,7 @@ pub fn run() {
         })
         .setup(|app| {
             let data_dir = ConfigStore::default_data_dir();
+            crate::core::app_presets::init_presets_from_disk(&data_dir);
             let store = Arc::new(ConfigStore::open(data_dir.clone())?);
             let guard = Arc::new(NetworkGuardService::new(&data_dir));
             let routing_sync = Arc::new(RoutingSyncService::new());
@@ -354,6 +355,31 @@ pub fn run() {
                 Arc::clone(&process_watcher),
                 Arc::clone(&game_autoswitch),
             ));
+
+            // 0b) Silent background 24h Smart App Presets refresh from GitHub (non-blocking)
+            {
+                let pipe_presets = Arc::clone(&pipe);
+                let orch_presets = Arc::clone(&orchestrator);
+                let app_presets = app.handle().clone();
+                crate::core::app_presets::spawn_preset_auto_updater(
+                    data_dir.clone(),
+                    move || {
+                        let st = pipe_presets.cached_core_status();
+                        if st.state == CoreStateDto::Connected && st.mixed_port > 0 {
+                            Some(st.mixed_port)
+                        } else {
+                            None
+                        }
+                    },
+                    move |presets| {
+                        let _ = app_presets.emit_to("main", "presets:updated", &presets);
+                        let orch = Arc::clone(&orch_presets);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = orch.reload_if_spec_changed(None).await;
+                        });
+                    },
+                );
+            }
 
             // 1) Pipe lifecycle consumer (rehydrate on Welcome + forward Push events + tray icon)
             let orch_pipe = Arc::clone(&orchestrator);

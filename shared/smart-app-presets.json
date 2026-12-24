@@ -101,5 +101,443 @@
     "ipv4Cidrs": [],
     "ipv6Cidrs": [],
     "note": "Discord Voice использует прямые UDP IP без DNS — в режиме VPN требует Full TUN (в режиме Zapret/Напрямую остаётся Scoped 0 мс)"
+  },
+  {
+    "id": "chatgpt",
+    "label": "ChatGPT",
+    "executables": ["ChatGPT.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "chatgpt.com",
+      "openai.com",
+      "oaistatic.com",
+      "oaiusercontent.com",
+      "auth0.openai.com",
+      "auth.openai.com",
+      "api.openai.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для OpenAI / ChatGPT Desktop (0 мс для игр)"
+  },
+  {
+    "id": "claude",
+    "label": "Claude",
+    "executables": ["Claude.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "claude.ai",
+      "claude.com",
+      "anthropic.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Anthropic / Claude Desktop (0 мс для игр)"
+  },
+  {
+    "id": "cursor",
+    "label": "Cursor",
+    "executables": ["Cursor.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "cursor.com",
+      "cursor.sh",
+      "cursor-cdn.com",
+      "cursorapi.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Cursor IDE (0 мс для игр)"
+  },
+  {
+    "id": "windsurf",
+    "label": "Windsurf",
+    "executables": ["Windsurf.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "windsurf.com",
+      "codeium.com",
+      "codeiumdata.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Windsurf / Codeium IDE (0 мс для игр)"
+  },
+  {
+    "id": "vscode",
+    "label": "VS Code",
+    "executables": ["Code.exe", "Code - Insiders.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "githubcopilot.com",
+      "copilot.github.com",
+      "marketplace.visualstudio.com",
+      "gallery.vsassets.io",
+      "gallerycdn.vsassets.io",
+      "vsassets.io",
+      "vscode.dev",
+      "update.code.visualstudio.com",
+      "vscode-sync.trafficmanager.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для GitHub Copilot и VS Code Marketplace (0 мс для игр)"
+  },
+  {
+    "id": "jetbrains",
+    "label": "JetBrains",
+    "executables": [
+      "jetbrains-toolbox.exe",
+      "idea64.exe",
+      "pycharm64.exe",
+      "rider64.exe",
+      "webstorm64.exe",
+      "clion64.exe",
+      "goland64.exe",
+      "datagrip64.exe",
+      "phpstorm64.exe",
+      "rustrover64.exe"
+    ],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "jetbrains.com",
+      "jetbrains.net",
+      "grazie.ai",
+      "intellij.net",
+      "jb.gg"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для JetBrains Toolbox, IDE, плагинов и AI Assistant (0 мс для игр)"
+  },
+  {
+    "id": "docker",
+    "label": "Docker Desktop",
+    "executables": ["Docker Desktop.exe"],
+    "companions": ["com.docker.backend.exe", "com.docker.proxy.exe"],
+    "mode": "scoped",
+    "domains": [
+      "docker.com",
+      "docker.io",
+      "hub.docker.com",
+      "registry-1.docker.io",
+      "auth.docker.io",
+      "production.cloudflare.docker.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Docker Hub и образов (0 мс для игр)"
+  },
+  {
+    "id": "postman",
+    "label": "Postman",
+    "executables": ["Postman.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "postman.com",
+      "getpostman.com",
+      "pstmn.io",
+      "postman.co"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Postman (0 мс для игр)"
+  },
+  {
+    "id": "spotify",
+    "label": "Spotify",
+    "executables": ["Spotify.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "spotify.com",
+      "scdn.co",
+      "spotifycdn.com",
+      "spoti.fi",
+      "spotify.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Spotify Desktop (0 мс для игр)"
+  },
+  {
+    "id": "soundcloud",
+    "label": "SoundCloud",
+    "executables": ["SoundCloud.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "soundcloud.com",
+      "sndcdn.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для SoundCloud (0 мс для игр)"
+  },
+  {
+    "id": "medal",
+    "label": "Medal",
+    "executables": ["Medal.exe"],
+    "companions": ["MedalEncoder.exe"],
+    "mode": "scoped",
+    "domains": [
+      "medal.tv",
+      "medaltv.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Medal клипов и загрузки (0 мс для игр)"
+  },
+  {
+    "id": "obs",
+    "label": "OBS Studio",
+    "executables": ["obs64.exe", "obs32.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "obsproject.com",
+      "twitch.tv",
+      "ttvnw.net",
+      "jtvnw.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для OBS Studio и стриминга Twitch (0 мс для игр)"
+  },
+  {
+    "id": "notion",
+    "label": "Notion",
+    "executables": ["Notion.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "notion.so",
+      "notion.site",
+      "notion.com",
+      "notion-static.com",
+      "makenotion.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Notion Desktop (0 мс для игр)"
+  },
+  {
+    "id": "figma",
+    "label": "Figma",
+    "executables": ["Figma.exe"],
+    "companions": ["figma_agent.exe"],
+    "mode": "scoped",
+    "domains": [
+      "figma.com",
+      "figma.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Figma Desktop (0 мс для игр)"
+  },
+  {
+    "id": "canva",
+    "label": "Canva",
+    "executables": ["Canva.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "canva.com",
+      "canva.site",
+      "canva-static.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Canva Desktop (0 мс для игр)"
+  },
+  {
+    "id": "miro",
+    "label": "Miro",
+    "executables": ["Miro.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "miro.com",
+      "mirostatic.com",
+      "realtimeboard.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Miro Desktop (0 мс для игр)"
+  },
+  {
+    "id": "slack",
+    "label": "Slack",
+    "executables": ["slack.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "slack.com",
+      "slack-edge.com",
+      "slack-imgs.com",
+      "slack-msgs.com",
+      "slack-redir.net",
+      "slackb.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Slack (0 мс для игр)"
+  },
+  {
+    "id": "whatsapp",
+    "label": "WhatsApp",
+    "executables": ["WhatsApp.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "whatsapp.com",
+      "whatsapp.net",
+      "wa.me"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для WhatsApp Desktop (0 мс для игр)"
+  },
+  {
+    "id": "adobe",
+    "label": "Adobe Creative Cloud",
+    "executables": [
+      "Creative Cloud.exe",
+      "Adobe Desktop Service.exe",
+      "CCXProcess.exe",
+      "Photoshop.exe",
+      "AfterFX.exe",
+      "Adobe Premiere Pro.exe",
+      "Illustrator.exe"
+    ],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "adobe.com",
+      "adobe.io",
+      "adobelogin.com",
+      "adobecc.com",
+      "adobecces.com",
+      "adobeccstatic.com",
+      "typekit.net",
+      "behance.net",
+      "creativecloud.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Adobe Creative Cloud и приложений Adobe (0 мс для игр)"
+  },
+  {
+    "id": "nvidia-app",
+    "label": "NVIDIA App",
+    "executables": ["NVIDIA App.exe", "NVIDIA Overlay.exe"],
+    "companions": ["nvcontainer.exe"],
+    "mode": "scoped",
+    "domains": [
+      "nvidia.com",
+      "nvidia.eu",
+      "nvidiagrid.net",
+      "geforce.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для NVIDIA App и загрузки драйверов (0 мс для игр)"
+  },
+  {
+    "id": "meta-quest",
+    "label": "Meta Quest Link",
+    "executables": ["OculusClient.exe", "MetaQuestLink.exe"],
+    "companions": ["OVRServer_x64.exe"],
+    "mode": "scoped",
+    "domains": [
+      "oculus.com",
+      "oculuscdn.com",
+      "meta.com",
+      "fbcdn.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Meta Quest Link / Oculus (0 мс для игр)"
+  },
+  {
+    "id": "curseforge",
+    "label": "CurseForge",
+    "executables": ["CurseForge.exe", "Overwolf.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "curseforge.com",
+      "overwolf.com",
+      "forgecdn.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для CurseForge / Overwolf (0 мс для игр)"
+  },
+  {
+    "id": "modrinth",
+    "label": "Modrinth",
+    "executables": ["Modrinth App.exe", "theseus.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "modrinth.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Modrinth App (0 мс для игр)"
+  },
+  {
+    "id": "ea-app",
+    "label": "EA App",
+    "executables": ["EADesktop.exe", "Origin.exe"],
+    "companions": ["EABackgroundService.exe"],
+    "mode": "scoped",
+    "domains": [
+      "ea.com",
+      "origin.com",
+      "tnt-ea.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для EA App / Origin (0 мс для игр)"
+  },
+  {
+    "id": "battlenet",
+    "label": "Battle.net",
+    "executables": ["Battle.net.exe"],
+    "companions": ["Agent.exe"],
+    "mode": "scoped",
+    "domains": [
+      "battle.net",
+      "blizzard.com",
+      "blizzard.net"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Battle.net лаунчера (0 мс для игр)"
+  },
+  {
+    "id": "unity-hub",
+    "label": "Unity Hub",
+    "executables": ["Unity Hub.exe", "Unity.exe"],
+    "companions": [],
+    "mode": "scoped",
+    "domains": [
+      "unity.com",
+      "unity3d.com",
+      "unity.cn",
+      "plasticscm.com"
+    ],
+    "ipv4Cidrs": [],
+    "ipv6Cidrs": [],
+    "note": "Scoped TUN: FakeIP для Unity Hub и Unity Editor (0 мс для игр)"
   }
 ]

@@ -46,6 +46,14 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.3.1',
+    subtitle: '30 встроенных Scoped TUN пресетов приложений и тихое автообновление базы с GitHub',
+    added: [
+      'Расширена база Scoped TUN пресетов (0 мс для игр): добавлены ChatGPT, Claude, Cursor, Windsurf, VS Code, JetBrains, Docker Desktop, Postman, Spotify, SoundCloud, Medal, OBS Studio, Notion, Figma, Canva, Miro, Slack, WhatsApp, Adobe Creative Cloud, NVIDIA App, Meta Quest Link, CurseForge, Modrinth, EA App, Battle.net и Unity Hub.',
+      'Тихое фоновое автообновление базы пресетов с GitHub раз в 24 часа с трёхуровневым приоритетом (локальный кэш → встроенная база), строгой валидацией доменов/CIDR и атомарной записью.'
+    ]
+  },
+  {
     version: 'v3.3',
     subtitle: 'Zero-Overhead Scoped TUN для игр (0 мс), умные пресеты приложений и откат DNS',
     added: [
