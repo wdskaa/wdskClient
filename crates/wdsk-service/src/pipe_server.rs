@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
-use wdsk_protocol::dto::PanicServiceReportDto;
+use wdsk_protocol::dto::{PanicServiceReportDto, ServiceLogsBundleDto};
 use wdsk_protocol::framing::{read_frame, write_frame};
+use wdsk_protocol::logging::{read_tail_merged, redact_secrets, MAX_RPC_LOG_BYTES_PER_FILE};
 use wdsk_protocol::rpc::{
     PipeEnvelope, RpcError, RpcErrorCode, RpcMethod, RpcValue, ServicePushEvent,
 };
@@ -856,6 +857,63 @@ async fn dispatch_rpc(ctx: &Arc<ServiceContext>, method: RpcMethod) -> Result<Rp
             .await
             .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(RpcValue::Diagnostics(diag))
+        }
+        RpcMethod::DiagnosticsGetServiceLogs { max_bytes_per_file } => {
+            let cap = max_bytes_per_file.clamp(1024, MAX_RPC_LOG_BYTES_PER_FILE);
+            let logs_dir = ctx.core.runtime_dir().join("logs");
+            let bundle = tokio::task::spawn_blocking(move || -> Result<ServiceLogsBundleDto, String> {
+                crate::runtime_fs::ensure_no_reparse_points(&logs_dir)
+                    .map_err(|e| format!("unsafe logs dir: {e}"))?;
+                let (svc_raw, svc_trunc) = read_tail_merged(&logs_dir.join("service.log"), cap)
+                    .unwrap_or_else(|e| (format!("[failed to read service.log: {e}]\n"), false));
+                let (core_raw, core_trunc) = read_tail_merged(&logs_dir.join("core.log"), cap)
+                    .unwrap_or_else(|e| (format!("[failed to read core.log: {e}]\n"), false));
+                let mut service_log = redact_secrets(&svc_raw).into_owned();
+                let mut core_log = redact_secrets(&core_raw).into_owned();
+                let mut truncated = svc_trunc || core_trunc;
+
+                // Guarantee the serialized JSON payload stays safely below the 2 MiB RPC frame cap
+                // even after JSON escaping (\r\n, \\, \", \u001b ANSI codes) and redaction expansion.
+                const SAFE_JSON_BUDGET: usize = 1_750 * 1024;
+                let trim_front = |s: &mut String, target_bytes: usize| {
+                    if s.len() <= target_bytes {
+                        return;
+                    }
+                    let mut start = s.len().saturating_sub(target_bytes);
+                    while start < s.len() && !s.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    if let Some(nl) = s[start..].find('\n') {
+                        start = (start + nl + 1).min(s.len());
+                    }
+                    s.drain(..start);
+                };
+                for _ in 0..4 {
+                    let est_len = serde_json::to_string(&service_log)
+                        .map(|s| s.len())
+                        .unwrap_or(service_log.len())
+                        + serde_json::to_string(&core_log)
+                            .map(|s| s.len())
+                            .unwrap_or(core_log.len());
+                    if est_len <= SAFE_JSON_BUDGET {
+                        break;
+                    }
+                    truncated = true;
+                    let half = (service_log.len().max(core_log.len()) / 2).max(16 * 1024);
+                    trim_front(&mut service_log, half);
+                    trim_front(&mut core_log, half);
+                }
+
+                Ok(ServiceLogsBundleDto {
+                    service_log,
+                    core_log,
+                    truncated,
+                })
+            })
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?
+            .map_err(RpcError::service_error)?;
+            Ok(RpcValue::ServiceLogs(bundle))
         }
     }
 }

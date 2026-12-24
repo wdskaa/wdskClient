@@ -1,5 +1,6 @@
 pub mod dto;
 pub mod framing;
+pub mod logging;
 pub mod rpc;
 pub mod validation;
 

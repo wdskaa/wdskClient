@@ -479,6 +479,10 @@ impl DnsGuard {
                 if bg_stop.load(Ordering::SeqCst) {
                     break;
                 }
+                info!(
+                    "DnsGuard NotifyRouteChange2 triggered; debouncing {}ms before interface reconcile",
+                    ROUTE_CHANGE_DEBOUNCE_MS
+                );
                 tokio::time::sleep(Duration::from_millis(ROUTE_CHANGE_DEBOUNCE_MS)).await;
                 if bg_stop.load(Ordering::SeqCst) || !guard.is_engaged() {
                     break;

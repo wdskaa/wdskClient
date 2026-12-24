@@ -168,10 +168,38 @@ pub(crate) fn dispatch_hotkey_action(app: &AppHandle, action: String) {
     });
 }
 
+fn init_client_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let log_path = ConfigStore::default_data_dir().join("logs").join("app.log");
+    match wdsk_protocol::logging::RotatingFileWriter::open(
+        log_path,
+        wdsk_protocol::logging::DEFAULT_MAX_LOG_BYTES,
+        wdsk_protocol::logging::DEFAULT_MAX_BACKUPS,
+    ) {
+        Ok(file_writer) => {
+            wdsk_protocol::logging::install_panic_hook(file_writer.clone(), "wdskClient");
+            let make_writer =
+                wdsk_protocol::logging::DualMakeWriter::new(file_writer, cfg!(debug_assertions));
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(make_writer)
+                .try_init();
+        }
+        Err(_) => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
+    }
+    tracing::info!(
+        "wdskClient v{} started (pid={})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    init_client_logging();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

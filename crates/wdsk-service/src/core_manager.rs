@@ -12,6 +12,7 @@ use tokio::process::Child;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
 use wdsk_protocol::dto::{CoreStartSpec, CoreStateDto, CoreStatusDto, TunModeDto, TunStackDto};
+use wdsk_protocol::logging::{RotatingFileWriter, DEFAULT_MAX_BACKUPS, DEFAULT_MAX_LOG_BYTES};
 use wdsk_protocol::rpc::ServicePushEvent;
 
 use crate::dns_guard::DnsGuard;
@@ -69,6 +70,7 @@ pub struct CoreManager {
     runtime_dir: PathBuf,
     restrict_runtime_acl: bool,
     dns_guard: Arc<DnsGuard>,
+    core_log: Option<RotatingFileWriter>,
     op_lock: Mutex<()>,
     running: Mutex<Option<RunningCore>>,
     generation: Arc<AtomicU64>,
@@ -84,11 +86,22 @@ impl CoreManager {
         events_tx: broadcast::Sender<ServicePushEvent>,
     ) -> Self {
         let dns_guard = Arc::new(DnsGuard::new(runtime_dir.clone(), restrict_runtime_acl));
+        let logs_dir = runtime_dir.join("logs");
+        let core_log = prepare_secure_dir(&logs_dir, restrict_runtime_acl)
+            .and_then(|()| {
+                RotatingFileWriter::open(
+                    logs_dir.join("core.log"),
+                    DEFAULT_MAX_LOG_BYTES,
+                    DEFAULT_MAX_BACKUPS,
+                )
+            })
+            .ok();
         Self {
             bin_dir,
             runtime_dir,
             restrict_runtime_acl,
             dns_guard,
+            core_log,
             op_lock: Mutex::new(()),
             running: Mutex::new(None),
             generation: Arc::new(AtomicU64::new(0)),
@@ -99,6 +112,10 @@ impl CoreManager {
             })),
             events_tx,
         }
+    }
+
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime_dir
     }
 
     pub fn reconcile_dns_guard_on_boot(&self) {
@@ -151,16 +168,24 @@ impl CoreManager {
         }
     }
 
-    fn push_log_shared(shared: &Arc<StdMutex<SharedState>>, line: String) {
+    fn push_log_shared(
+        shared: &Arc<StdMutex<SharedState>>,
+        core_log: Option<&RotatingFileWriter>,
+        tag: &str,
+        line: String,
+    ) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
+        }
+        if let Some(writer) = core_log {
+            writer.write_line_with_ts(tag, trimmed);
         }
         if let Ok(mut guard) = shared.lock() {
             if guard.logs.len() >= MAX_LOG_LINES {
                 guard.logs.pop_front();
             }
-            guard.logs.push_back(trimmed.to_string());
+            guard.logs.push_back(format!("[{tag}] {trimmed}"));
         }
     }
 
@@ -218,8 +243,19 @@ impl CoreManager {
             None,
         );
 
+        let started_at = std::time::Instant::now();
+        info!(
+            "CoreManager::start begin (mode={:?}, tun_active={}, tun_mode={:?}, dns_guard={}, mixed={}, clash={})",
+            spec.mode,
+            spec.tun_active,
+            spec.tun_mode,
+            spec.enable_dns_guard,
+            spec.mixed_port,
+            spec.clash_api_port
+        );
+
         // Stop any existing core cleanly before starting the new one
-        self.stop_internal().await;
+        self.stop_internal("start_replace").await;
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let clash_secret = generate_clash_secret();
@@ -247,10 +283,16 @@ impl CoreManager {
                     Ok(dns_ok) => {
                         let status = self.build_connected_status(&spec, dns_ok);
                         self.update_status(status.clone(), Some(Some(clash_secret.clone())));
+                        info!(
+                            "CoreManager::start complete (gen={}, dns_guard={}, elapsed_ms={})",
+                            my_gen,
+                            dns_ok,
+                            started_at.elapsed().as_millis()
+                        );
                         Ok((status, clash_secret))
                     }
                     Err(err_msg) => {
-                        self.stop_internal().await;
+                        self.stop_internal("dns_guard_failed").await;
                         self.emit_error(&spec, &err_msg);
                         Err(err_msg)
                     }
@@ -260,7 +302,7 @@ impl CoreManager {
                 // Automatic TUN fallback: mixed/system -> gvisor + IPv4-only address
                 if spec.tun_active && spec.tun_stack != TunStackDto::Gvisor {
                     warn!("TUN start failed ({first_err}); retrying with gvisor fallback");
-                    self.stop_internal().await;
+                    self.stop_internal("gvisor_fallback").await;
                     let fallback_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = tokio::task::spawn_blocking(cleanup_ghost_wintun_adapters).await;
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -288,17 +330,23 @@ impl CoreManager {
                                         status.clone(),
                                         Some(Some(clash_secret.clone())),
                                     );
+                                    info!(
+                                        "CoreManager::start complete via gvisor fallback (gen={}, dns_guard={}, elapsed_ms={})",
+                                        fallback_gen,
+                                        dns_ok,
+                                        started_at.elapsed().as_millis()
+                                    );
                                     return Ok((status, clash_secret));
                                 }
                                 Err(err_msg) => {
-                                    self.stop_internal().await;
+                                    self.stop_internal("gvisor_dns_guard_failed").await;
                                     self.emit_error(&spec, &err_msg);
                                     return Err(err_msg);
                                 }
                             }
                         }
                         Err(second_err) => {
-                            self.stop_internal().await;
+                            self.stop_internal("gvisor_launch_failed").await;
                             let err_msg = format!(
                                 "sing-box failed ({first_err}); gvisor fallback failed ({second_err})"
                             );
@@ -308,7 +356,7 @@ impl CoreManager {
                     }
                 }
 
-                self.stop_internal().await;
+                self.stop_internal("launch_failed").await;
                 self.emit_error(&spec, &first_err);
                 Err(first_err)
             }
@@ -317,7 +365,7 @@ impl CoreManager {
 
     pub async fn stop(&self) -> CoreStatusDto {
         let _guard = self.op_lock.lock().await;
-        self.stop_internal().await;
+        self.stop_internal("rpc_stop").await;
         let prev = self.get_status();
         let next = CoreStatusDto {
             state: CoreStateDto::Disconnected,
@@ -358,14 +406,18 @@ impl CoreManager {
         }
     }
 
-    async fn stop_internal(&self) {
+    async fn stop_internal(&self, reason: &str) {
         // Bump generation BEFORE terminating so the crash watcher recognizes a planned stop
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Restore OS DNS BEFORE tearing down wdsk-tun so 172.19.0.2 never blackholes queries
         let guard = Arc::clone(&self.dns_guard);
         let _ = tokio::task::spawn_blocking(move || guard.restore_all()).await;
         let active = self.running.lock().await.take();
         if let Some(core) = active {
+            info!(
+                "CoreManager::stop_internal terminating core (reason={reason}, had_tun={}, next_gen={next_gen})",
+                core.tun_active
+            );
             let had_tun = core.tun_active;
             core._job.terminate(0);
             if let Some(mut xray) = core.xray_child {
@@ -521,19 +573,21 @@ impl CoreManager {
     fn attach_log_readers(&self, child: &mut Child, tag: &'static str) {
         if let Some(stdout) = child.stdout.take() {
             let shared = Arc::clone(&self.shared);
+            let core_log = self.core_log.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    Self::push_log_shared(&shared, format!("[{tag}] {line}"));
+                    Self::push_log_shared(&shared, core_log.as_ref(), tag, line);
                 }
             });
         }
         if let Some(stderr) = child.stderr.take() {
             let shared = Arc::clone(&self.shared);
+            let core_log = self.core_log.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    Self::push_log_shared(&shared, format!("[{tag}] {line}"));
+                    Self::push_log_shared(&shared, core_log.as_ref(), tag, line);
                 }
             });
         }

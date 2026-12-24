@@ -46,6 +46,14 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.3.2',
+    subtitle: 'Полноценное файловое логирование с ротацией и экспортом логов службы и ядер',
+    added: [
+      'Запись логов на диск с авторотацией (до 2 МБ × 3 файла) и автоматическим скрытием токенов, паролей и ссылок подписок: app.log (клиент), service.log (служба wdsk-service) и core.log (sing-box / xray).',
+      'Кнопка «Открыть логи» в настройках теперь выгружает свежие service.log и core.log рядом с app.log в %APPDATA%\\wdskClient\\logs\\ для быстрой диагностики обрывов сети и DnsGuard.'
+    ]
+  },
+  {
     version: 'v3.3.1',
     subtitle: '30 встроенных Scoped TUN пресетов приложений и тихое автообновление базы с GitHub',
     added: [

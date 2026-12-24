@@ -164,3 +164,11 @@ pub struct ServiceDiagnosticsDto {
     pub missing_binaries: Vec<String>,
     pub conflicting_dpi_processes: Vec<DpiConflictDto>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceLogsBundleDto {
+    pub service_log: String,
+    pub core_log: String,
+    pub truncated: bool,
+}

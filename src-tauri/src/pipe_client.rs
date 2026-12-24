@@ -162,7 +162,8 @@ impl PipeClient {
             )
         })?;
 
-        match tokio::time::timeout(timeout, reply_rx).await {
+        let started = std::time::Instant::now();
+        let res = match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(RpcError::new(
                 RpcErrorCode::ServiceError,
@@ -172,7 +173,17 @@ impl PipeClient {
                 RpcErrorCode::ServiceError,
                 "RPC request to wdsk-service timed out",
             )),
+        };
+        if let Err(ref err) = res {
+            warn!(
+                "Pipe RPC failed (id={}, elapsed_ms={}, code={:?}): {}",
+                id,
+                started.elapsed().as_millis(),
+                err.code,
+                err.message
+            );
         }
+        res
     }
 
     async fn connection_loop(
@@ -190,11 +201,15 @@ impl PipeClient {
             match ClientOptions::new().open(&self.pipe_name) {
                 Ok(pipe) => {
                     backoff_ms = 250;
+                    let session_start = std::time::Instant::now();
                     if let Err(err) = self
                         .run_connected_session(pipe, &mut shutdown_rx, &on_event)
                         .await
                     {
-                        debug!("Named Pipe session ended: {err}");
+                        warn!(
+                            "Named Pipe session ended after {}ms: {err}",
+                            session_start.elapsed().as_millis()
+                        );
                     }
                     self.mark_disconnected();
                 }

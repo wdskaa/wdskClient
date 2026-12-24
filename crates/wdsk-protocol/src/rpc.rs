@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::{
     ChromePolicySpec, CoreStartSpec, CoreStatusDto, PanicServiceReportDto, ServiceDiagnosticsDto,
-    ZapretStatusDto, ZapretStrategyReq, ZapretToggleResultDto,
+    ServiceLogsBundleDto, ZapretStatusDto, ZapretStrategyReq, ZapretToggleResultDto,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +81,9 @@ pub enum RpcMethod {
     DiagnosticsProbe {
         zapret_root_dir: Option<String>,
     },
+    DiagnosticsGetServiceLogs {
+        max_bytes_per_file: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +109,7 @@ pub enum RpcValue {
     },
     PanicReport(PanicServiceReportDto),
     Diagnostics(ServiceDiagnosticsDto),
+    ServiceLogs(ServiceLogsBundleDto),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

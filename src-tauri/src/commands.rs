@@ -1609,18 +1609,92 @@ pub fn diagnostics_open_bin_dir(window: WebviewWindow, app: AppHandle) -> Result
 }
 
 #[tauri::command]
-pub fn diagnostics_open_logs(
+pub async fn diagnostics_open_logs(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     require_window(&window, &["main"])?;
-    let log_path = state.store.data_dir().join("app.log");
-    if !log_path.exists() {
-        let _ = std::fs::write(&log_path, "");
+    let logs_dir = state.store.data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+
+    let app_log_path = logs_dir.join("app.log");
+    if !app_log_path.exists() {
+        let _ = std::fs::write(&app_log_path, "");
     }
+
+    let ts = wdsk_protocol::logging::format_utc_timestamp();
+    let client_ver = env!("CARGO_PKG_VERSION");
+    let service_ver = state
+        .pipe
+        .cached_service_version()
+        .unwrap_or_else(|| "unavailable".to_string());
+    let core_st = state.pipe.cached_core_status();
+    let header = format!(
+        "# wdskClient diagnostics snapshot\n# exported_utc: {ts}\n# client_version: {client_ver}\n# service_version: {service_ver}\n# core_state: {:?} | mode: {:?} | tun_mode: {:?} | dns_guard: {}\n\n",
+        core_st.state, core_st.mode, core_st.tun_mode, core_st.dns_guard_active
+    );
+
+    let (service_content, core_content) = if state.pipe.is_service_available() {
+        match state
+            .pipe
+            .call(
+                RpcMethod::DiagnosticsGetServiceLogs {
+                    max_bytes_per_file: 512 * 1024,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            Ok(RpcValue::ServiceLogs(bundle)) => {
+                let trunc_note = if bundle.truncated {
+                    "# note: older log lines were truncated to fit snapshot limit\n"
+                } else {
+                    ""
+                };
+                (
+                    format!("{header}{trunc_note}{}", bundle.service_log),
+                    format!("{header}{trunc_note}{}", bundle.core_log),
+                )
+            }
+            Err(err) => {
+                // Backward-compatible fallback for older wdsk-service versions
+                let fallback_core = match state
+                    .pipe
+                    .call(RpcMethod::CoreGetLogs { tail: 500 }, Duration::from_secs(3))
+                    .await
+                {
+                    Ok(RpcValue::Logs(lines)) => {
+                        let joined = lines.join("\n");
+                        wdsk_protocol::logging::redact_secrets(&joined).into_owned()
+                    }
+                    _ => "[core logs unavailable]\n".to_string(),
+                };
+                (
+                    format!(
+                        "{header}[DiagnosticsGetServiceLogs failed ({:?}: {}); service may be older than v3.3.2]\n",
+                        err.code, err.message
+                    ),
+                    format!("{header}{fallback_core}\n"),
+                )
+            }
+            _ => (
+                format!("{header}[unexpected RPC response while fetching service logs]\n"),
+                format!("{header}[core logs unavailable]\n"),
+            ),
+        }
+    } else {
+        (
+            format!("{header}[wdsk-service is currently unavailable; only app.log is up to date]\n"),
+            format!("{header}[wdsk-service is currently unavailable]\n"),
+        )
+    };
+
+    let _ = std::fs::write(logs_dir.join("service.log"), service_content);
+    let _ = std::fs::write(logs_dir.join("core.log"), core_content);
+
     app.opener()
-        .reveal_item_in_dir(&log_path)
+        .reveal_item_in_dir(&app_log_path)
         .map_err(|e| e.to_string())
 }
 

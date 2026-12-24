@@ -576,6 +576,15 @@ impl VpnOrchestrator {
         self.routing_sync.sync_zapret_user_list(&cfg);
 
         // Call privileged wdsk-service with >=30s timeout (allows 3-step readiness + gvisor fallback)
+        info!(
+            "Orchestrator starting core (mode={:?}, tun_active={}, tun_mode={:?}, dns_guard={}, fallback_procs={})",
+            spec.mode,
+            spec.tun_active,
+            spec.tun_mode,
+            spec.enable_dns_guard,
+            spec.fallback_process_names.len()
+        );
+        let core_start_ts = std::time::Instant::now();
         let rpc_res = self
             .pipe
             .call(RpcMethod::CoreStart(Box::new(spec)), Duration::from_secs(35))
@@ -589,6 +598,13 @@ impl VpnOrchestrator {
             } => (status, clash_secret),
             other => return Err(format!("unexpected CoreStart response: {other:?}")),
         };
+        info!(
+            "Orchestrator core started (state={:?}, tun_mode={:?}, dns_guard={}, elapsed_ms={})",
+            status.state,
+            status.tun_mode,
+            status.dns_guard_active,
+            core_start_ts.elapsed().as_millis()
+        );
 
         if let Ok(mut ov) = self.overlay.lock() {
             ov.mounted_server_ids = generated.mounted_server_ids;
@@ -613,7 +629,9 @@ impl VpnOrchestrator {
         } else {
             Vec::new()
         };
-        let _ = self
+        let reset_proc_count = reset_procs.len();
+        let reset_ts = std::time::Instant::now();
+        if let Ok(RpcValue::TcpResetCount(closed)) = self
             .pipe
             .call(
                 RpcMethod::ResetTcp {
@@ -622,7 +640,15 @@ impl VpnOrchestrator {
                 },
                 Duration::from_secs(5),
             )
-            .await;
+            .await
+        {
+            info!(
+                "Post-connect ResetTcp completed (target_procs={}, closed_conns={}, elapsed_ms={})",
+                reset_proc_count,
+                closed,
+                reset_ts.elapsed().as_millis()
+            );
+        }
 
         // Start live Clash WS telemetry
         self.telemetry
