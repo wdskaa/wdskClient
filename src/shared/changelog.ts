@@ -46,6 +46,14 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.3.3',
+    subtitle: 'Стабильный DNS без 10–20s зависаний и расширенный пресет Antigravity / Gemini',
+    fixed: [
+      'Устранены периодические 10–20-секундные зависания DNS (context deadline exceeded): в режиме «Системный прокси» теперь используется системный DNS Windows, а в режимах TUN (Гибрид / Весь ПК) — DNS-over-TLS (77.88.8.8:853) вместо голого UDP:53.',
+      'Расширены Scoped TUN пресеты Antigravity и Gemini (добавлены antigravity-unleash.goog, antigravity.goog, google.dev, deepmind.google, withgoogle.com, pki.goog) — первичная инициализация Antigravity на чистой Windows теперь стабильно проходит через VPN в гибридном режиме.'
+    ]
+  },
+  {
     version: 'v3.3.2',
     subtitle: 'Полноценное файловое логирование с ротацией и экспортом логов службы и ядер',
     added: [

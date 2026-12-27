@@ -976,9 +976,26 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
         }
     }
 
-    // Use direct UDP resolver on physical interface (auto_detect_interface: true) instead of
-    // `"type": "local"` (Windows OS resolver), which deadlocks in Full TUN (`strict_route: true`)
-    // and Scoped TUN (`DnsGuard` -> 172.19.0.2) when resolving proxy server hostnames.
+    // In System Proxy mode (`!tun_active`), neither `DnsGuard` nor `strict_route` is active,
+    // so `"type": "local"` safely delegates direct & server-hostname lookups to Windows OS DNS
+    // (the user's own router/ISP resolver with native retry/failover).
+    // In TUN modes (`tun_active`), `"type": "local"` deadlocks with `DnsGuard` (127.19.0.2) /
+    // `strict_route: true`, while raw UDP:53 to `77.88.8.8` suffers from ISP UDP throttling and
+    // router NAT drops (10-20s `context deadline exceeded`). Use DNS-over-TLS (`77.88.8.8:853`):
+    // IP literal -> zero DNS loop, valid IP SAN TLS cert, TCP retransmission + multiplexed TLS.
+    let dns_local_server = if tun_active {
+        json!({
+            "tag": "dns-local",
+            "type": "tls",
+            "server": "77.88.8.8",
+            "server_port": 853
+        })
+    } else {
+        json!({
+            "tag": "dns-local",
+            "type": "local"
+        })
+    };
     let mut dns_servers = vec![
         json!({
             "tag": "dns-remote",
@@ -986,12 +1003,7 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
             "server": "1.1.1.1",
             "detour": "proxy-main"
         }),
-        json!({
-            "tag": "dns-local",
-            "type": "udp",
-            "server": "77.88.8.8",
-            "server_port": 53
-        }),
+        dns_local_server,
     ];
     if scoped_tun_mode {
         dns_servers.push(json!({
@@ -1273,9 +1285,9 @@ mod tests {
             .iter()
             .find(|s| s["tag"] == "dns-local")
             .expect("dns-local must exist");
-        assert_eq!(dns_local["type"], "udp");
+        assert_eq!(dns_local["type"], "tls");
         assert_eq!(dns_local["server"], "77.88.8.8");
-        assert_eq!(dns_local["server_port"], 53);
+        assert_eq!(dns_local["server_port"], 853);
         assert!(dns_local.get("detour").is_none());
 
         // server_domains sits first, followed by loop_procs so xray/sing-box/wdsk-service never deadlock
@@ -1593,6 +1605,79 @@ mod tests {
             assert!(
                 output.status.success(),
                 "sing-box check failed on Scoped TUN config: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn system_proxy_uses_os_local_dns_and_passes_singbox_check() {
+        let mut cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        cfg["network"]["routingMode"] = json!("system-proxy");
+        let main = json!({
+            "id": "sys1",
+            "protocol": "vless",
+            "address": "cz.example.net",
+            "outboundSpec": {
+                "type": "vless",
+                "server": "cz.example.net",
+                "server_port": 443,
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "tls": { "enabled": true, "server_name": "cz.example.net" }
+            }
+        });
+        let all = vec![main.clone()];
+        let existing_ports = HashMap::new();
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server: Some(&main),
+            game_server: None,
+            all_servers: &all,
+            tun_active: false,
+            tun_mode: TunModeDto::Off,
+            scoped_domains: &[],
+            scoped_ipv4_cidrs: &[],
+            scoped_ipv6_cidrs: &[],
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &existing_ports,
+        });
+
+        let sb = &generated.singbox_config;
+        let dns_servers = sb["dns"]["servers"].as_array().unwrap();
+        let dns_local = dns_servers
+            .iter()
+            .find(|s| s["tag"] == "dns-local")
+            .expect("dns-local must exist");
+        assert_eq!(dns_local["type"], "local");
+        assert!(dns_local.get("server").is_none());
+
+        let singbox_exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join("sing-box.exe");
+        if singbox_exe.is_file() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wdsk_singbox_sysproxy_check_{}_{}.json",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            std::fs::write(&tmp, serde_json::to_vec_pretty(sb).unwrap()).unwrap();
+            let output = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "sing-box check failed on System Proxy config: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
