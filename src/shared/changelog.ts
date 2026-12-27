@@ -46,6 +46,13 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.3.4',
+    subtitle: 'Исправлен откат выбранного сервера на старую ноду в гибридном режиме (Scoped TUN)',
+    fixed: [
+      'Исправлена критическая ошибка Scoped TUN: кэш sing-box (cache.db для FakeIP) при перезапуске ядра или переключении режима молча откатывал селектор proxy-main на старый/нерабочий сервер поверх выбранного в интерфейсе. Теперь активные селекторы принудительно синхронизируются сразу после старта ядра.'
+    ]
+  },
+  {
     version: 'v3.3.3',
     subtitle: 'Стабильный DNS без 10–20s зависаний и расширенный пресет Antigravity / Gemini',
     fixed: [

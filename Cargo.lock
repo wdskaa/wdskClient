@@ -5101,7 +5101,7 @@ dependencies = [
 
 [[package]]
 name = "wdsk-client"
-version = "3.3.3"
+version = "3.3.4"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5134,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "wdsk-protocol"
-version = "3.3.3"
+version = "3.3.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -5145,7 +5145,7 @@ dependencies = [
 
 [[package]]
 name = "wdsk-service"
-version = "3.3.3"
+version = "3.3.4"
 dependencies = [
  "rand 0.8.8",
  "serde",

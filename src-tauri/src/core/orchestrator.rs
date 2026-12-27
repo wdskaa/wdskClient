@@ -606,6 +606,37 @@ impl VpnOrchestrator {
             core_start_ts.elapsed().as_millis()
         );
 
+        // Enforce active selectors via Clash API right after CoreStart: in Scoped TUN,
+        // sing-box's `cache_file` (`cache.db`, enabled for `store_fakeip: true`) always
+        // restores previously persisted selector choices and overrides `"default"` on restart.
+        if mode == CoreModeDto::Core && !clash_secret.is_empty() {
+            if let Some(ref mid) = main_id {
+                let target_tag = server_outbound_tag(mid);
+                if !put_selector_outbound(
+                    status.clash_api_port,
+                    &clash_secret,
+                    "proxy-main",
+                    &target_tag,
+                )
+                .await
+                {
+                    warn!("Post-start selector sync failed for proxy-main -> {target_tag}");
+                }
+            }
+            if let Some(ref gid) = game_id {
+                if status.tun_active && status.tun_mode != TunModeDto::Scoped {
+                    let target_tag = server_outbound_tag(gid);
+                    let _ = put_selector_outbound(
+                        status.clash_api_port,
+                        &clash_secret,
+                        "proxy-game",
+                        &target_tag,
+                    )
+                    .await;
+                }
+            }
+        }
+
         if let Ok(mut ov) = self.overlay.lock() {
             ov.mounted_server_ids = generated.mounted_server_ids;
             ov.effective_main_server_id = main_id;
