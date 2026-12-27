@@ -684,14 +684,16 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
 
     if scoped_tun_mode {
         // CRITICAL:
-        // 1) FakeIP (198.18.0.0/15) MUST sit BEFORE `direct_process_names -> direct` (so even if a
-        //    direct app hits a shared Windows `dnscache` FakeIP entry for a VPN domain, it resolves
-        //    via proxy-main instead of sending literal 198.18.x.x to direct) AND BEFORE `ip_is_private`!
+        // 1) In sing-box 1.12, FakeIP rewrites `metadata.Destination` from 198.18.x.x to FQDN
+        //    BEFORE `route.rules` evaluation, so `ip_cidr: ["198.18.0.0/15"]` does NOT match
+        //    rewritten FakeIP connections! Reject QUIC on all `tun-in` traffic (only FakeIP +
+        //    scoped preset CIDRs enter `wdsk-tun`), keep `ip_cidr: ["198.18.0.0/15"]` as a safety
+        //    net for unmapped FakeIP before `ip_is_private`, and route rewritten FQDNs via
+        //    `scoped_domains` + the `tun-in -> proxy-main` catch-all at the end of `route.rules`.
         // 2) `loop_procs` still sits first above so sing-box/xray/wdsk-service never loop.
         rules.push(json!({
             "inbound": ["tun-in"],
             "protocol": "quic",
-            "ip_cidr": ["198.18.0.0/15"],
             "action": "reject"
         }));
         rules.push(json!({
@@ -791,6 +793,19 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
     if !vpn_suffixes.is_empty() {
         rules.push(json!({ "domain_suffix": vpn_suffixes, "outbound": "proxy-main" }));
     }
+    if scoped_tun_mode && !input.scoped_domains.is_empty() {
+        let mut scoped_route_domains = Vec::new();
+        let mut seen_sd = HashSet::new();
+        for d in input.scoped_domains {
+            let clean = clean_domain_pattern(d);
+            if !clean.is_empty() && seen_sd.insert(clean.clone()) {
+                scoped_route_domains.push(clean);
+            }
+        }
+        if !scoped_route_domains.is_empty() {
+            rules.push(json!({ "domain_suffix": scoped_route_domains, "outbound": "proxy-main" }));
+        }
+    }
     if !vpn_exact.is_empty() {
         rules.push(json!({ "domain": vpn_exact, "outbound": "proxy-main" }));
     }
@@ -818,6 +833,13 @@ pub fn generate_core_configs(input: &GenerateCoreConfigsInput<'_>) -> GeneratedC
             "protocol": "quic",
             "action": "reject"
         }));
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "outbound": "proxy-main"
+        }));
+    } else if scoped_tun_mode {
+        // Catch-all for rewritten FakeIP FQDN connections entering `wdsk-tun` after all
+        // `loop_procs`, `direct_process_names`, `block_*`, `direct_*`, and `ip_is_private` rules.
         rules.push(json!({
             "inbound": ["tun-in"],
             "outbound": "proxy-main"
@@ -1678,6 +1700,103 @@ mod tests {
             assert!(
                 output.status.success(),
                 "sing-box check failed on System Proxy config: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_tun_routes_preset_domains_without_user_domain_rules_and_passes_singbox_check() {
+        let mut cfg = default_config_value(Path::new(r"C:\Temp\wdsk"));
+        cfg["network"]["routingMode"] = json!("hybrid");
+        cfg["domainRules"] = json!([]);
+        let main = json!({
+            "id": "ag1",
+            "protocol": "vless",
+            "address": "cz.example.net",
+            "outboundSpec": {
+                "type": "vless",
+                "server": "cz.example.net",
+                "server_port": 443,
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "tls": { "enabled": true, "server_name": "cz.example.net" }
+            }
+        });
+        let all = vec![main.clone()];
+        let existing_ports = HashMap::new();
+        let scoped_domains = vec![
+            "googleapis.com".to_string(),
+            "daily-cloudcode-pa.googleapis.com".to_string(),
+            "antigravity-unleash.goog".to_string(),
+        ];
+        let generated = generate_core_configs(&GenerateCoreConfigsInput {
+            config: &cfg,
+            main_server: Some(&main),
+            game_server: None,
+            all_servers: &all,
+            tun_active: true,
+            tun_mode: TunModeDto::Scoped,
+            scoped_domains: &scoped_domains,
+            scoped_ipv4_cidrs: &[],
+            scoped_ipv6_cidrs: &[],
+            enable_tun_ipv6: false,
+            tun_stack_override: None,
+            tun_interface_name: None,
+            mixed_port: 12080,
+            clash_api_port: 19090,
+            compat_socks_port: None,
+            compat_http_port: None,
+            existing_xray_ports: &existing_ports,
+        });
+
+        let route_rules = generated.singbox_config["route"]["rules"]
+            .as_array()
+            .unwrap();
+        // QUIC reject on tun-in must NOT depend on ip_cidr (FakeIP rewrites Destination to FQDN)
+        assert!(route_rules.iter().any(|r| {
+            r.get("inbound") == Some(&json!(["tun-in"]))
+                && r.get("protocol") == Some(&json!("quic"))
+                && r.get("action") == Some(&json!("reject"))
+                && r.get("ip_cidr").is_none()
+        }));
+        // Explicit scoped_domains rule -> proxy-main even with empty user domainRules
+        assert!(route_rules.iter().any(|r| {
+            r.get("outbound") == Some(&json!("proxy-main"))
+                && r.get("domain_suffix")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|x| x == "daily-cloudcode-pa.googleapis.com"))
+        }));
+        // Final catch-all tun-in -> proxy-main
+        assert_eq!(
+            route_rules.last().unwrap(),
+            &json!({ "inbound": ["tun-in"], "outbound": "proxy-main" })
+        );
+
+        let singbox_exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join("sing-box.exe");
+        if singbox_exe.is_file() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wdsk_singbox_scoped_preset_check_{}_{}.json",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&generated.singbox_config).unwrap(),
+            )
+            .unwrap();
+            let output = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "sing-box check failed on Scoped TUN preset config: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }

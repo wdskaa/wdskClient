@@ -46,6 +46,14 @@ export function shouldShowWhatsNew(input: WhatsNewGateInput): boolean {
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: 'v3.3.5',
+    subtitle: 'Исправлен провал FakeIP-трафика Smart App Presets в direct внутри Scoped TUN',
+    fixed: [
+      'Исправлен критический баг маршрутизации Scoped TUN (Гибрид): в sing-box 1.12 FakeIP перезаписывает назначение с 198.18.x.x на домен (FQDN) до проверки route.rules, из-за чего правило ip_cidr: 198.18.0.0/15 не срабатывало и трафик всех 30 Smart App Presets (Antigravity, ChatGPT, Claude, Spotify и др.) без ручных правил доменов проваливался в direct (реальный РФ-IP).',
+      'Добавлены явное правило domain_suffix для scoped_domains, корректный reject QUIC на tun-in и финальный catch-all tun-in -> proxy-main в Scoped TUN.'
+    ]
+  },
+  {
     version: 'v3.3.4',
     subtitle: 'Исправлен откат выбранного сервера на старую ноду в гибридном режиме (Scoped TUN)',
     fixed: [
